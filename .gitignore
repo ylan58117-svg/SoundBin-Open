@@ -1,0 +1,39 @@
+# 构建产物与运行时（体积很大，不提交）
+dist/
+runtime/
+pyrt/
+backup/
+node_modules/
+
+# 本地数据、索引与缓存
+data/
+*.log
+*.db
+*.db-wal
+*.db-shm
+
+# 安装包 / 压缩包 / 模型
+*.zip
+*.7z
+*.rar
+Soundbox_*.exe
+*.gguf
+*.safetensors
+*.bin
+
+# 内部开发与代理工作资料
+AGENTS.md
+HANDOFF.md
+提交材料/
+任务列表.txt
+声音合成_开工资料.md
+
+# 临时文件与系统垃圾
+*.bak*
+*.tmp
+*.orig
+.DS_Store
+Thumbs.db
+desktop.ini
+__pycache__/
+*.pyc

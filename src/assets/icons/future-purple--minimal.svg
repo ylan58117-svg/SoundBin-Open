@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgG" cx="32%" cy="20%" r="88%">
+      <stop offset="0%" stop-color="#1b202b"/><stop offset="100%" stop-color="#0d1017"/>
+    </radialGradient>
+    <linearGradient id="sG" x1="16%" y1="12%" x2="86%" y2="88%">
+      <stop offset="0%" stop-color="#f5b8ff"/><stop offset="48%" stop-color="#9333ea"/><stop offset="100%" stop-color="#3b1d8f"/>
+    </linearGradient>
+    <linearGradient id="sMin" x1="16%" y1="12%" x2="86%" y2="88%">
+      <stop offset="0%" stop-color="#fae8ff"/><stop offset="55%" stop-color="#f5b8ff"/><stop offset="100%" stop-color="#9333ea"/>
+    </linearGradient>
+    <linearGradient id="barG" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#fdf4ff"/><stop offset="55%" stop-color="#c084fc"/><stop offset="100%" stop-color="#3b1d8f"/>
+    </linearGradient>
+    <linearGradient id="barCore" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/><stop offset="50%" stop-color="#fdf4ff"/><stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="neonEdge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff66d9"/><stop offset="50%" stop-color="#c084fc"/><stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.08"/><stop offset="45%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="blurSoft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="26"/></filter>
+    <filter id="neonBlur" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="12"/></filter>
+    <filter id="sGlow" x="-22%" y="-22%" width="144%" height="144%">
+      <feDropShadow dx="0" dy="8" stdDeviation="5" flood-color="#a855f7" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+  
+  <rect x="18" y="18" width="476" height="476" rx="112" fill="url(#bgG)" stroke="#a855f7" stroke-opacity="0.34" stroke-width="6"/>
+  <rect x="24" y="24" width="464" height="224" rx="106" fill="url(#gloss)"/>
+  <ellipse cx="256" cy="256" rx="110" ry="82" fill="#a855f7" opacity="0.1" filter="url(#blurSoft)"/>
+  <g filter="url(#sGlow)">
+    <path d="M 148 242 C 110 180, 152 96, 258 96 C 324 96, 366 116, 386 144 C 374 166, 354 176, 326 172 C 304 168, 286 154, 252 154 C 204 154, 178 186, 188 222 C 194 242, 224 252, 256 256 C 212 262, 166 270, 148 242 Z" fill="url(#sMin)"/>
+    <path d="M 364 270 C 402 332, 360 416, 254 416 C 188 416, 146 396, 126 368 C 138 346, 158 336, 186 340 C 208 344, 226 358, 260 358 C 308 358, 334 326, 324 290 C 318 270, 288 260, 256 256 C 300 250, 346 242, 364 270 Z" fill="url(#sMin)"/>
+    
+    <rect x="198.5" y="228" width="15" height="56" rx="7.5" fill="url(#barG)" opacity="1"/><rect x="223.5" y="204" width="15" height="104" rx="7.5" fill="url(#barG)" opacity="1"/><rect x="248.5" y="179" width="15" height="154" rx="7.5" fill="url(#barCore)" opacity="1"/><rect x="273.5" y="204" width="15" height="104" rx="7.5" fill="url(#barG)" opacity="1"/><rect x="298.5" y="228" width="15" height="56" rx="7.5" fill="url(#barG)" opacity="1"/>
+  </g>
+</svg>
