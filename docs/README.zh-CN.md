@@ -23,6 +23,7 @@
 
 ## 目录
 
+- [界面预览](#界面预览)
 - [核心设计理念](#核心设计理念)
 - [1. 万级大库引擎、流式导入与低配防卡顿保护](#1-万级大库引擎流式导入与低配防卡顿保护)
 - [2. 极速搜索、组合筛选、频谱相似与多语种 AI](#2-极速搜索组合筛选频谱相似与多语种-ai)
@@ -37,6 +38,18 @@
 - [从源码运行与项目结构](#从源码运行与项目结构)
 - [常见问题](#常见问题)
 - [License 与第三方声明](#license-与第三方声明)
+
+---
+
+## 界面预览
+
+| 素材库与波形 | XY Control |
+|---|---|
+| ![SoundBin 素材库、波形与信息面板](../assets/screenshots/01-library.png) | ![XY Control 中频与增益映射](../assets/screenshots/02-xy-control.png) |
+
+| 多轨对比 | AI Studio |
+|---|---|
+| ![四轨多轨对比视图](../assets/screenshots/03-multi-compare.png) | ![AI Studio 语义检索](../assets/screenshots/04-ai-studio.png) |
 
 ---
 

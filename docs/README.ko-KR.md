@@ -23,6 +23,7 @@
 
 ## 목차
 
+- [스크린샷](#스크린샷)
 - [왜 SoundBin인가요?](#왜-soundbin인가요)
 - [1. 대용량 라이브러리 엔진 · 스트림 가져오기 · 저사양 보호](#1-대용량-라이브러리-엔진--스트림-가져오기--저사양-보호)
 - [2. 고속 검색 · 복합 필터 · 36차원 음향 유사 · 다국어 AI](#2-고속-검색--복합-필터--36차원-음향-유사--다국어-ai)
@@ -37,6 +38,18 @@
 - [소스에서 실행 및 빌드](#소스에서-실행-및-빌드)
 - [자주 묻는 질문 (FAQ)](#자주-묻는-질문-faq)
 - [라이선스 및 서드파티 고지](#라이선스-및-서드파티-고지)
+
+---
+
+## 스크린샷
+
+| 라이브러리와 파형 | XY Control |
+|---|---|
+| ![SoundBin 라이브러리, 파형, 정보 패널](../assets/screenshots/01-library.png) | ![XY Control EQ와 게인 매핑](../assets/screenshots/02-xy-control.png) |
+
+| 멀티 비교 | AI Studio |
+|---|---|
+| ![4트랙 멀티 비교 화면](../assets/screenshots/03-multi-compare.png) | ![AI Studio 의미 기반 검색](../assets/screenshots/04-ai-studio.png) |
 
 ---
 

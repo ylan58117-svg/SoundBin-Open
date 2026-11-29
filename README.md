@@ -23,6 +23,7 @@
 
 ## Table of Contents
 
+- [Screenshots](#screenshots)
 - [Why SoundBin?](#why-soundbin)
 - [1. Library Engine, Streaming Import & Low-Spec Protection](#1-library-engine-streaming-import--low-spec-protection)
 - [2. Instant Search, Compound Filters, Spectral Match & AI](#2-instant-search-compound-filters-spectral-match--ai)
@@ -37,6 +38,18 @@
 - [Running from Source & Project Structure](#running-from-source--project-structure)
 - [FAQ](#faq)
 - [License & Third-Party Notices](#license--third-party-notices)
+
+---
+
+## Screenshots
+
+| Library & waveform | XY Control |
+|---|---|
+| ![SoundBin library with waveform and inspector](assets/screenshots/01-library.png) | ![XY Control EQ and gain mapping](assets/screenshots/02-xy-control.png) |
+
+| Multi-Compare | AI Studio |
+|---|---|
+| ![Four-track multi-compare view](assets/screenshots/03-multi-compare.png) | ![AI Studio semantic search](assets/screenshots/04-ai-studio.png) |
 
 ---
 
