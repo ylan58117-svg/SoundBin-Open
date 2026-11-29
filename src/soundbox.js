@@ -14,6 +14,7 @@
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { mTr, mainErr } = require('./locales/main-i18n');
 
 const DEFAULT_BASE = 'http://127.0.0.1:17494';
 const RELEASES_PAGE = 'https://mirli.app/download';
@@ -60,15 +61,15 @@ async function request(route, opts = {}) {
     try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
     if (!res.ok) {
       const detail = data && (data.detail || data.error || data.message);
-      throw new SoundboxError(detail ? String(detail) : `SoundBox 返回 HTTP ${res.status}`, 'http_' + res.status);
+      throw new SoundboxError(detail ? String(detail) : mTr('ERR_SB_HTTP', { status: res.status }), 'http_' + res.status);
     }
     return data;
   } catch (err) {
     if (err && err.name === 'AbortError') {
-      throw new SoundboxError('连接 SoundBox 超时（127.0.0.1:17494）', 'timeout');
+      throw new SoundboxError(mTr('ERR_SB_TIMEOUT'), 'timeout');
     }
     if (err && err.cause && (err.cause.code === 'ECONNREFUSED' || err.cause.code === 'ECONNRESET')) {
-      throw new SoundboxError('SoundBox 没有在运行（127.0.0.1:17494 拒绝连接）', 'offline');
+      throw new SoundboxError(mTr('ERR_SB_OFFLINE'), 'offline');
     }
     throw err;
   } finally {
@@ -83,10 +84,10 @@ async function requestBinary(route, opts = {}) {
   const timer = setTimeout(() => ctl.abort(), timeout);
   try {
     const res = await fetch(baseUrl() + route, { signal: ctl.signal, headers: authHeaders({ accept: 'audio/wav' }) });
-    if (!res.ok) throw new SoundboxError(`下载生成结果失败（HTTP ${res.status}）`, 'download');
+    if (!res.ok) throw new SoundboxError(mTr('ERR_SB_DOWNLOAD_HTTP', { status: res.status }), 'download');
     return Buffer.from(await res.arrayBuffer());
   } catch (err) {
-    if (err && err.name === 'AbortError') throw new SoundboxError('下载生成结果超时', 'timeout');
+    if (err && err.name === 'AbortError') throw new SoundboxError(mTr('ERR_SB_DOWNLOAD_TIMEOUT'), 'timeout');
     throw err;
   } finally {
     clearTimeout(timer);
@@ -215,7 +216,7 @@ async function models() {
 async function launch() {
   const exe = await findInstall();
   if (!exe) {
-    return { ok: false, error: '没有找到 SoundBox 安装目录', installUrl: RELEASES_PAGE };
+    return mainErr('ERR_SB_NOT_FOUND', null, { installUrl: RELEASES_PAGE });
   }
   // 已经在跑就不重复拉起
   try {
@@ -232,7 +233,7 @@ async function launch() {
     child.unref();
     return { ok: true, started: true, path: exe };
   } catch (err) {
-    return { ok: false, error: '启动 SoundBox 失败：' + (err && err.message ? err.message : String(err)), path: exe };
+    return mainErr('ERR_SB_LAUNCH', { detail: err && err.message ? err.message : String(err) }, { path: exe });
   }
 }
 
@@ -249,8 +250,8 @@ const activeJobs = new Map();
 async function generate(payload, opts = {}) {
   const model = String(payload.model || '').trim();
   const prompt = String(payload.prompt || '').trim();
-  if (!model) throw new SoundboxError('先选一个 SoundBox 模型', 'bad_request');
-  if (!prompt) throw new SoundboxError('先写一句提示词', 'bad_request');
+  if (!model) throw new SoundboxError(mTr('ERR_SB_NO_MODEL'), 'bad_request');
+  if (!prompt) throw new SoundboxError(mTr('ERR_SB_NO_PROMPT'), 'bad_request');
 
   const body = {
     model,
@@ -269,7 +270,7 @@ async function generate(payload, opts = {}) {
   const started = Date.now();
   const job = await request('/api/generate', { method: 'POST', body, timeout: 30000 });
   const jobId = job && (job.job_id || job.jobId || job.id);
-  if (!jobId) throw new SoundboxError('SoundBox 没有返回 job_id', 'bad_response');
+  if (!jobId) throw new SoundboxError(mTr('ERR_SB_NO_JOB_RET'), 'bad_response');
   if (opts.onJob) {
     try { opts.onJob(jobId); } catch { /* 渲染层异常不影响生成 */ }
   }
@@ -281,8 +282,8 @@ async function generate(payload, opts = {}) {
     const deadline = started + 30 * 60 * 1000;
     let last = null;
     for (;;) {
-      if (stop.aborted) throw new SoundboxError('已取消生成', 'cancelled');
-      if (Date.now() > deadline) throw new SoundboxError('生成超时（30 分钟）', 'timeout');
+      if (stop.aborted) throw new SoundboxError(mTr('ERR_SB_CANCELLED'), 'cancelled');
+      if (Date.now() > deadline) throw new SoundboxError(mTr('ERR_SB_GEN_TIMEOUT'), 'timeout');
       let j;
       try {
         j = await request('/api/jobs/' + encodeURIComponent(jobId), { timeout: 15000 });
@@ -299,9 +300,9 @@ async function generate(payload, opts = {}) {
         const sounds = (j.result && Array.isArray(j.result.sounds)) ? j.result.sounds : [];
         const first = sounds[0];
         const soundId = typeof first === 'string' ? first : (first && (first.id || first.sound_id));
-        if (!soundId) throw new SoundboxError('生成完成但没有返回音频', 'no_result');
+        if (!soundId) throw new SoundboxError(mTr('ERR_SB_NO_RESULT'), 'no_result');
         const wav = await requestBinary('/files/' + encodeURIComponent(soundId) + '.wav', { timeout: 120000 });
-        if (!wav || wav.length < 44) throw new SoundboxError('下载到的 WAV 不完整', 'bad_wav');
+        if (!wav || wav.length < 44) throw new SoundboxError(mTr('ERR_SB_BAD_WAV'), 'bad_wav');
         return {
           jobId,
           soundId,
@@ -315,10 +316,10 @@ async function generate(payload, opts = {}) {
         };
       }
       if (j.status === 'error') {
-        throw new SoundboxError(j.error || j.message || 'SoundBox 生成失败', 'job_error');
+        throw new SoundboxError(j.error || j.message || mTr('ERR_SB_JOB_FAILED'), 'job_error');
       }
       if (j.status === 'cancelled') {
-        throw new SoundboxError('已取消生成', 'cancelled');
+        throw new SoundboxError(mTr('ERR_SB_CANCELLED'), 'cancelled');
       }
       await sleep(800);
     }
@@ -330,13 +331,13 @@ async function generate(payload, opts = {}) {
 /** 让 SoundBox 在后台下载模型；返回 job id，由调用方轮询进度。 */
 async function startModelDownload(modelId) {
   const id = String(modelId || '').trim();
-  if (!id) throw new SoundboxError('缺少模型 id', 'bad_request');
+  if (!id) throw new SoundboxError(mTr('ERR_SB_NO_MODEL_ID'), 'bad_request');
   const job = await request('/api/models/' + encodeURIComponent(id) + '/download', {
     method: 'POST',
     timeout: 30000
   });
   const jobId = job && (job.job_id || job.jobId || job.id);
-  if (!jobId) throw new SoundboxError('SoundBox 没有返回下载任务 id', 'bad_response');
+  if (!jobId) throw new SoundboxError(mTr('ERR_SB_NO_JOB_RET'), 'bad_response');
   return { ok: true, jobId: String(jobId), job };
 }
 
@@ -358,20 +359,20 @@ async function startRuntimeInstall() {
     timeout: 30000
   });
   const jobId = job && (job.job_id || job.jobId || job.id);
-  if (!jobId) throw new SoundboxError('SoundBox 没有返回运行时安装任务 id', 'bad_response');
+  if (!jobId) throw new SoundboxError(mTr('ERR_SB_NO_JOB_RET'), 'bad_response');
   return { ok: true, jobId: String(jobId), job };
 }
 
 /** 查询任意 job（生成 / 模型下载 / 运行时安装）。 */
 async function jobStatus(jobId) {
   const id = String(jobId || '').trim();
-  if (!id) throw new SoundboxError('缺少 job id', 'bad_request');
+  if (!id) throw new SoundboxError(mTr('ERR_SB_NO_JOB_ID'), 'bad_request');
   return request('/api/jobs/' + encodeURIComponent(id), { timeout: 10000 });
 }
 
 async function cancel(jobId) {
   const id = String(jobId || '').trim();
-  if (!id) return { ok: false, error: '缺少 job id' };
+  if (!id) return mainErr('ERR_SB_NO_JOB_ID');
   const live = activeJobs.get(id);
   if (live) live.aborted = true;
   try {

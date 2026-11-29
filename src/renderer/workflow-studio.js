@@ -15,6 +15,7 @@ import {
   suggestUcsForItem,
   getUcsMeta
 } from './ucs-engine.js';
+import { matchAdvFilter, describeAdvFilter } from './studio-enhancements.js';
 
 const BASKET_KEY = 'sbSoundBasketV1';
 const SMART_KEY = 'sbSmartColsV1';
@@ -366,6 +367,7 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, appl
       }
     }
     if (rule.format && rule.format !== 'all' && (it.ext || '').toLowerCase() !== rule.format.toLowerCase()) return false;
+    if (rule.advFilter && !matchAdvFilter(it, rule.advFilter, (n) => String(n || '').split('.').pop().toUpperCase())) return false;
     return true;
   }
 
@@ -375,7 +377,7 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, appl
     if (!smartCols.length) {
       const hint = document.createElement('div');
       hint.className = 'smart-empty';
-      hint.textContent = '点右上角 ＋ 把当前搜索保存为智能集合';
+      hint.textContent = '点右上角 ＋ 把当前搜索与筛选保存为智能集合';
       smartListEl.appendChild(hint);
       return;
     }
@@ -383,7 +385,8 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, appl
       const cnt = state.items.reduce((acc, it) => acc + (matchSmart(it, sc.rule) ? 1 : 0), 0);
       const row = document.createElement('div');
       row.className = 'side-item smart-item' + (activeSmartId === sc.id ? ' active' : '');
-      row.title = `条件：${sc.rule?.query || '全部'}${sc.rule?.format && sc.rule.format !== 'all' ? ' · ' + sc.rule.format : ''}`;
+      const advBits = describeAdvFilter(sc.rule?.advFilter);
+      row.title = `条件：${sc.rule?.query || '全部'}${sc.rule?.format && sc.rule.format !== 'all' ? ' · ' + sc.rule.format : ''}${advBits.length ? ' · ' + advBits.join(' ') : ''}`;
       const dot = document.createElement('span'); dot.className = 'dot smart';
       const lbl = document.createElement('span'); lbl.className = 'side-label'; lbl.textContent = sc.name;
       const num = document.createElement('span'); num.className = 'side-count'; num.textContent = String(cnt);
@@ -434,6 +437,20 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, appl
     getSmartCols: () => smartCols.slice(),
     refreshSmarts: renderSmarts,
     refreshUcs: () => { populateUcsCatSelect(elUcsSearch.value); renderUcsPreview(); },
-    clearSmartActive: () => { activeSmartId = null; renderSmarts(); }
+    clearSmartActive: () => { activeSmartId = null; renderSmarts(); },
+    relinkPaths: (pairs) => {
+      if (!Array.isArray(pairs) || !pairs.length) return 0;
+      const map = new Map(pairs.map((p) => [p.oldPath, p.newPath]));
+      let moved = 0;
+      for (const b of basket) {
+        if (map.has(b.path)) {
+          b.path = map.get(b.path);
+          b.name = b.path.split(/[\\/]/).pop() || b.name;
+          moved++;
+        }
+      }
+      if (moved) { saveBasket(); renderBasket(); }
+      return moved;
+    }
   };
 }

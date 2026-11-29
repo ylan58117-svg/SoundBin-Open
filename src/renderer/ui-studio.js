@@ -9,6 +9,8 @@
    3. 实时对数频谱仪（Live Spectrum MVP）与底部总输出实时电平表（Output Meter）
    ========================================================================== */
 
+import { tPair } from './i18n.js';
+
 export const STUDIO_THEMES = [
   {
     id: 'obsidian-acoustic',
@@ -422,6 +424,7 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
   if (!bar) return { sync: () => {}, setMode: async () => {} };
   let curtainEnabled = false;
   let curtainCollapsed = false;
+  let curtainEdge = 'top';
 
   const pill = document.getElementById('curtainPill');
   const handle = document.getElementById('curtainHandle');
@@ -439,8 +442,13 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
     document.body.classList.toggle('win-float-pinned', cActive);
     document.body.classList.toggle('curtain-mode', cActive);
     document.body.classList.toggle('curtain-collapsed', cActive && curtainCollapsed);
+    document.body.dataset.curtainEdge = curtainEdge;
     if (pill) pill.classList.toggle('hidden', !(cActive && curtainCollapsed));
-    if (handle) handle.classList.toggle('hidden', !(cActive && !curtainCollapsed));
+    if (handle) {
+      handle.classList.toggle('hidden', !(cActive && !curtainCollapsed));
+      const arrow = curtainEdge === 'bottom' ? '▼' : curtainEdge === 'left' ? '◀' : curtainEdge === 'right' ? '▶' : '▲';
+      handle.textContent = `${arrow} 收起窗帘`;
+    }
     return mode;
   };
 
@@ -496,6 +504,7 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
       if (!m) return;
       curtainEnabled = !!m.enabled;
       curtainCollapsed = !!m.collapsed;
+      if (m.edge) curtainEdge = m.edge;
       sync();
     });
   }
@@ -504,6 +513,7 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
       if (r && typeof r.enabled === 'boolean') {
         curtainEnabled = r.enabled;
         curtainCollapsed = !!r.collapsed;
+        if (r.edge) curtainEdge = r.edge;
         sync();
       }
     }).catch(() => {});
@@ -514,7 +524,7 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
     sync,
     setMode,
     toggleCurtain,
-    getCurtainState: () => ({ enabled: curtainEnabled, collapsed: curtainCollapsed })
+    getCurtainState: () => ({ enabled: curtainEnabled, collapsed: curtainCollapsed, edge: curtainEdge })
   };
 }
 
@@ -722,7 +732,10 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
       const sigDb = sampleDbAtFreq(hz, sr);
       const hzStr = hz >= 1000 ? `${(hz / 1000).toFixed(2)} kHz` : `${Math.round(hz)} Hz`;
       const sigStr = sigDb <= -105 ? '-∞ dB' : `${sigDb.toFixed(1)} dBFS`;
-      const label = `${hzStr}  ·  曲线 ${sigStr}（光标 ${dbAtCursor.toFixed(0)} dB）`;
+      const label = tPair(
+        `${hzStr}  ·  曲线 ${sigStr}（光标 ${dbAtCursor.toFixed(0)} dB）`,
+        `${hzStr}  ·  Curve ${sigStr} (Cursor ${dbAtCursor.toFixed(0)} dB)`
+      );
       ctx.font = '600 10px "Cascadia Mono", Consolas, monospace';
       const tw = ctx.measureText(label).width;
       const bx = Math.max(6, Math.min(hoverX + 10, W - tw - 16));
@@ -883,7 +896,7 @@ export function initIconSkinSwitcher({ sb, toast, onSkinChange } = {}) {
   function applyDom() {
     const id = skinId();
     const src = `../assets/icons/${id}.png`;
-    for (const elId of ['brandIconImg', 'splashLogoImg', 'curtainPillIco', 'iconHeroImg']) {
+    for (const elId of ['brandIconImg', 'splashLogoImg', 'curtainPillIco', 'iconHeroImg', 'aboutIconImg']) {
       const img = document.getElementById(elId);
       if (img) img.src = src;
     }

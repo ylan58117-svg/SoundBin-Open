@@ -15,7 +15,7 @@
     <div class="splash-card">
       <img class="splash-logo" id="splashLogoImg" src="../assets/icons/tech-blue--standard.png" alt="SoundBin" />
       <div class="splash-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-      <div class="splash-title">SoundBin <span class="splash-ver">2.1.11</span></div>
+      <div class="splash-title">SoundBin <span class="splash-ver">2.7.0</span></div>
       <div class="splash-sub">Your Sound. Your Workflow. Your SoundBin.</div>
       <div class="splash-status" id="splashStatus">正在初始化工作台…</div>
       <div class="splash-track"><div class="splash-fill" id="splashFill"></div></div>
@@ -48,48 +48,50 @@
         <img class="brand-ico" id="brandIconImg" src="../assets/icons/tech-blue--standard.png" alt="" />
       </div>
       <span class="brand-name">SoundBin</span>
-      <span class="brand-ver">2.1.11</span>
+      <span class="brand-ver">2.7.0</span>
+      <button id="btnGithubRepo" class="brand-gh-btn" type="button" title="SoundBin 开源仓库 (GPL-3.0) · 点击访问 GitHub">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.3 9.3 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"/></svg>
+      </button>
     </div>
 
-    <div class="search-wrap">
-      <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true">
-        <circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8" />
-        <path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-      </svg>
-      <input id="search" type="text" spellcheck="false" autocomplete="off"
-             placeholder="搜名称 / 描述 / UCS…（Shift+回车直接 AI 搜）" />
-      <kbd class="search-kbd" id="searchKbd" aria-hidden="true">Ctrl+F</kbd>
-      <button id="searchClear" class="icon-btn tiny hidden" title="清除搜索">✕</button>
-      <button id="btnSearchToAi" class="search-ai-btn" type="button" title="直接用当前内容发起 AI 语义检索 (Shift+Enter)">✦ AI</button>
+    <div class="titlebar-drag-zone" aria-hidden="true">
+      <div class="titlebar-pill" id="titlebarPill">
+        <span id="titleScope">全部素材</span>
+        <span class="tb-dot">·</span>
+        <span id="titleCount">0 条</span>
+        <span class="tb-now hidden" id="titleNowPlaying"></span>
+      </div>
     </div>
 
     <div class="titlebar-actions">
-      <div class="win-mode-bar" id="winModeBar" role="group" aria-label="窗口工作模式">
-        <button type="button" class="win-mode-btn active" data-win-mode="normal" title="普通桌面窗口">窗口</button>
-        <button type="button" class="win-mode-btn" data-win-mode="float" title="顶部窗帘拉条悬浮窗：一直悬浮在 DAW 上方，点一下收起到屏幕顶边/拉下来 (Ctrl+Alt+C)">拉帘</button>
-        <button type="button" class="win-mode-btn" data-win-mode="dock" title="侧边自动隐藏贴边栏 (Ctrl+Alt+S)">贴边</button>
-      </div>
       <button id="btnImport" class="btn accent-soft" title="导入音频文件或整个素材文件夹">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v10M12 15l-3.4-3.4M12 15l3.4-3.4M4 17.6v1.4A1 1 0 0 0 5 20h14a1 1 0 0 0 1-1v-1.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
         导入<span class="caret">▾</span>
-      </button>
-      <button id="btnInfoToggle" class="btn ghost info-toggle-btn" title="音频信息检查器：显示 / 隐藏右侧元数据、频谱与封面详情 (Ctrl+I)" aria-pressed="false">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.2" y="4.5" width="17.6" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M14.6 4.5v15" stroke="currentColor" stroke-width="1.6"/></svg>
-        信息
-      </button>
-      <button id="btnBasket" class="btn ghost basket-entry" title="Sound Basket 声音收集篮：跨库临时收集、一键拖入 DAW (快捷键 B 加入选中)">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 10h14l-1.5 9h-11L5 10zm3.5-5L6 10m9.5-5L18 10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        收集篮<span class="basket-badge hidden" id="basketBadge">0</span>
-      </button>
-      <button id="btnUcsHub" class="btn ghost ucs-entry" title="UCS 智能整理导出：按一句话需求或选中素材，一键匹配官方 UCS v8.2.1 规范并安全复制重命名导出 (Ctrl+U)">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9a1.5 1.5 0 0 1-1.5 1.5h-14A1.5 1.5 0 0 1 3.5 17.5v-11z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 13.5h6m-2.5-2.5 2.5 2.5-2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        UCS 整理
       </button>
       <button id="btnAiTool" class="btn ghost ai-entry" title="AI 工作台：语义检索 / 本地与云端音效生成（Ctrl+K）">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3zM18.5 16l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z" fill="currentColor"/></svg>
         AI 工具
       </button>
-      <button id="btnTheme" class="btn ghost icon-only" title="界面主题：Studio Pro / 现代极简 / 赛博声学 / 明亮工作室">
+      <span class="tb-sep" aria-hidden="true"></span>
+      <button id="btnBasket" class="btn ghost quiet basket-entry" title="Sound Basket 声音收集篮 (快捷键 B)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 10h14l-1.5 9h-11L5 10zm3.5-5L6 10m9.5-5L18 10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        收集篮<span class="basket-badge hidden" id="basketBadge">0</span>
+      </button>
+      <button id="btnUcsHub" class="btn ghost quiet ucs-entry" title="UCS 智能整理导出 (Ctrl+U)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5h6l2 2h9v9a1.5 1.5 0 0 1-1.5 1.5h-14A1.5 1.5 0 0 1 3.5 17.5v-11z" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 13.5h6m-2.5-2.5 2.5 2.5-2.5 2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        UCS 整理
+      </button>
+      <button id="btnInfoToggle" class="btn ghost quiet info-toggle-btn" title="右侧音频信息检查器 (Ctrl+I)" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.2" y="4.5" width="17.6" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M14.6 4.5v15" stroke="currentColor" stroke-width="1.6"/></svg>
+        信息
+      </button>
+      <span class="tb-sep" aria-hidden="true"></span>
+      <div class="win-mode-bar" id="winModeBar" role="group" aria-label="窗口工作模式">
+        <button type="button" class="win-mode-btn active" data-win-mode="normal" title="普通桌面窗口">窗口</button>
+        <button type="button" class="win-mode-btn" data-win-mode="float" title="顶部窗帘拉条悬浮窗 (Ctrl+Alt+C)">拉帘</button>
+        <button type="button" class="win-mode-btn" data-win-mode="dock" title="侧边自动隐藏贴边栏 (Ctrl+Alt+S)">贴边</button>
+      </div>
+      <button id="btnTheme" class="btn ghost icon-only" title="外观主题切换">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.4 0 2.5-1.1 2.5-2.5 0-.6-.2-1.2-.6-1.6-.4-.4-.6-1-.6-1.6 0-1.4 1.1-2.5 2.5-2.5H17a4 4 0 0 0 4-4c0-3.3-4-5.8-9-5.8z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="8" cy="10" r="1.2" fill="currentColor"/><circle cx="11.5" cy="7.5" r="1.2" fill="currentColor"/><circle cx="15.5" cy="9.5" r="1.2" fill="currentColor"/></svg>
       </button>
       <button id="btnSettings" class="btn ghost icon-only" title="设置">
@@ -149,18 +151,80 @@
     </aside>
 
     <section class="content">
+      <div class="search-toolbar" id="searchToolbar">
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8" />
+            <path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <input id="search" type="text" spellcheck="false" autocomplete="off"
+                 placeholder="搜名称 / 描述 / 备注 / UCS…（Shift+回车直接 AI 搜）" />
+          <kbd class="search-kbd" id="searchKbd" aria-hidden="true">Ctrl+F</kbd>
+          <button id="searchClear" class="icon-btn tiny hidden" title="清除搜索">✕</button>
+          <button id="btnSearchToAi" class="search-ai-btn" type="button" title="直接用当前内容与条件发起 AI 语义检索 (Shift+Enter)">✦ AI</button>
+        </div>
+        <button id="btnFilterToggle" class="btn ghost filter-toggle-btn" type="button" title="展开 / 收起组合式技术参数筛选条" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18l-7 8v5l-4 2v-7L3 5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+          筛选<span class="filter-badge hidden" id="filterBadge">0</span>
+        </button>
+        <button id="btnColConfig" class="btn ghost icon-only" type="button" title="自定义列表显示列（也可右键表头）">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 4v16M15 4v16" stroke="currentColor" stroke-width="1.5"/></svg>
+        </button>
+      </div>
+
+      <div class="adv-filter-bar hidden" id="advFilterBar">
+        <label class="flt-item"><span>时长</span>
+          <select id="fltDurPreset"><option value="">全部</option><option value="0-2">≤ 2 秒</option><option value="2-10">2 – 10 秒</option><option value="10-60">10 – 60 秒</option><option value="60-">> 60 秒</option><option value="custom">自定义…</option></select>
+        </label>
+        <span class="flt-custom hidden" id="fltDurCustom">
+          <input id="fltDurMin" type="number" min="0" step="0.5" placeholder="最小s" /><span class="flt-dash">–</span><input id="fltDurMax" type="number" min="0" step="0.5" placeholder="最大s" />
+        </span>
+        <label class="flt-item"><span>声道</span>
+          <select id="fltChannels"><option value="">全部</option><option value="1">单声道</option><option value="2">立体声</option><option value="3+">多声道</option></select>
+        </label>
+        <label class="flt-item"><span>采样率</span>
+          <select id="fltSampleRate"><option value="">全部</option><option value="44100">44.1 kHz</option><option value="48000">48 kHz</option><option value="96000+">≥ 96 kHz</option></select>
+        </label>
+        <label class="flt-item"><span>位深</span>
+          <select id="fltBitDepth"><option value="">全部</option><option value="16">16 bit</option><option value="24">24 bit</option><option value="32">32 bit</option></select>
+        </label>
+        <label class="flt-item"><span>格式</span>
+          <select id="fltFormat"><option value="">全部</option><option value="WAV">WAV</option><option value="FLAC">FLAC</option><option value="MP3">MP3</option><option value="AIFF">AIFF</option><option value="OGG">OGG</option><option value="M4A">M4A</option></select>
+        </label>
+        <label class="flt-item"><span>评分</span>
+          <select id="fltRating"><option value="">全部</option><option value="5">5 ★</option><option value="4+">≥ 4 ★</option><option value="3+">≥ 3 ★</option><option value="1+">已评分</option><option value="0">未评分</option></select>
+        </label>
+        <label class="flt-item"><span>UCS</span>
+          <select id="fltUcsCat"><option value="">全部大类</option></select>
+        </label>
+        <div class="flt-ops">
+          <button id="btnFilterToAi" class="btn small accent-soft" type="button" title="按当前筛选条件 + 搜索词直接 AI 语义检索">✦ AI 联合搜</button>
+          <button id="btnFilterReset" class="btn small ghost" type="button">清空</button>
+        </div>
+      </div>
+
+      <div class="missing-banner hidden" id="missingBanner" role="status">
+        <span class="missing-banner-ico" aria-hidden="true">⚠</span>
+        <span class="missing-banner-text" id="missingBannerText">检测到 0 条素材路径丢失</span>
+        <div class="missing-banner-ops">
+          <button id="btnBannerRelink" class="btn small accent-soft" type="button">一键重定位目录…</button>
+          <button id="btnBannerCheck" class="btn small ghost" type="button">重新扫描</button>
+        </div>
+      </div>
+
       <div class="list-header" id="listHeader">
-        <div class="col col-idx">#</div>
-        <div class="col col-art"></div>
-        <div class="col col-name">名称</div>
-        <div class="col col-desc">描述</div>
-        <div class="col col-dur sortable" data-sort="duration">时长</div>
-        <div class="col col-fmt sortable" data-sort="format">格式</div>
-        <div class="col col-sr sortable" data-sort="sampleRate">采样率</div>
-        <div class="col col-bd sortable" data-sort="bitDepth">位深</div>
-        <div class="col col-ch sortable" data-sort="channels">声道</div>
-        <div class="col col-size sortable" data-sort="size">大小</div>
-        <div class="col col-path">路径</div>
+        <div class="col col-idx" data-col="idx">#</div>
+        <div class="col col-art" data-col="art"></div>
+        <div class="col col-name" data-col="name">名称</div>
+        <div class="col col-desc" data-col="desc">描述</div>
+        <div class="col col-rating sortable" data-col="rating" data-sort="rating">评分</div>
+        <div class="col col-dur sortable" data-col="dur" data-sort="duration">时长</div>
+        <div class="col col-fmt sortable" data-col="fmt" data-sort="format">格式</div>
+        <div class="col col-sr sortable" data-col="sr" data-sort="sampleRate">采样率</div>
+        <div class="col col-bd sortable" data-col="bd" data-sort="bitDepth">位深</div>
+        <div class="col col-ch sortable" data-col="ch" data-sort="channels">声道</div>
+        <div class="col col-size sortable" data-col="size" data-sort="size">大小</div>
+        <div class="col col-path" data-col="path">路径</div>
       </div>
 
       <div class="list-body" id="listBody">
@@ -182,6 +246,7 @@
       <div class="sel-bar hidden" id="selBar" role="status" aria-live="polite">
         <span class="sel-bar-count" id="selBarCount">已选 0 条</span>
         <span class="sel-bar-drag" id="selBarDrag" draggable="true" title="按住此处或按住列表中任意选中行，直接拖入 DAW 批量导入">⠿ 拖入 DAW</span>
+        <button type="button" class="sel-bar-btn accent-soft hidden" id="selBarCompare" title="把选中的 2~6 条音频送入多轨实时叠加对比">多轨对比</button>
         <button type="button" class="sel-bar-btn" id="selBarUcs" title="把当前选中的音频送入 UCS 智能整理导出">UCS 整理</button>
         <button type="button" class="sel-bar-btn ghost" id="selBarClear" title="取消多选 (Esc)">✕</button>
       </div>
@@ -190,8 +255,12 @@
     <div class="info-splitter" id="infoSplit" title="拖动调整右侧信息栏宽度"></div>
     <div class="settings-head">
       <h3 id="infoTitle">音频信息</h3>
-      <button class="icon-btn" id="infoClose">✕</button>
+      <div class="info-head-ops">
+        <button class="icon-btn" id="btnInfoCustomize" type="button" title="自定义显示的元数据区块与字段">⚙</button>
+        <button class="icon-btn" id="infoClose">✕</button>
+      </div>
     </div>
+    <div class="info-cust-popover hidden" id="infoCustPopover"></div>
     <div class="settings-body" id="infoBody"></div>
   </aside>
   </main>
@@ -223,15 +292,83 @@
       </div>
       <div class="wave-tools">
         <button class="chip" id="chipZoom" title="波形缩放：T 放大 / R 缩小 · 滚轮在指针处缩放 · Shift+滚轮平移 · 双击还原">×1</button>
-        <button class="chip hidden" id="chipTrim" title="把选区导出成 WAV 并加入列表 (Ctrl+E)">导出选区</button>
         <button class="chip on" id="chipWaveGain" title="波形显示增益：适应 / 实际">波形 适应</button>
-        <button class="chip" id="chipLiveSpec" title="实时对数频谱仪：播放时实时显示 20Hz–20kHz 频率曲线，暂停时冻结">实时频谱</button>
-        <button class="chip" id="chipSimilar" title="找听感相似 (Ctrl+Shift+F)：按音色与冲击特征找相似音效">找听感相似</button>
-        <button class="chip" id="chipXyPad" title="XY Control：正交二维实时调制滤波、混响、延时、距离空间与声像">XY Control</button>
-        <button class="chip" id="chipLoop" title="循环播放 (L)">循环</button>
-        <button class="chip" id="chipMono" title="单声道监听 (S)">单声道</button>
+        <button class="chip" id="chipLiveSpec" title="实时对数频谱仪：播放时实时显示 20Hz–20kHz 频率曲线">实时频谱</button>
+        <span class="wave-sep" aria-hidden="true"></span>
+        <button class="chip hidden" id="chipTrim" title="把选区导出成 WAV 并加入列表 (Ctrl+E)">导出选区</button>
+        <button class="chip" id="chipSimilar" title="找听感相似 (Ctrl+Shift+F)">找听感相似</button>
+        <button class="chip" id="chipXyPad" title="XY Control：正交二维实时调制">XY Control</button>
+        <button class="chip" id="chipCompare" title="多轨实时叠加对比（最多 6 轨）：分轨/叠画、独立 Solo/增益、偏移与多轨频谱">多轨对比</button>
         <span class="wave-timecode" id="waveTime">00:00.000</span>
       </div>
+    </div>
+    <div class="wave-ch-bar hidden" id="waveChBar">
+      <span class="wave-ch-badge mono" id="waveChBadge">5.1 · 6ch</span>
+      <div class="wave-ch-pills" id="waveChPills"></div>
+      <div class="wave-ch-ops">
+        <button type="button" class="chip tiny" id="btnChDragAll" draggable="true" title="按住直接将全部拆分后的单声道轨一次性拖入 DAW">拖出全拆轨</button>
+        <button type="button" class="chip tiny" id="btnChExportAll" title="将全部声道无损拆分为独立单声道 WAV 到指定目录">拆轨导出…</button>
+      </div>
+    </div>
+    <div class="pitch-pop hidden" id="pitchPop" role="dialog" aria-label="变调与变速">
+      <div class="pitch-pop-head">
+        <span class="pitch-pop-title">变调 / 变速 (Varispeed)</span>
+        <span class="pitch-pop-val mono" id="pitchPopVal">0.0 st · 1.00×</span>
+        <button type="button" class="pitch-pop-reset" id="pitchPopReset" title="重置为原速原调">重置</button>
+      </div>
+      <input type="range" class="pitch-slider" id="pitchSlider" min="-12" max="12" step="0.5" value="0" />
+      <div class="pitch-presets" id="pitchPresets">
+        <button type="button" data-st="-12">-12</button>
+        <button type="button" data-st="-7">-7</button>
+        <button type="button" data-st="-5">-5</button>
+        <button type="button" data-st="-2">-2</button>
+        <button type="button" data-st="0" class="zero">0</button>
+        <button type="button" data-st="2">+2</button>
+        <button type="button" data-st="5">+5</button>
+        <button type="button" data-st="7">+7</button>
+        <button type="button" data-st="12">+12</button>
+      </div>
+      <div class="pitch-pop-hint">磁带联动变调变速 · 拖入 DAW 或导出选区时自动无损烘焙</div>
+    </div>
+    <div class="fade-pop hidden" id="fadePop" role="dialog" aria-label="淡入淡出曲线与预设">
+      <div class="fade-pop-head">
+        <span class="fade-pop-title">淡入淡出</span>
+        <span class="fade-pop-val mono" id="fadePopVal">未启用</span>
+        <button type="button" class="pitch-pop-reset" id="fadePopClear" title="清除淡入淡出 (Shift+F)">清除</button>
+      </div>
+      <div class="fade-target-row" id="fadeTargetSeg" role="tablist">
+        <button type="button" data-fade-target="in" class="on">淡入曲线</button>
+        <button type="button" data-fade-target="out">淡出曲线</button>
+        <button type="button" data-fade-target="both">联动同步</button>
+      </div>
+      <div class="fade-curve-grid" id="fadeCurveGrid">
+        <button type="button" data-curve="convex" title="上凸弧（快进 / 等功率）">
+          <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 Q6 3 26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>上凸</span>
+        </button>
+        <button type="button" data-curve="linear" title="直斜线（线性匀速）">
+          <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 L26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>直线</span>
+        </button>
+        <button type="button" data-curve="concave" title="下凹弧（慢进 / 指数长尾）">
+          <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 Q22 13 26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>下凹</span>
+        </button>
+        <button type="button" data-curve="scurve" title="S 型（首尾平缓过渡）">
+          <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 C12 14 16 2 26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <span>S 型</span>
+        </button>
+      </div>
+      <div class="fade-ratio-row" id="fadeRatioRow">
+        <button type="button" data-fade-preset="declick" title="首尾各 15ms 防爆音"><b>防爆音</b><em data-est="declick">15ms</em></button>
+        <button type="button" data-fade-preset="p5" title="按当前音频/选区长度的 5% 淡入淡出"><b>5%</b><em data-est="p5">--</em></button>
+        <button type="button" data-fade-preset="p15" title="按当前音频/选区长度的 15% 淡入淡出"><b>15%</b><em data-est="p15">--</em></button>
+        <button type="button" data-fade-preset="p30" title="按当前音频/选区长度的 30% 淡入淡出"><b>30%</b><em data-est="p30">--</em></button>
+      </div>
+      <div class="fade-batch-row hidden" id="fadeBatchRow">
+        <label class="fade-batch-chk"><input type="checkbox" id="fadeBatchChk" /> <span id="fadeBatchLabel">应用到已选 2 条（拖入 DAW 一并生效）</span></label>
+      </div>
+      <div class="pitch-pop-hint">按 F 淡入到播放指针 · 按 G 从指针淡出 · 拖拽斜线中点可自由弯折弧度</div>
     </div>
     <div class="wave-canvas-wrap" id="waveWrap">
       <canvas id="waveCanvas"></canvas>
@@ -345,6 +482,15 @@
       </button>
     </div>
 
+    <div class="transport-center" id="transportCenter">
+      <button class="chip" id="chipLoop" title="循环播放 (L)">循环</button>
+      <button class="chip" id="chipMono" title="单声道监听 (S)">单声道</button>
+      <button class="chip" id="chipSkipSilence" title="跳过开头静音：播放时自动跳过开头空白，直接从起音处试听（有裁剪选区时以选区为准）">去静音</button>
+      <span class="wave-sep" aria-hidden="true"></span>
+      <button class="chip" id="chipFade" title="淡入淡出：点击选曲线与比例预设 / F 淡入到指针 / G 指针后淡出 / 拖拽顶角与斜线调节">淡入淡出</button>
+      <button class="chip" id="chipPitch" title="一键变调 / 变速试听 (Varispeed)：点击调节推子，右键一键归零；拖入 DAW 自动烘焙">变调</button>
+    </div>
+
     <div class="transport-right">
       <div class="meter-wrap" title="实时总输出电平表（带峰值保持）">
         <span class="meter-label">OUT</span>
@@ -370,20 +516,25 @@
     </div>
   </footer>
 
-  <!-- ===================== Settings drawer ===================== -->
+  <!-- ===================== Settings modal (2.2.0 centered dual-column) ===================== -->
   <div class="settings-scrim hidden" id="settingsScrim"></div>
-  <aside class="settings hidden" id="settings">
+  <aside class="settings hidden" id="settings" data-ai-sub="agent">
     <div class="settings-head">
-      <h3>设置</h3>
-      <button class="icon-btn" id="settingsClose">✕</button>
+      <div class="settings-head-title">
+        <h3>设置</h3>
+        <span class="settings-head-sub">SoundBin 2.7.0</span>
+      </div>
+      <button class="icon-btn" id="settingsClose" title="关闭设置 (Esc)">✕</button>
     </div>
-    <div class="settings-tabs" id="settingsTabs">
-      <button type="button" class="settings-tab active" data-tab="general">常规</button>
-      <button type="button" class="settings-tab" data-tab="appearance">个性化</button>
-      <button type="button" class="settings-tab" data-tab="data">数据与位置</button>
-      <button type="button" class="settings-tab" data-tab="ai">AI 与插件</button>
-    </div>
-    <div class="settings-body">
+    <div class="settings-shell">
+      <nav class="settings-tabs" id="settingsTabs" aria-label="设置分类">
+        <button type="button" class="settings-tab active" data-tab="general">常规</button>
+        <button type="button" class="settings-tab" data-tab="appearance">个性化</button>
+        <button type="button" class="settings-tab" data-tab="data">数据与存储</button>
+        <button type="button" class="settings-tab" data-tab="ai">AI 与插件</button>
+        <button type="button" class="settings-tab" data-tab="about">关于与开源</button>
+      </nav>
+      <div class="settings-body">
       <div class="setting" data-group="appearance" id="themeStyleSection">
         <label>界面主题风格</label>
         <p class="setting-desc">首推「黑曜石声学」多层级硬件机架风格，与方案一图标质感统一。</p>
@@ -446,6 +597,19 @@
           </div>
         </div>
       </div>
+      <div class="setting" data-group="general" id="langSection">
+        <label>界面语言</label>
+        <div class="setting-row">
+          <select id="selLang" class="lang-select" data-i18n-skip="1" aria-label="Interface Language">
+            <option value="en-US">English</option>
+            <option value="zh-CN">简体中文</option>
+            <option value="zh-TW">繁體中文</option>
+            <option value="ja-JP">日本語</option>
+            <option value="ko-KR">한국어</option>
+          </select>
+        </div>
+        <p class="setting-desc small">即时切换界面语言，无需重启。</p>
+      </div>
       <div class="setting" data-group="general">
         <label>音效缓存</label>
         <div class="setting-row">
@@ -453,75 +617,112 @@
           <button class="btn small" id="btnClearCache">清空缓存</button>
         </div>
       </div>
-      <div class="setting" data-group="data" id="dbEngineSection">
-        <label>SQLite + FTS5 + 频谱索引引擎（5TB~10TB 优化）</label>
-        <p class="setting-desc mono" id="dbEngineStats">引擎：SQLite WAL + FTS5 全文索引 · 读取中…</p>
-        <div class="setting-row wrap">
-          <button class="btn small accent-soft" id="btnSpecIndexAll" title="后台为全库 PCM 音效提取 16 频段 FFT 频谱指纹并存入 SQLite">建立全库频谱索引</button>
-          <button class="btn small" id="btnDbVacuum" title="回收已删除记录占用的磁盘空间并合并 WAL 日志">压缩优化 (VACUUM)</button>
-          <button class="btn small" id="btnDbExportJson" title="导出一份完整便携 library.json 备份">导出 JSON 备份…</button>
+      <div class="setting" data-group="general" id="perfSection">
+        <label>性能保护与快捷悬浮球</label>
+        <div class="field">
+          <label>低配防卡顿模式</label>
+          <div class="seg" id="segLowSpecMode">
+            <button type="button" class="seg-btn active" data-v="auto">自动</button>
+            <button type="button" class="seg-btn" data-v="on">开启</button>
+            <button type="button" class="seg-btn" data-v="off">关闭</button>
+          </div>
+          <p class="setting-desc small mono" id="perfHwInfo">检测硬件中…</p>
         </div>
-      </div>
-      <div class="setting" data-group="data" id="ucsTableSection">
-        <label>UCS 通用音效分类表（v8.2.1 官方中英双语）</label>
-        <p class="setting-desc mono" id="ucsTableStats">当前表：UCS v8.2.1 官方中英双语表（753 条官方 CatID）</p>
-        <div class="setting-row wrap">
-          <button class="btn small" id="btnUcsImport" title="导入自定义 UCS CSV 或 JSON 分类表">导入自定义 UCS 表…</button>
-          <button class="btn small ghost" id="btnUcsReset" title="恢复内置 UCS v8.2.1 官方表">恢复内置 v8.2.1</button>
-        </div>
-      </div>
-      <div class="setting" data-group="data" id="prefsSyncSection">
-        <label>跨版本配置继承与迁移</label>
-        <p class="setting-desc">本机升级便携版时，已加密的 AI 密钥、界面主题、图标与 UCS 偏好将自动继承；也可手动导出纯外观配置分享给团队（绝不含密钥与素材库）。</p>
-        <div class="setting-row wrap">
-          <button class="btn small" id="btnPrefsExport" title="导出主题、图标、外观与 UCS 规则配置 JSON（不含密钥）">导出个性配置…</button>
-          <button class="btn small" id="btnPrefsImport" title="导入已保存的 SoundBin 个性配置 JSON">导入个性配置…</button>
-        </div>
-      </div>
-      <div class="setting" data-group="data">
-        <label>资料库位置</label>
-        <p class="setting-desc mono" id="userDataPath">—</p>
         <div class="setting-row">
-          <button class="btn small" id="btnOpenUserData">打开目录</button>
+          <label class="switch"><input id="chkAutoSpectral" type="checkbox" checked /><span class="track"><span class="knob"></span></span></label>
+          <span class="muted">空闲时后台静默学习听感特征（导入期间自动暂停）</span>
+        </div>
+        <div class="setting-row" style="margin-top:6px">
+          <label class="switch"><input id="chkOrbAlways" type="checkbox" checked /><span class="track"><span class="knob"></span></span></label>
+          <span class="muted">常驻可拖动快捷悬浮球（导入进度 + 快捷工具箱）</span>
         </div>
       </div>
-      <div class="setting" data-group="data" id="cleanupSection">
-        <label>清理维护</label>
-        <p class="setting-desc" id="cleanupStats">—</p>
-        <div class="setting-row wrap">
-          <button class="btn small" id="btnCleanupNow">一键清理</button>
-          <button class="btn small" id="btnPurgeMissing">清除丢失音频</button>
-          <button class="btn small" id="btnPurgeEmptyCats">清除空分类</button>
-          <button class="btn small" id="btnClearCategories" title="分类全删，分类里的音频一并从清单移除（磁盘文件不动）">清空所有分类（含音频）</button>
-        </div>
-      </div>
+      <div class="settings-tier" data-group="data">素材维护与同步</div>
       <div class="setting" data-group="data" id="relinkSection">
         <label>找回丢失素材</label>
         <p class="setting-desc" id="relinkStats">—</p>
         <div class="setting-row wrap">
-          <button class="btn small" id="btnRelinkCheck">重新检查（插上盘就点这个）</button>
-          <button class="btn small" id="btnRelinkFolder" title="盘符或目录变了：选新的根目录，按同名文件重新对上">按新位置找回…</button>
+          <button class="btn small accent-soft" id="btnRelinkFolder" title="盘符变更或目录整体迁移时，指定新根目录智能批量重定位">按新位置重定位…</button>
+          <button class="btn small" id="btnRelinkCheck">重新扫描原路径</button>
         </div>
-        <p class="setting-desc">插上移动硬盘后会自动重新检查（每 30 秒一次），也可以手动点左边那个。</p>
+        <p class="setting-desc small">插入移动硬盘后也会自动每 30 秒后台复检，找回后自动恢复。</p>
       </div>
-      <div class="setting" data-group="data" id="storageSection">
-        <label>数据位置（换盘就搬走）</label>
-        <p class="setting-desc mono" id="storagePath">—</p>
-        <div class="setting-row wrap">
-          <button class="btn small" id="btnStorageOpen">打开目录</button>
-          <button class="btn small" id="btnStorageMove" title="把清单和缓存整个搬到别的盘（比如 C 盘满了搬到 D 盘），搬完自动重启">迁移到…</button>
-          <button class="btn small" id="btnStorageReset" title="撤销迁移，回到程序旁边的 data\（原来的文件不会自动删）">恢复默认位置</button>
+      <div class="setting" data-group="data" id="sidecarSection">
+        <label>跨设备评分与备注（目录伴生文件）</label>
+        <div class="setting-row">
+          <label class="switch"><input id="chkSidecarSync" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+          <span class="muted">修改评分或备注时，在素材目录自动同步 <code>.soundbin.meta.json</code></span>
         </div>
-        <p class="setting-desc" id="storageHint">清单和缓存都在这里；换盘时用「迁移到…」，不用自己拷文件夹。</p>
+        <p class="setting-desc small">零修改原音频文件，跨电脑导入同目录时自动还原评分与备注。</p>
+        <div class="setting-row wrap">
+          <button class="btn small" id="btnSidecarExportAll" title="将当前库中已评分/有备注的条目写入各自目录的 .soundbin.meta.json">写入目录伴生文件</button>
+          <button class="btn small ghost" id="btnSidecarImportAll" title="扫描当前库所有目录中的 .soundbin.meta.json 并合并评分与备注">从目录扫描读取</button>
+        </div>
       </div>
       <div class="setting" data-group="data" id="backupSection">
         <label>清单备份</label>
         <p class="setting-desc" id="backupList">—</p>
         <div class="setting-row wrap">
           <button class="btn small" id="btnBackupNow">立即备份</button>
-          <button class="btn small" id="btnBackupOpen">打开备份目录</button>
+          <button class="btn small ghost" id="btnBackupOpen">打开备份目录</button>
         </div>
-        <p class="setting-desc">每天第一次启动自动留一份清单，保留最近 7 天；点列表里的日期可以恢复（会先把你现在的清单再存一份）。</p>
+        <p class="setting-desc small">每日首次启动自动保留最近 7 天快照，点击上方日期即可安全恢复。</p>
+      </div>
+
+      <div class="settings-tier" data-group="data">存储目录与高阶引擎</div>
+      <div class="setting" data-group="data" id="storageSection">
+        <label>数据与缓存位置</label>
+        <p class="setting-desc mono" id="storagePath">—</p>
+        <span class="hidden" id="userDataPath"></span>
+        <div class="setting-row wrap">
+          <button class="btn small" id="btnStorageOpen">打开目录</button>
+          <button class="btn small" id="btnStorageMove" title="把清单与缓存整体搬到别的盘，完成后自动重启">迁移到其他盘…</button>
+          <button class="btn small ghost" id="btnStorageReset" title="恢复到程序旁边的默认 data 目录">恢复默认</button>
+          <button class="btn small ghost hidden" id="btnOpenUserData">打开资料库目录</button>
+        </div>
+        <p class="setting-desc small" id="storageHint">清单数据库与波形缓存统一存放在此目录。</p>
+      </div>
+      <details class="setting setting-details" data-group="data" id="dataAdvancedDetails">
+        <summary class="setting-summary">高级：数据库引擎、UCS 分类表与配置迁移</summary>
+        <div class="setting-details-body">
+          <div class="sub-setting" id="dbEngineSection">
+            <div class="sub-label">SQLite + FTS5 与频谱索引</div>
+            <p class="setting-desc mono" id="dbEngineStats">引擎：SQLite WAL + FTS5 全文索引 · 读取中…</p>
+            <div class="setting-row wrap">
+              <button class="btn small accent-soft" id="btnSpecIndexAll">建立全库频谱索引</button>
+              <button class="btn small" id="btnDbVacuum">压缩优化 (VACUUM)</button>
+              <button class="btn small ghost" id="btnDbExportJson">导出 JSON 备份…</button>
+            </div>
+          </div>
+          <div class="sub-setting" id="ucsTableSection">
+            <div class="sub-label">UCS 通用音效分类表（v8.2.1）</div>
+            <p class="setting-desc mono" id="ucsTableStats">当前表：UCS v8.2.1 官方中英双语表（753 条官方 CatID）</p>
+            <div class="setting-row wrap">
+              <button class="btn small" id="btnUcsImport">导入自定义 UCS 表…</button>
+              <button class="btn small ghost" id="btnUcsReset">恢复内置 v8.2.1</button>
+            </div>
+          </div>
+          <div class="sub-setting" id="prefsSyncSection">
+            <div class="sub-label">跨版本外观配置迁移</div>
+            <p class="setting-desc small">升级版本自动继承加密密钥与外观；手动导出仅含外观与规则，不含密钥与素材库。</p>
+            <div class="setting-row wrap">
+              <button class="btn small" id="btnPrefsExport">导出个性配置…</button>
+              <button class="btn small ghost" id="btnPrefsImport">导入个性配置…</button>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="settings-tier danger" data-group="data">清理维护</div>
+      <div class="setting setting-danger" data-group="data" id="cleanupSection">
+        <label>清单清理</label>
+        <p class="setting-desc" id="cleanupStats">—</p>
+        <div class="setting-row wrap">
+          <button class="btn small" id="btnCleanupNow">一键清理失效项</button>
+          <button class="btn small ghost" id="btnPurgeEmptyCats">清除空分类</button>
+          <button class="btn small danger-soft" id="btnPurgeMissing">清除丢失记录</button>
+          <button class="btn small danger-soft" id="btnClearCategories" title="仅移除软件内分类与列表记录，磁盘音频原文件不动">清空所有分类</button>
+        </div>
       </div>
       <div class="setting" data-group="general" id="auditionSection">
         <label>试听</label>
@@ -555,101 +756,155 @@
         <p class="setting-desc small" id="dockScreenHint"></p>
       </div>
 
-      <div class="setting" data-group="ai">
-        <label>Agent 语义检索</label>
-        <div class="field">
-          <label for="agentProfile">当前用哪套配置</label>
-          <select id="agentProfile"></select>
-          <p class="setting-desc small" id="agentProfileHint">每套配置各自记住接口地址、模型和密钥；换厂家（DeepSeek / OpenAI / 本地 Ollama）时切一下就行。</p>
-        </div>
-        <div class="field">
-          <label for="agentProvider">服务商</label>
-          <select id="agentProvider">
-            <option value="deepseek">DeepSeek</option>
-            <option value="openai">OpenAI</option>
-            <option value="ollama">Ollama（本地）</option>
-            <option value="custom">自定义（自己填地址）</option>
-          </select>
-          <p class="setting-desc small" id="agentProviderHint">选 DeepSeek / OpenAI / Ollama 会自动填好接口地址和常用模型；切到另一家会另存一套配置，原来那套（含密钥）不会被覆盖。</p>
-        </div>
-        <div class="field">
-          <label for="agentBaseUrl">接口地址</label>
-          <input id="agentBaseUrl" type="text" spellcheck="false" autocomplete="off"
-                 placeholder="https://api.deepseek.com/v1" />
-        </div>
-        <div class="field">
-          <label for="agentModel">模型</label>
-          <input id="agentModel" type="text" list="agentModelPresets" spellcheck="false" autocomplete="off"
-                 placeholder="deepseek-flash / deepseek-chat" />
-          <datalist id="agentModelPresets"></datalist>
-          <p class="setting-desc small" id="agentModelHint">点一下从预设里选，也可以直接手输任意模型名。</p>
-        </div>
-        <div class="field">
-          <label for="agentKey">API Key</label>
-          <input id="agentKey" type="password" spellcheck="false" autocomplete="off" placeholder="留空 = 不修改" />
-        </div>
-        <div class="field">
-          <label for="agentProfileName">把这套存成新配置</label>
-          <input id="agentProfileName" type="text" spellcheck="false" autocomplete="off" placeholder="起个名字，例如「DeepSeek 主号」" />
-        </div>
-        <div class="setting-row wrap">
-          <button class="btn small" id="btnAgentSave">保存</button>
-          <button class="btn small ghost" id="btnAgentProfileSave">另存为新配置</button>
-          <button class="btn small ghost" id="btnAgentProfileDelete">删除这套</button>
-          <button class="btn small ghost" id="btnAgentTest">测试连接</button>
-          <button class="btn small ghost" id="btnAgentClearKey">删除密钥</button>
-          <span class="mono muted" id="agentStatus">未配置</span>
-        </div>
+      <div class="ai-subnav" data-group="ai" id="aiSettingsSubtabs" role="tablist">
+        <button type="button" class="ai-subtab active" data-ai-sub="agent">语义检索</button>
+        <button type="button" class="ai-subtab" data-ai-sub="gen">云端音频生成</button>
+        <button type="button" class="ai-subtab" data-ai-sub="plugins">本机 VST 插件</button>
       </div>
 
-      <div class="setting" data-group="ai">
-        <label>音频生成（AI）密钥</label>
-        <div class="field">
-          <label for="genProfile">当前用哪套配置</label>
-          <select id="genProfile"></select>
-          <p class="setting-desc small" id="genProfileHint">用云端模型生成「持续型底噪」（风/雨/火/水/机械/人群）。密钥只存在本机、只由主进程使用。</p>
+      <div class="setting ai-subpanel" data-group="ai" data-ai-pane="agent">
+        <div class="setting-card-head">
+          <label>语义检索接口</label>
+          <span class="status-pill mono" id="agentStatus">未配置</span>
         </div>
-        <div class="field">
-          <label for="genProvider">服务商</label>
-          <select id="genProvider">
-            <option value="stability">Stability（Stable Audio）</option>
-            <option value="elevenlabs">ElevenLabs（SFX）</option>
-            <option value="custom">自定义（POST JSON）</option>
-          </select>
+        <p class="setting-desc small">支持 DeepSeek、OpenAI 及本地 Ollama；密钥仅加密保存在本机。</p>
+        <div class="field-grid-2">
+          <div class="field">
+            <label for="agentProvider">服务商</label>
+            <select id="agentProvider">
+              <option value="deepseek">DeepSeek</option>
+              <option value="openai">OpenAI</option>
+              <option value="ollama">Ollama（本地）</option>
+              <option value="custom">自定义</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="agentKey">API Key</label>
+            <input id="agentKey" type="password" spellcheck="false" autocomplete="off" placeholder="粘贴密钥（留空 = 不修改）" />
+          </div>
         </div>
-        <div class="field">
-          <label for="genName">配置名字</label>
-          <input id="genName" type="text" spellcheck="false" autocomplete="off" placeholder="例如「Stability 主号」" />
-        </div>
-        <div class="field">
-          <label for="genEndpoint">接口地址</label>
-          <input id="genEndpoint" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.stability.ai" />
-        </div>
-        <div class="field">
-          <label for="genModel">模型 / 路径</label>
-          <input id="genModel" type="text" spellcheck="false" autocomplete="off" placeholder="stable-audio-2" />
-        </div>
-        <div class="field">
-          <label for="genKey">API Key</label>
-          <input id="genKey" type="password" spellcheck="false" autocomplete="off" placeholder="留空 = 不修改" />
-        </div>
+        <p class="setting-desc small hidden" id="agentProviderHint"></p>
         <div class="setting-row wrap">
-          <button class="btn small" id="btnGenSave">保存</button>
-          <button class="btn small ghost" id="btnGenProfileNew">另存为新配置</button>
-          <button class="btn small ghost" id="btnGenProfileDelete">删除这套</button>
-          <button class="btn small ghost" id="btnGenBalance">查余额</button>
-          <button class="btn small ghost" id="btnGenClearKey">删除密钥</button>
-          <span class="mono muted" id="genStatus">未配置</span>
+          <button class="btn small primary" id="btnAgentSave">保存配置</button>
+          <button class="btn small" id="btnAgentTest">测试连接</button>
+          <button class="btn small danger-soft" id="btnAgentClearKey">清除密钥</button>
         </div>
+        <details class="setting-adv">
+          <summary>高级：自定义地址、模型与多套配置</summary>
+          <div class="setting-adv-body">
+            <div class="field">
+              <label for="agentProfile">已保存配置</label>
+              <select id="agentProfile"></select>
+              <p class="setting-desc small" id="agentProfileHint">每套配置独立保存地址、模型与密钥。</p>
+            </div>
+            <div class="field-grid-2">
+              <div class="field">
+                <label for="agentBaseUrl">接口地址</label>
+                <input id="agentBaseUrl" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.deepseek.com/v1" />
+              </div>
+              <div class="field">
+                <label for="agentModel">模型名</label>
+                <input id="agentModel" type="text" list="agentModelPresets" spellcheck="false" autocomplete="off" placeholder="deepseek-chat" />
+                <datalist id="agentModelPresets"></datalist>
+              </div>
+            </div>
+            <p class="setting-desc small hidden" id="agentModelHint"></p>
+            <div class="field">
+              <label for="agentProfileName">另存配置名</label>
+              <input id="agentProfileName" type="text" spellcheck="false" autocomplete="off" placeholder="如「DeepSeek 主号」" />
+            </div>
+            <div class="setting-row wrap">
+              <button class="btn small" id="btnAgentProfileSave">另存为新配置</button>
+              <button class="btn small danger-soft" id="btnAgentProfileDelete">删除当前配置</button>
+            </div>
+          </div>
+        </details>
       </div>
 
-      <div class="setting" data-group="ai">
-        <label>本机音频插件</label>
+      <div class="setting ai-subpanel" data-group="ai" data-ai-pane="gen">
+        <div class="setting-card-head">
+          <label>云端音频生成接口</label>
+          <span class="status-pill mono" id="genStatus">未配置</span>
+        </div>
+        <p class="setting-desc small" id="genProfileHint">支持 Stability Stable Audio 与 ElevenLabs SFX，密钥仅保存在本机。</p>
+        <div class="field-grid-2">
+          <div class="field">
+            <label for="genProvider">服务商</label>
+            <select id="genProvider">
+              <option value="stability">Stability（Stable Audio）</option>
+              <option value="elevenlabs">ElevenLabs（SFX）</option>
+              <option value="custom">自定义（POST JSON）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="genKey">API Key</label>
+            <input id="genKey" type="password" spellcheck="false" autocomplete="off" placeholder="粘贴密钥（留空 = 不修改）" />
+          </div>
+        </div>
+        <div class="setting-row wrap">
+          <button class="btn small primary" id="btnGenSave">保存配置</button>
+          <button class="btn small" id="btnGenBalance">查询余额</button>
+          <button class="btn small danger-soft" id="btnGenClearKey">清除密钥</button>
+        </div>
+        <details class="setting-adv">
+          <summary>高级：接口路径、模型与多套配置</summary>
+          <div class="setting-adv-body">
+            <div class="field">
+              <label for="genProfile">已保存配置</label>
+              <select id="genProfile"></select>
+            </div>
+            <div class="field-grid-2">
+              <div class="field">
+                <label for="genEndpoint">接口地址</label>
+                <input id="genEndpoint" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.stability.ai" />
+              </div>
+              <div class="field">
+                <label for="genModel">模型 / 路径</label>
+                <input id="genModel" type="text" spellcheck="false" autocomplete="off" placeholder="stable-audio-2" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="genName">配置名称</label>
+              <input id="genName" type="text" spellcheck="false" autocomplete="off" placeholder="例如「Stability 主号」" />
+            </div>
+            <div class="setting-row wrap">
+              <button class="btn small" id="btnGenProfileNew">另存为新配置</button>
+              <button class="btn small danger-soft" id="btnGenProfileDelete">删除当前配置</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="setting ai-subpanel" data-group="ai" data-ai-pane="plugins">
+        <div class="setting-card-head">
+          <label>本机 VST3 音频插件</label>
+          <span class="status-pill mono" id="pluginStatus">未扫描</span>
+        </div>
+        <p class="setting-desc small">只读扫描系统标准 VST3 目录，供效果器面板实时预览与离线渲染调用。</p>
         <div class="setting-row">
-          <button class="btn small" id="btnScanPlugins">扫描</button>
-          <span class="mono muted" id="pluginStatus">未扫描</span>
+          <button class="btn small accent-soft" id="btnScanPlugins">扫描本机插件</button>
         </div>
         <div class="plugin-list" id="pluginList"></div>
+      </div>
+
+      <div class="setting about-hero" data-group="about">
+        <div class="about-top">
+          <img class="about-ico" id="aboutIconImg" src="../assets/icons/tech-blue--standard.png" alt="SoundBin" />
+          <div class="about-meta">
+            <div class="about-title">SoundBin <span class="about-ver">v2.7.0</span><span class="about-lic">GPL-3.0</span></div>
+            <div class="about-sub">面向声音设计师的本地音效资产检索、实时调制与 DAW 交接工作台</div>
+          </div>
+        </div>
+        <div class="about-notice">
+          <strong>永久免费 · 开源声明：</strong>本软件遵循 GNU GPL-3.0 开源协议永久免费发布。如果您是通过任何付费渠道购得本软件，请立即申请退款并认准官方 GitHub 仓库。
+        </div>
+        <div class="setting-row wrap">
+          <button class="btn small primary" id="btnAboutGitHub" type="button">访问 GitHub 仓库</button>
+          <button class="btn small" id="btnAboutReleases" type="button">查看发布与版本进度</button>
+          <button class="btn small ghost" id="btnAboutIssues" type="button">反馈问题</button>
+          <button class="btn small ghost" id="btnCheckUpdate" type="button">检查新版本</button>
+        </div>
+        <p class="setting-desc mono" id="updateStatus">官方仓库：https://github.com/ylan58117-svg/SoundBin-Open</p>
       </div>
 
       <div class="setting" data-group="general">
@@ -687,6 +942,7 @@
         </ul>
       </div>
     </div>
+    </div>
   </aside>
 
 
@@ -723,6 +979,10 @@
       <div class="ai-status" id="aiStatus">智能检索就绪</div>
       <div class="ai-ref-bar hidden" id="aiRefBar">
         <span class="ai-ref-pill"><i class="ai-ref-ico">🎵</i><span id="aiRefName"></span><button type="button" class="ai-ref-clear" id="aiRefClear" title="移除参考音色">✕</button></span>
+      </div>
+      <div class="ai-filter-sync hidden" id="aiFilterSyncBar">
+        <label class="ai-fs-chk"><input type="checkbox" id="aiUseHardFilters" checked /><span id="aiFilterSyncText">已同步技术筛选</span></label>
+        <button type="button" class="ai-fs-clear" id="aiFilterSyncClear">清除</button>
       </div>
       <textarea id="aiQuery" class="ai-query" rows="3" spellcheck="false"
                 placeholder="一句话描述你要的声音，回车检索（也可点下方「带当前声音」直接找同款）"></textarea>
@@ -863,9 +1123,9 @@
             <select id="genCount"><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select>
           </label>
         </div>
-        <div class="gen-extra">
+        <div class="gen-extra" id="genTranslateRow">
           <label class="switch"><input id="genTranslate" type="checkbox" checked /><span class="track"><span class="knob"></span></span></label>
-          <span>中文描述自动翻成英文再生成（用检索模型翻译）</span>
+          <span>非英文描述自动翻成英文再生成（用检索模型翻译）</span>
         </div>
         <p class="ai-status mono hidden" id="genTranslated"></p>
         <p class="gen-kind-note hidden" id="genKindNote"></p>

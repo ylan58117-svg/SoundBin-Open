@@ -14,6 +14,7 @@ const { createLibraryDb } = require('./db');
 const ucs = require('./ucs');
 const records = require('./records');
 const soundbox = require('./soundbox');
+const { getLang, setLang, normalizeLang, mTr, mainErr } = require('./locales/main-i18n');
 
 // ---------------------------------------------------------------------------
 // Portable data directory
@@ -93,7 +94,7 @@ protocol.registerSchemesAsPrivileged([{
 const SRC_DIR = __dirname;
 const RENDERER_DIR = path.join(SRC_DIR, 'renderer');
 // Static files are addressed as snd://app/renderer/... — resolved against src/.
-const WEB_ROOTS = [RENDERER_DIR, path.join(SRC_DIR, 'assets')];
+const WEB_ROOTS = [RENDERER_DIR, path.join(SRC_DIR, 'assets'), path.join(SRC_DIR, 'locales')];
 const AUDIO_EXT_SET = audio.AUDIO_EXTS;
 
 let mainWindow = null;
@@ -127,6 +128,16 @@ function fxCacheDir(sig) {
 /** 采样器渲染出来的版本，同样按参数签名分目录。 */
 function samplerCacheDir(sig) {
   return path.join(cacheDir(), 'sampler', String(sig || 'default'));
+}
+/** 2.6.0 多声道独听/拆轨单声道 WAV 缓存目录（随清空缓存一起清理）。 */
+function channelCacheDir() {
+  return path.join(cacheDir(), 'ch');
+}
+function perfPrefsPath() {
+  return path.join(userDataDir(), 'perf-prefs.json');
+}
+function importSessionPath() {
+  return path.join(userDataDir(), 'import-session.json');
 }
 function libraryPath() {
   return path.join(userDataDir(), 'library.json');
@@ -166,6 +177,7 @@ async function ensureDirs() {
   await fsp.mkdir(peakCacheDir(), { recursive: true });
   await fsp.mkdir(artCacheDir(), { recursive: true });
   await fsp.mkdir(clipCacheDir(), { recursive: true });
+  await fsp.mkdir(channelCacheDir(), { recursive: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -318,12 +330,66 @@ async function savePeakCache(key, peaks) {
 // 主进程被占满、每条素材的峰值（单条最多 1.6 MB）还全留在内存里，
 // 于是「导入半天没动静、导入完也卡」。
 // ---------------------------------------------------------------------------
-const INSPECT_CONCURRENCY = 16;
+const CPU_COUNT = Math.max(1, (os.cpus() || []).length);
+const TOTAL_MEM_GB = Math.round((os.totalmem() / (1024 ** 3)) * 10) / 10;
+const AUTO_LOW_SPEC = (os.totalmem() <= 9 * (1024 ** 3)) || (CPU_COUNT <= 4);
 
-/** 一个小的并发闸门：超出并发就先排队，不一次性放 9000 个任务进来。 */
-function makeLimiter(limit) {
+let perfPrefsCache = null;
+function loadPerfPrefs() {
+  if (perfPrefsCache) return perfPrefsCache;
+  let saved = null;
+  try { saved = JSON.parse(fs.readFileSync(perfPrefsPath(), 'utf8')); } catch { saved = null; }
+  const mode = (saved && (saved.lowSpecMode === 'on' || saved.lowSpecMode === 'off' || saved.lowSpecMode === 'auto'))
+    ? saved.lowSpecMode : 'auto';
+  const lowSpec = mode === 'on' ? true : (mode === 'off' ? false : AUTO_LOW_SPEC);
+  const autoSpectral = (saved && typeof saved.autoSpectral === 'boolean') ? saved.autoSpectral : !lowSpec;
+  perfPrefsCache = { lowSpecMode: mode, autoSpectral };
+  return perfPrefsCache;
+}
+function isLowSpec() {
+  const p = loadPerfPrefs();
+  return p.lowSpecMode === 'on' ? true : (p.lowSpecMode === 'off' ? false : AUTO_LOW_SPEC);
+}
+function getPerfSnapshot() {
+  const p = loadPerfPrefs();
+  const lowSpec = isLowSpec();
+  return {
+    lowSpec,
+    lowSpecMode: p.lowSpecMode,
+    autoLowSpec: AUTO_LOW_SPEC,
+    autoSpectral: !!p.autoSpectral,
+    cpus: CPU_COUNT,
+    totalMemGB: TOTAL_MEM_GB
+  };
+}
+function savePerfPrefs(patch) {
+  const cur = loadPerfPrefs();
+  const next = { ...cur };
+  if (patch && (patch.lowSpecMode === 'auto' || patch.lowSpecMode === 'on' || patch.lowSpecMode === 'off')) {
+    next.lowSpecMode = patch.lowSpecMode;
+  }
+  if (patch && typeof patch.autoSpectral === 'boolean') next.autoSpectral = patch.autoSpectral;
+  perfPrefsCache = next;
+  try {
+    fs.mkdirSync(path.dirname(perfPrefsPath()), { recursive: true });
+    fs.writeFileSync(perfPrefsPath(), JSON.stringify(next, null, 2), 'utf8');
+  } catch { /* ignore */ }
+  return getPerfSnapshot();
+}
+
+function withTimeout(promise, ms, fallbackVal) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(fallbackVal), ms); })
+  ]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+/** 动态并发闸门：支持运行时切换低配防卡死模式（4 路 vs 16 路）。 */
+function makeLimiter(limitOrFn) {
   const queue = [];
   let running = 0;
+  const getLimit = typeof limitOrFn === 'function' ? limitOrFn : () => limitOrFn;
   return function withLimit(fn) {
     return new Promise((resolve, reject) => {
       const run = () => {
@@ -333,22 +399,26 @@ function makeLimiter(limit) {
           .then(resolve, reject)
           .finally(() => {
             running--;
-            const next = queue.shift();
-            if (next) next();
+            while (running < getLimit() && queue.length) {
+              const next = queue.shift();
+              if (next) next();
+            }
           });
       };
-      if (running < limit) run();
+      if (running < getLimit()) run();
       else queue.push(run);
     });
   };
 }
 
-const withProbeLimit = makeLimiter(INSPECT_CONCURRENCY);
-const withPeaksLimit = makeLimiter(4);
-const withReadLimit = makeLimiter(4);
+const withProbeLimit = makeLimiter(() => (isLowSpec() ? 4 : 16));
+const withPeaksLimit = makeLimiter(() => (isLowSpec() ? 2 : 4));
+const withReadLimit = makeLimiter(() => (isLowSpec() ? 2 : 4));
 
-// 峰值计算的线程池。线程数留一个核给界面，最多 4 个，避免把机器榨干。
-const PEAK_WORKERS = Math.max(1, Math.min(4, (os.cpus() || []).length - 1));
+// 峰值计算的线程池。低配机固定 1 线程，常规机留一个核给界面，最多 4 个。
+function maxPeakWorkers() {
+  return isLowSpec() ? 1 : Math.max(1, Math.min(4, CPU_COUNT - 1));
+}
 const peakWorkers = [];
 const peakQueue = [];
 let peakSeq = 0;
@@ -357,7 +427,7 @@ function pumpPeakQueue() {
   while (peakQueue.length) {
     let w = peakWorkers.find((x) => !x.busy);
     if (!w) {
-      if (peakWorkers.length >= PEAK_WORKERS) return;
+      if (peakWorkers.length >= maxPeakWorkers()) return;
       w = spawnPeakWorker();
     }
     const job = peakQueue.shift();
@@ -543,7 +613,9 @@ async function analyze(filePath, opts = {}) {
       } : null
     };
   };
-  return wantPeaks ? run() : withProbeLimit(run);
+  return wantPeaks
+    ? run()
+    : withProbeLimit(() => withTimeout(run(), 5500, { ok: false, reason: 'timeout', path: filePath }));
 }
 
 // ---------------------------------------------------------------------------
@@ -902,48 +974,70 @@ app.on('second-instance', () => {
   mainWindow.focus();
 });
 
-app.whenReady().then(async () => {
-  await ensureDirs();
-  // 每天第一次启动留一份清单备份（保留 7 天）。放后台跑，不拖慢启动。
-  autoBackupDaily().catch(() => {});
-  // macOS 上「没有菜单栏」就连 Cmd+C / Cmd+V / Cmd+Q 一起没有，所以给一份最小菜单；
-  // Windows 的标题栏是自绘的，保持无菜单。
+function langPrefPath() {
+  return path.join(userDataDir(), 'lang.json');
+}
+
+function loadSavedLang() {
+  try {
+    if (fs.existsSync(langPrefPath())) {
+      const obj = JSON.parse(fs.readFileSync(langPrefPath(), 'utf8'));
+      if (obj && obj.lang) return setLang(obj.lang);
+    }
+  } catch { /* ignore */ }
+  try {
+    const shared = readSharedJson('ui-prefs.json');
+    const saved = shared?.prefs?.sbLangV1 || shared?.sbLangV1;
+    if (saved) return setLang(saved);
+  } catch { /* ignore */ }
+  return getLang();
+}
+
+function applyAppMenu() {
   if (process.platform === 'darwin') {
     Menu.setApplicationMenu(Menu.buildFromTemplate([
       {
         label: app.name,
         submenu: [
-          { role: 'about', label: '关于 SoundBin' },
+          { role: 'about', label: mTr('menu.about') },
           { type: 'separator' },
-          { role: 'hide', label: '隐藏 SoundBin' },
-          { role: 'hideOthers', label: '隐藏其他' },
-          { role: 'unhide', label: '全部显示' },
+          { role: 'hide', label: mTr('menu.hide') },
+          { role: 'hideOthers', label: mTr('menu.hideOthers') },
+          { role: 'unhide', label: mTr('menu.unhide') },
           { type: 'separator' },
-          { role: 'quit', label: '退出 SoundBin' }
+          { role: 'quit', label: mTr('menu.quit') }
         ]
       },
-      { role: 'editMenu', label: '编辑' },
+      { role: 'editMenu', label: mTr('menu.edit') },
       {
-        label: '视图',
+        label: mTr('menu.view'),
         submenu: [
-          { role: 'reload', label: '重新载入' },
-          { role: 'toggleDevTools', label: '开发者工具' },
+          { role: 'reload', label: mTr('menu.reload') },
+          { role: 'toggleDevTools', label: mTr('menu.devTools') },
           { type: 'separator' },
-          { role: 'togglefullscreen', label: '全屏' }
+          { role: 'togglefullscreen', label: mTr('menu.fullscreen') }
         ]
       },
       {
-        label: '窗口',
+        label: mTr('menu.window'),
         submenu: [
-          { role: 'minimize', label: '最小化' },
-          { role: 'zoom', label: '缩放' },
-          { role: 'close', label: '关闭窗口' }
+          { role: 'minimize', label: mTr('menu.minimize') },
+          { role: 'zoom', label: mTr('menu.zoom') },
+          { role: 'close', label: mTr('menu.close') }
         ]
       }
     ]));
   } else {
     Menu.setApplicationMenu(null);
   }
+}
+
+app.whenReady().then(async () => {
+  await ensureDirs();
+  loadSavedLang();
+  // 每天第一次启动留一份清单备份（保留 7 天）。放后台跑，不拖慢启动。
+  autoBackupDaily().catch(() => {});
+  applyAppMenu();
 
   // Windows 上给任务栏一个稳定的 AppUserModelID（图标分组 / 通知都靠它）；
   // macOS 没有窗口图标的概念，图标要走 dock。
@@ -1014,8 +1108,34 @@ ipcMain.handle('app:info', () => ({
   platform: process.platform,
   userData: userDataDir(),
   cache: cacheDir(),
-  home: os.homedir()
+  home: os.homedir(),
+  lang: getLang(),
+  perf: getPerfSnapshot()
 }));
+
+ipcMain.handle('perf:get', () => ({ ok: true, ...getPerfSnapshot() }));
+ipcMain.handle('perf:set', (_e, patch) => {
+  const next = savePerfPrefs(patch || {});
+  if (!next.autoSpectral && spectralIndexJob.active) spectralIndexJob.canceled = true;
+  return { ok: true, ...next };
+});
+
+ipcMain.handle('app:get-lang', () => ({ ok: true, lang: getLang() }));
+
+ipcMain.handle('app:set-lang', (_e, rawLang) => {
+  const next = setLang(normalizeLang(rawLang));
+  try {
+    fs.mkdirSync(path.dirname(langPrefPath()), { recursive: true });
+    fs.writeFileSync(langPrefPath(), JSON.stringify({ lang: next }, null, 2), 'utf8');
+  } catch { /* ignore */ }
+  applyAppMenu();
+  for (const w of [mainWindow, curtainBarWin]) {
+    if (w && !w.isDestroyed()) {
+      try { w.webContents.send('app:lang-changed', { lang: next }); } catch { /* ignore */ }
+    }
+  }
+  return { ok: true, lang: next };
+});
 
 // 搬完 data\ 或从备份回滚之后，必须重启：清单、缓存、worker 都按旧路径打开着。
 ipcMain.handle('app:relaunch', () => {
@@ -1044,11 +1164,218 @@ ipcMain.handle('library:fts-search', (_e, opts) => {
   try { return { ok: true, paths: libDb.ftsSearch(q, limit) }; }
   catch (err) { return { ok: false, paths: [], error: String(err) }; }
 });
+const SOUNDBIN_REPO_URLS = {
+  repo: 'https://github.com/ylan58117-svg/SoundBin-Open',
+  releases: 'https://github.com/ylan58117-svg/SoundBin-Open/releases',
+  issues: 'https://github.com/ylan58117-svg/SoundBin-Open/issues',
+  license: 'https://github.com/ylan58117-svg/SoundBin-Open/blob/main/LICENSE'
+};
+
+function compareSemver(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+ipcMain.handle('app:open-repo', async (_e, target = 'repo') => {
+  const url = SOUNDBIN_REPO_URLS[String(target || 'repo')] || SOUNDBIN_REPO_URLS.repo;
+  try {
+    await shell.openExternal(url);
+    return { ok: true, url };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+ipcMain.handle('app:check-update', async () => {
+  const current = app.getVersion();
+  try {
+    const resp = await fetch('https://api.github.com/repos/ylan58117-svg/SoundBin-Open/releases/latest', {
+      headers: { 'User-Agent': `SoundBin/${current}`, Accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (resp.status === 404) {
+      return { ok: true, current, latest: current, hasUpdate: false, releaseUrl: SOUNDBIN_REPO_URLS.releases, noReleaseYet: true };
+    }
+    if (!resp.ok) return { ok: false, current, error: `HTTP ${resp.status}` };
+    const data = await resp.json();
+    const tag = String(data?.tag_name || '').replace(/^v/i, '').trim() || current;
+    return {
+      ok: true,
+      current,
+      latest: tag,
+      hasUpdate: compareSemver(tag, current) > 0,
+      releaseUrl: data?.html_url || SOUNDBIN_REPO_URLS.releases,
+      publishedAt: data?.published_at || ''
+    };
+  } catch (err) {
+    return err?.name === 'TimeoutError'
+      ? mainErr('ERR_TIMEOUT', null, { current })
+      : { ok: false, current, error: String(err?.message || err) };
+  }
+});
+
 ipcMain.handle('db:stats', () => { try { return { ok: true, ...libDb.stats() }; } catch (e) { return { ok: false, error: String(e) }; } });
 ipcMain.handle('db:vacuum', () => { try { return { ok: true, ...libDb.vacuum() }; } catch (e) { return { ok: false, error: String(e) }; } });
+ipcMain.handle('db:relink-paths', async (_e, pairs) => {
+  try {
+    const clean = Array.isArray(pairs)
+      ? pairs.filter((p) => p && typeof p.oldPath === 'string' && typeof p.newPath === 'string' && p.oldPath !== p.newPath)
+      : [];
+    const spectralMoved = libDb.relinkSpectralPaths(clean);
+    let lineageMoved = 0;
+    if (clean.length) {
+      try {
+        const map = new Map(clean.map((p) => [p.oldPath, p.newPath]));
+        const raw = await fsp.readFile(lineageStore(), 'utf8').catch(() => '');
+        if (raw) {
+          const obj = JSON.parse(raw);
+          if (obj && typeof obj === 'object') {
+            const next = {};
+            let changed = false;
+            for (const [k, v] of Object.entries(obj)) {
+              const nk = map.get(k) || k;
+              const nv = v && typeof v === 'object' ? { ...v } : v;
+              if (nv && nv.parent && map.has(nv.parent)) { nv.parent = map.get(nv.parent); changed = true; }
+              if (nk !== k) { changed = true; lineageMoved++; }
+              next[nk] = nv;
+            }
+            if (changed) {
+              const tmp = lineageStore() + '.tmp';
+              await fsp.writeFile(tmp, JSON.stringify(next), 'utf8');
+              await fsp.rename(tmp, lineageStore());
+            }
+          }
+        }
+      } catch { /* non-critical */ }
+    }
+    return { ok: true, spectralMoved, lineageMoved };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+// ---------- 2.2.0 目录伴生评分/备注清单 (.soundbin.meta.json，不改动原音频文件) ----------
+const SIDECAR_FILE = '.soundbin.meta.json';
+
+async function readSidecarFile(dirPath) {
+  if (!dirPath) return null;
+  const fp = path.join(dirPath, SIDECAR_FILE);
+  try {
+    const st = await fsp.stat(fp).catch(() => null);
+    if (!st || !st.isFile() || st.size > 5 * 1024 * 1024) return null;
+    const raw = await fsp.readFile(fp, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !parsed.items || typeof parsed.items !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function writeSidecarUpdates(dirPath, updates) {
+  if (!dirPath || !updates || !updates.length) return { ok: false, reason: 'empty' };
+  const fp = path.join(dirPath, SIDECAR_FILE);
+  const existing = (await readSidecarFile(dirPath)) || { version: 1, generator: 'SoundBin', items: {} };
+  const map = { ...(existing.items || {}) };
+  for (const u of updates) {
+    const name = String(u.name || '');
+    if (!name) continue;
+    const rating = Math.max(0, Math.min(5, Math.round(Number(u.rating) || 0)));
+    const notes = String(u.notes || '').trim();
+    if (!rating && !notes) {
+      delete map[name];
+    } else {
+      map[name] = { rating, notes, updatedAt: Number(u.updatedAt) || Date.now() };
+    }
+  }
+  const keys = Object.keys(map);
+  if (!keys.length) {
+    await fsp.unlink(fp).catch(() => {});
+    return { ok: true, removed: true, count: 0 };
+  }
+  const payload = JSON.stringify({ version: 1, generator: 'SoundBin', updatedAt: Date.now(), items: map }, null, 2);
+  const tmp = fp + '.sb-tmp';
+  await fsp.writeFile(tmp, payload, 'utf8');
+  try {
+    await fsp.rename(tmp, fp);
+  } catch {
+    await fsp.writeFile(fp, payload, 'utf8');
+    await fsp.unlink(tmp).catch(() => {});
+  }
+  return { ok: true, count: keys.length, path: fp };
+}
+
+ipcMain.handle('sidecar:read-dirs', async (_e, dirs) => {
+  try {
+    const unique = [...new Set((Array.isArray(dirs) ? dirs : []).filter((d) => typeof d === 'string' && d))];
+    const map = {};
+    let filesRead = 0;
+    for (const dir of unique) {
+      const sc = await readSidecarFile(dir);
+      if (!sc) continue;
+      filesRead++;
+      for (const [name, meta] of Object.entries(sc.items)) {
+        if (!name || !meta || typeof meta !== 'object') continue;
+        const fullPath = path.join(dir, name);
+        map[fullPath] = {
+          rating: Math.max(0, Math.min(5, Math.round(Number(meta.rating) || 0))),
+          notes: typeof meta.notes === 'string' ? meta.notes : '',
+          updatedAt: Number(meta.updatedAt) || 0
+        };
+      }
+    }
+    return { ok: true, filesRead, map };
+  } catch (err) {
+    return { ok: false, error: String(err), map: {} };
+  }
+});
+
+ipcMain.handle('sidecar:write', async (_e, payload) => {
+  try {
+    const filePath = payload && typeof payload.filePath === 'string' ? payload.filePath : '';
+    if (!filePath) return { ok: false, error: 'missing-path' };
+    return await writeSidecarUpdates(path.dirname(filePath), [{
+      name: path.basename(filePath),
+      rating: payload.rating,
+      notes: payload.notes,
+      updatedAt: Date.now()
+    }]);
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+ipcMain.handle('sidecar:export-batch', async (_e, items) => {
+  try {
+    const byDir = new Map();
+    for (const it of (Array.isArray(items) ? items : [])) {
+      if (!it || typeof it.path !== 'string' || !it.path) continue;
+      const d = path.dirname(it.path);
+      if (!byDir.has(d)) byDir.set(d, []);
+      byDir.get(d).push({ name: path.basename(it.path), rating: it.rating, notes: it.notes, updatedAt: Date.now() });
+    }
+    let dirs = 0, count = 0, failed = 0;
+    for (const [dir, list] of byDir.entries()) {
+      try {
+        const r = await writeSidecarUpdates(dir, list);
+        if (r && r.ok) { dirs++; count += list.length; }
+        else failed++;
+      } catch { failed++; }
+    }
+    return { ok: true, dirs, count, failed };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
 ipcMain.handle('db:export-json', async () => {
   const res = await dialog.showSaveDialog(mainWindow, {
-    title: '导出便携 JSON 资料库备份',
+    title: mTr('dlg.exportJson'),
     defaultPath: `SoundBin-backup-${new Date().toISOString().slice(0, 10)}.json`,
     filters: [{ name: 'JSON', extensions: ['json'] }]
   });
@@ -1066,9 +1393,9 @@ ipcMain.handle('ucs:table', () => {
 });
 ipcMain.handle('ucs:import-table', async () => {
   const res = await dialog.showOpenDialog(mainWindow, {
-    title: '导入自定义 UCS 分类表（CSV / JSON）',
+    title: mTr('dlg.importUcs'),
     properties: ['openFile'],
-    filters: [{ name: 'UCS 表格', extensions: ['csv', 'json'] }]
+    filters: [{ name: mTr('dlg.filterUcs'), extensions: ['csv', 'json'] }]
   });
   if (res.canceled || !res.filePaths?.[0]) return { ok: false, canceled: true };
   try { return ucs.importCustomTable(res.filePaths[0], userDataDir()); }
@@ -1176,13 +1503,15 @@ ipcMain.handle('spectral:index-start', async (_e, opts) => {
       if (!pendingRows.length) return;
       try { libDb.saveSpectralBatch(pendingRows.splice(0, pendingRows.length)); } catch { /* ignore */ }
     };
-    const CONC = Math.max(2, PEAK_WORKERS);
+    const low = isLowSpec();
+    const CONC = low ? 1 : Math.max(2, maxPeakWorkers());
     const worker = async () => {
       while (cursor < total && !job.canceled) {
+        if (scanJobs.size > 0) { job.canceled = true; break; }
         const fp = todo[cursor++];
         try {
-          const stat = await fsp.stat(fp).catch(() => null);
-          const info = stat && stat.isFile() ? await audio.inspect(fp).catch(() => null) : null;
+          const stat = await withTimeout(fsp.stat(fp).catch(() => null), 4000, null);
+          const info = stat && stat.isFile() ? await withTimeout(audio.inspect(fp).catch(() => null), 4500, null) : null;
           if (info && info.ok && info.kind === 'pcm' && info.pcm) {
             const pcm = info.pcm; pcm.path = fp;
             const r = await peaksInWorker(pcm, 'spectral').catch(() => null);
@@ -1197,6 +1526,7 @@ ipcMain.handle('spectral:index-start', async (_e, opts) => {
         done++;
         const now = Date.now();
         if (now - lastEmit >= 160) { flushRows(); sendProg(done, okCount, skipped, false); lastEmit = now; }
+        if (low) await new Promise((r) => setTimeout(r, 24));
       }
     };
     await Promise.all(Array.from({ length: Math.min(CONC, total) }, worker));
@@ -1210,11 +1540,11 @@ ipcMain.handle('spectral:index-start', async (_e, opts) => {
 
 ipcMain.handle('basket:export', async (_e, payload) => {
   const entries = Array.isArray(payload?.entries) ? payload.entries : [];
-  if (!entries.length) return { ok: false, error: '收集篮为空' };
+  if (!entries.length) return mainErr('ERR_BASKET_EMPTY');
   let destRoot = payload?.destDir;
   if (!destRoot) {
     const pick = await dialog.showOpenDialog(mainWindow, {
-      title: '选择 Sound Basket / UCS 交接导出目录',
+      title: mTr('dlg.basketExport'),
       properties: ['openDirectory', 'createDirectory']
     });
     if (pick.canceled || !pick.filePaths?.[0]) return { ok: false, canceled: true };
@@ -1257,11 +1587,11 @@ ipcMain.handle('basket:export', async (_e, payload) => {
 
 ipcMain.handle('dialog:pick-files', async () => {
   const res = await dialog.showOpenDialog(mainWindow, {
-    title: '添加音频文件',
+    title: mTr('dlg.pickFiles'),
     properties: ['openFile', 'multiSelections'],
     filters: [
-      { name: '音频', extensions: ['wav', 'wave', 'bwf', 'rf64', 'aif', 'aiff', 'aifc', 'mp3', 'flac', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'caf'] },
-      { name: '全部文件', extensions: ['*'] }
+      { name: mTr('dlg.filterAudio'), extensions: ['wav', 'wave', 'bwf', 'rf64', 'aif', 'aiff', 'aifc', 'mp3', 'flac', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'caf'] },
+      { name: mTr('dlg.filterAll'), extensions: ['*'] }
     ]
   });
   if (res.canceled) return [];
@@ -1270,7 +1600,7 @@ ipcMain.handle('dialog:pick-files', async () => {
 
 ipcMain.handle('dialog:pick-folder', async () => {
   const res = await dialog.showOpenDialog(mainWindow, {
-    title: '添加文件夹',
+    title: mTr('dlg.pickFolder'),
     properties: ['openDirectory', 'multiSelections']
   });
   if (res.canceled) return [];
@@ -1301,6 +1631,36 @@ ipcMain.on('import:batch-ack', (_e, jobId) => {
   }
 });
 
+ipcMain.handle('import:session-get', async () => {
+  try {
+    const raw = await fsp.readFile(importSessionPath(), 'utf8');
+    const data = JSON.parse(raw);
+    if (!data || !Array.isArray(data.targets) || !data.targets.length) return { ok: true, session: null };
+    return { ok: true, session: data };
+  } catch {
+    return { ok: true, session: null };
+  }
+});
+
+ipcMain.handle('import:session-save', async (_e, session) => {
+  try {
+    if (!session || !Array.isArray(session.targets) || !session.targets.length) return { ok: false };
+    const fp = importSessionPath();
+    const tmp = fp + '.tmp';
+    await fsp.mkdir(path.dirname(fp), { recursive: true });
+    await fsp.writeFile(tmp, JSON.stringify({ ...session, updatedAt: Date.now() }), 'utf8');
+    await fsp.rename(tmp, fp);
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+});
+
+ipcMain.handle('import:session-clear', async () => {
+  try { await fsp.unlink(importSessionPath()); } catch { /* ignore */ }
+  return { ok: true };
+});
+
 ipcMain.handle('import:scan-cancel', (_e, jobId) => {
   const key = String(jobId || '');
   const j = scanJobs.get(key);
@@ -1311,6 +1671,7 @@ ipcMain.handle('import:scan-cancel', (_e, jobId) => {
 });
 
 ipcMain.handle('import:scan-start', async (_e, payload) => {
+  if (spectralIndexJob.active) spectralIndexJob.canceled = true;
   const jobId = String(payload?.jobId || ('imp-' + Date.now()));
   const targets = Array.isArray(payload?.targets) ? payload.targets : [];
   const job = { canceled: false, found: 0, dirs: 0, errors: [], lastPing: 0, lastFlush: Date.now() };
@@ -1354,7 +1715,10 @@ ipcMain.handle('import:scan-start', async (_e, payload) => {
   const walk = async (target, depth) => {
     if (job.canceled || depth > 18) return;
     let st;
-    try { st = await fsp.stat(target); } catch (err) {
+    try {
+      st = await withTimeout(fsp.stat(target), 6000, null);
+      if (!st) throw new Error('timeout');
+    } catch (err) {
       if (job.errors.length < 200) job.errors.push({ path: target, error: String(err?.message || err) });
       return;
     }
@@ -1370,7 +1734,10 @@ ipcMain.handle('import:scan-start', async (_e, payload) => {
     job.dirs++;
     sendProgress(path.basename(target) || target, job.dirs <= 2);
     let entries;
-    try { entries = await fsp.readdir(target, { withFileTypes: true }); } catch (err) {
+    try {
+      entries = await withTimeout(fsp.readdir(target, { withFileTypes: true }), 6000, null);
+      if (!entries) throw new Error('timeout');
+    } catch (err) {
       if (job.errors.length < 200) job.errors.push({ path: target, error: String(err?.message || err) });
       return;
     }
@@ -1481,7 +1848,7 @@ ipcMain.handle('audio:probe-batch', async (_e, paths) => {
   if (!Array.isArray(paths) || !paths.length) return [];
   const results = new Array(paths.length);
   let cursor = 0;
-  const CONC = 14;
+  const CONC = isLowSpec() ? 4 : 14;
   const worker = async () => {
     while (cursor < paths.length) {
       const i = cursor++;
@@ -1492,6 +1859,7 @@ ipcMain.handle('audio:probe-batch', async (_e, paths) => {
       } catch (err) {
         results[i] = { ok: false, reason: String(err?.message || err), path: p };
       }
+      if (isLowSpec()) await new Promise((r) => setImmediate(r));
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONC, paths.length) }, worker));
@@ -1635,7 +2003,7 @@ ipcMain.handle('dialog:save-text', async (_e, payload) => {
   const win = BrowserWindow.getFocusedWindow() || mainWindow;
   const r = await dialog.showSaveDialog(win, {
     defaultPath: defaultName || 'export.txt',
-    filters: Array.isArray(filters) && filters.length ? filters : [{ name: '文本', extensions: ['txt'] }]
+    filters: Array.isArray(filters) && filters.length ? filters : [{ name: mTr('dlg.filterText'), extensions: ['txt'] }]
   });
   if (r.canceled || !r.filePath) return { ok: false, canceled: true };
   try {
@@ -1790,9 +2158,10 @@ ipcMain.handle('audio:fx-wav', async (_e, payload) => {
 
     const sig = String(payload.sig || 'default').replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || 'default';
     const rawBase = String(payload.base || 'audio').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 80) || 'audio';
+    const suffix = typeof payload.suffix === 'string' ? payload.suffix.replace(/[\\/:*?"<>|]/g, '_').slice(0, 24) : ' (fx)';
     const dir = fxCacheDir(sig);
     await fsp.mkdir(dir, { recursive: true });
-    const dest = path.join(dir, `${rawBase} (fx).wav`);
+    const dest = path.join(dir, `${rawBase}${suffix}.wav`);
     await fsp.writeFile(dest, bytes);
     noteDerived({
       child: dest,
@@ -1801,6 +2170,90 @@ ipcMain.handle('audio:fx-wav', async (_e, payload) => {
       params: payload.params || null,
     });
     return { ok: true, path: dest, name: path.basename(dest), bytes: bytes.length };
+  } catch (err) {
+    return { ok: false, reason: 'error', message: String(err && err.message) };
+  }
+});
+
+// 2.6.0 多声道无损拆单声道 WAV（单声道独听 & 拆轨拖入 DAW 共享缓存）
+async function extractSingleChannelCached(filePath, chIndex, labelHint) {
+  const st = await fsp.stat(filePath);
+  const info = await audio.inspect(filePath);
+  if (!info || !info.ok || info.kind !== 'pcm' || !info.pcm) {
+    return { ok: false, reason: 'not-pcm' };
+  }
+  const pcm = info.pcm;
+  pcm.path = filePath;
+  const channels = pcm.channels || 1;
+  const idx = Math.floor(Number(chIndex));
+  if (idx < 0 || idx >= channels) return { ok: false, reason: 'bad-channel' };
+  const layout = pcm.layout || audio.channelLayout(channels, 0);
+  const rawLabel = (labelHint && String(labelHint)) || (layout.labels && layout.labels[idx]) || `C${idx + 1}`;
+  const safeLabel = rawLabel.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || `C${idx + 1}`;
+  const key = crypto.createHash('sha1')
+    .update(`${filePath}|${st.size}|${Math.round(st.mtimeMs)}|ch:${idx}`)
+    .digest('hex').slice(0, 8);
+  const base = path.basename(filePath, path.extname(filePath)).replace(/[\\/:*?"<>|]/g, '_').slice(0, 72) || 'audio';
+  const dest = path.join(channelCacheDir(), `${base}_${safeLabel}_${key}.wav`);
+  try {
+    const dst = await fsp.stat(dest);
+    if (dst.size > 44) {
+      return { ok: true, path: dest, name: path.basename(dest), label: rawLabel, channel: idx, channels, cached: true };
+    }
+  } catch { /* generate below */ }
+  const res = await audio.writeWavChannel(pcm, idx, dest);
+  if (!res) return { ok: false, reason: 'write-failed' };
+  noteDerived({ child: dest, parent: filePath, kind: 'channel', params: { channel: idx, label: rawLabel } });
+  return { ok: true, path: dest, name: path.basename(dest), label: rawLabel, channel: idx, channels, cached: false };
+}
+
+ipcMain.handle('audio:channel-wav', async (_e, opts) => {
+  const { path: filePath, channel, label } = opts || {};
+  if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
+  try {
+    return await extractSingleChannelCached(filePath, channel, label);
+  } catch (err) {
+    return { ok: false, reason: 'error', message: String(err && err.message) };
+  }
+});
+
+ipcMain.handle('audio:split-channels', async (_e, opts) => {
+  const { path: filePath, destDir } = opts || {};
+  if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
+  try {
+    const info = await audio.inspect(filePath);
+    if (!info || !info.ok || info.kind !== 'pcm' || !info.pcm) return { ok: false, reason: 'not-pcm' };
+    const pcm = info.pcm;
+    pcm.path = filePath;
+    const channels = pcm.channels || 1;
+    const layout = pcm.layout || audio.channelLayout(channels, 0);
+    const outFiles = [];
+    const base = path.basename(filePath, path.extname(filePath)).replace(/[\\/:*?"<>|]/g, '_').slice(0, 72) || 'audio';
+    let targetDir = null;
+    if (destDir === 'pick') {
+      const pick = await dialog.showOpenDialog(mainWindow, {
+        title: mTr('dlg.basketExport'),
+        defaultPath: path.dirname(filePath),
+        properties: ['openDirectory', 'createDirectory']
+      });
+      if (pick.canceled || !pick.filePaths?.[0]) return { ok: false, canceled: true };
+      targetDir = pick.filePaths[0];
+    } else if (typeof destDir === 'string' && destDir && path.isAbsolute(destDir)) {
+      targetDir = destDir;
+    }
+    for (let c = 0; c < channels; c++) {
+      const label = (layout.labels && layout.labels[c]) || `C${c + 1}`;
+      const safeLabel = label.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || `C${c + 1}`;
+      if (targetDir) {
+        const dest = path.join(targetDir, `${base}_${safeLabel}.wav`);
+        const res = await audio.writeWavChannel(pcm, c, dest);
+        if (res) outFiles.push({ path: dest, name: path.basename(dest), label, channel: c });
+      } else {
+        const r = await extractSingleChannelCached(filePath, c, label);
+        if (r && r.ok) outFiles.push({ path: r.path, name: r.name, label: r.label, channel: c });
+      }
+    }
+    return { ok: outFiles.length > 0, files: outFiles, channels, layout: layout.name, destDir: targetDir };
   } catch (err) {
     return { ok: false, reason: 'error', message: String(err && err.message) };
   }
@@ -2690,27 +3143,59 @@ ipcMain.handle('window:pin-state', () => ({ ok: true, pinned: windowFloatPinned,
 // 顶部窗帘拉条式置顶悬浮模式（2.1.1）
 // 屏幕顶部点一下拉下来一直悬浮在 DAW 上，再点一下收回去只留顶部细拉条
 // ---------------------------------------------------------------------------
+const CURTAIN_EDGES = new Set(['top', 'bottom', 'left', 'right']);
 const curtainState = {
   enabled: false,
   collapsed: false,
+  edge: 'top',
+  offsetRatio: 0.5,
   before: null,
   expandedBounds: null,
-  animating: false
+  animating: false,
+  dragOffset: null
 };
 
-function curtainSend() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+function curtainPrefsPath() {
+  return path.join(userDataDir(), 'curtain.json');
+}
+
+function loadCurtainPrefs() {
   try {
-    mainWindow.webContents.send('curtain:mode', {
-      enabled: curtainState.enabled,
-      collapsed: curtainState.collapsed
-    });
+    const p = curtainPrefsPath();
+    if (!fs.existsSync(p)) return;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (raw && CURTAIN_EDGES.has(raw.edge)) curtainState.edge = raw.edge;
+    if (raw && typeof raw.offsetRatio === 'number' && Number.isFinite(raw.offsetRatio)) {
+      curtainState.offsetRatio = Math.max(0.05, Math.min(0.95, raw.offsetRatio));
+    }
   } catch { /* ignore */ }
 }
 
-function curtainWorkArea() {
+function saveCurtainPrefs() {
   try {
-    const b = mainWindow ? mainWindow.getBounds() : null;
+    const p = curtainPrefsPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({ edge: curtainState.edge, offsetRatio: curtainState.offsetRatio }, null, 2), 'utf8');
+  } catch { /* ignore */ }
+}
+
+function curtainSend() {
+  const payload = {
+    enabled: curtainState.enabled,
+    collapsed: curtainState.collapsed,
+    edge: curtainState.edge,
+    offsetRatio: curtainState.offsetRatio
+  };
+  for (const w of [mainWindow, curtainBarWin]) {
+    if (!w || w.isDestroyed()) continue;
+    try { w.webContents.send('curtain:mode', payload); } catch { /* ignore */ }
+  }
+}
+
+function curtainWorkArea(refWin) {
+  try {
+    const w = refWin && !refWin.isDestroyed() ? refWin : (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null);
+    const b = w ? w.getBounds() : null;
     const disp = b ? screen.getDisplayMatching(b) : screen.getPrimaryDisplay();
     return disp.workArea;
   } catch {
@@ -2718,13 +3203,44 @@ function curtainWorkArea() {
   }
 }
 
-function curtainPillRect(refBounds) {
-  const wa = curtainWorkArea();
-  const pw = 224;
-  const ph = 30;
-  const cx = refBounds ? (refBounds.x + refBounds.width / 2) : (wa.x + wa.width / 2);
-  const x = Math.max(wa.x + 12, Math.min(wa.x + wa.width - pw - 12, Math.round(cx - pw / 2)));
-  return { x, y: wa.y, width: pw, height: ph };
+function curtainBarRect(edge, ratio, wa) {
+  const e = CURTAIN_EDGES.has(edge) ? edge : 'top';
+  const r = Math.max(0.05, Math.min(0.95, Number.isFinite(ratio) ? ratio : 0.5));
+  if (e === 'left' || e === 'right') {
+    const bw = 34, bh = 164;
+    const cy = wa.y + Math.round(wa.height * r - bh / 2);
+    const y = Math.max(wa.y + 8, Math.min(wa.y + wa.height - bh - 8, cy));
+    const x = e === 'left' ? wa.x : (wa.x + wa.width - bw);
+    return { x, y, width: bw, height: bh };
+  }
+  const bw = 248, bh = 32;
+  const cx = wa.x + Math.round(wa.width * r - bw / 2);
+  const x = Math.max(wa.x + 8, Math.min(wa.x + wa.width - bw - 8, cx));
+  const y = e === 'bottom' ? (wa.y + wa.height - bh) : wa.y;
+  return { x, y, width: bw, height: bh };
+}
+
+function curtainExpandedRect(edge, ratio, wa, prev) {
+  const e = CURTAIN_EDGES.has(edge) ? edge : 'top';
+  const r = Math.max(0.05, Math.min(0.95, Number.isFinite(ratio) ? ratio : 0.5));
+  const defW = (e === 'left' || e === 'right')
+    ? Math.min(Math.max(920, Math.round(wa.width * 0.64)), wa.width - 28)
+    : Math.min(Math.max(1060, Math.round(wa.width * 0.78)), wa.width - 28);
+  const defH = (e === 'left' || e === 'right')
+    ? Math.min(Math.max(660, Math.round(wa.height * 0.84)), wa.height - 28)
+    : Math.min(Math.max(660, Math.round(wa.height * 0.74)), wa.height - 48);
+  const w = prev ? Math.min(Math.max(880, prev.width), wa.width - 20) : defW;
+  const h = prev ? Math.min(Math.max(520, prev.height), wa.height - 20) : defH;
+  if (e === 'left' || e === 'right') {
+    const cy = wa.y + Math.round(wa.height * r - h / 2);
+    const y = Math.max(wa.y + 8, Math.min(wa.y + wa.height - h - 8, cy));
+    const x = e === 'left' ? wa.x : (wa.x + wa.width - w);
+    return { x, y, width: w, height: h };
+  }
+  const cx = wa.x + Math.round(wa.width * r - w / 2);
+  const x = Math.max(wa.x + 8, Math.min(wa.x + wa.width - w - 8, cx));
+  const y = e === 'bottom' ? (wa.y + wa.height - h) : wa.y;
+  return { x, y, width: w, height: h };
 }
 
 function curtainAnimateTo(targetRect, onDone) {
@@ -2784,6 +3300,7 @@ function ensureCurtainBar() {
     }
   });
   curtainBarWin.loadURL('snd://app/renderer/curtain-bar.html');
+  curtainBarWin.webContents.on('did-finish-load', () => curtainSend());
   curtainBarWin.on('closed', () => { curtainBarWin = null; });
   return curtainBarWin;
 }
@@ -2826,10 +3343,9 @@ function curtainSet(enabled) {
       curtainState.before = mainWindow.getBounds();
     } catch { /* ignore */ }
   }
+  loadCurtainPrefs();
   const wa = curtainWorkArea();
-  const w = Math.min(Math.max(1060, Math.round(wa.width * 0.78)), wa.width - 28);
-  const h = Math.min(Math.max(660, Math.round(wa.height * 0.74)), wa.height - 54);
-  const rect = { x: wa.x + Math.round((wa.width - w) / 2), y: wa.y, width: w, height: h };
+  const rect = curtainExpandedRect(curtainState.edge, curtainState.offsetRatio, wa, null);
   curtainState.enabled = true;
   curtainState.collapsed = false;
   curtainState.expandedBounds = rect;
@@ -2851,39 +3367,50 @@ function curtainSet(enabled) {
   } catch { /* ignore */ }
   curtainSend();
   dockSafeRepaint([0, 120]);
-  return { ok: true, enabled: true, collapsed: false };
+  return { ok: true, enabled: true, collapsed: false, edge: curtainState.edge, offsetRatio: curtainState.offsetRatio };
+}
+
+function curtainSnapTo(edge, offsetRatio) {
+  if (CURTAIN_EDGES.has(edge)) curtainState.edge = edge;
+  if (typeof offsetRatio === 'number' && Number.isFinite(offsetRatio)) {
+    curtainState.offsetRatio = Math.max(0.05, Math.min(0.95, offsetRatio));
+  }
+  saveCurtainPrefs();
+  const wa = curtainWorkArea(curtainBarWin && curtainBarWin.isVisible() ? curtainBarWin : mainWindow);
+  const barRect = curtainBarRect(curtainState.edge, curtainState.offsetRatio, wa);
+  if (curtainState.collapsed && curtainBarWin && !curtainBarWin.isDestroyed()) {
+    try { curtainBarWin.setBounds(barRect); } catch { /* ignore */ }
+  } else if (curtainState.enabled && !curtainState.collapsed && mainWindow && !mainWindow.isDestroyed()) {
+    const exp = curtainExpandedRect(curtainState.edge, curtainState.offsetRatio, wa, curtainState.expandedBounds);
+    curtainState.expandedBounds = exp;
+    try { mainWindow.setBounds(exp); } catch { /* ignore */ }
+  }
+  curtainSend();
+  return { ok: true, edge: curtainState.edge, offsetRatio: curtainState.offsetRatio, barBounds: barRect };
 }
 
 function curtainToggle() {
   if (!mainWindow || mainWindow.isDestroyed() || !curtainState.enabled) {
-    return { ok: false, enabled: curtainState.enabled, collapsed: curtainState.collapsed };
+    return { ok: false, enabled: curtainState.enabled, collapsed: curtainState.collapsed, edge: curtainState.edge };
   }
   if (!curtainState.collapsed) {
     try { curtainState.expandedBounds = mainWindow.getBounds(); } catch { /* ignore */ }
-    const wa = curtainWorkArea();
-    const exp = curtainState.expandedBounds;
-    const barW = 244, barH = 32;
-    const cx = exp ? Math.round(exp.x + exp.width / 2 - barW / 2) : (wa.x + Math.round((wa.width - barW) / 2));
-    const clampedX = Math.max(wa.x + 8, Math.min(wa.x + wa.width - barW - 8, cx));
+    const wa = curtainWorkArea(mainWindow);
+    const barRect = curtainBarRect(curtainState.edge, curtainState.offsetRatio, wa);
     curtainState.collapsed = true;
-    curtainSend();
     try {
       const bar = ensureCurtainBar();
-      bar.setBounds({ x: clampedX, y: wa.y, width: barW, height: barH });
+      bar.setBounds(barRect);
       bar.setAlwaysOnTop(true, 'screen-saver');
       bar.showInactive();
       mainWindow.hide();
     } catch { /* ignore */ }
-    return { ok: true, enabled: true, collapsed: true, barBounds: { x: clampedX, y: wa.y, width: barW, height: barH } };
+    curtainSend();
+    return { ok: true, enabled: true, collapsed: true, edge: curtainState.edge, offsetRatio: curtainState.offsetRatio, barBounds: barRect };
   }
-  const wa = curtainWorkArea();
-  const exp = curtainState.expandedBounds || {
-    x: wa.x + Math.round((wa.width - 1100) / 2),
-    y: wa.y,
-    width: Math.min(1160, wa.width - 40),
-    height: Math.min(720, wa.height - 60)
-  };
-  exp.y = wa.y;
+  const wa = curtainWorkArea(curtainBarWin || mainWindow);
+  const exp = curtainExpandedRect(curtainState.edge, curtainState.offsetRatio, wa, curtainState.expandedBounds);
+  curtainState.expandedBounds = exp;
   curtainState.collapsed = false;
   hideCurtainBar();
   try {
@@ -2897,7 +3424,7 @@ function curtainToggle() {
   } catch { /* ignore */ }
   curtainSend();
   dockSafeRepaint([0, 100]);
-  return { ok: true, enabled: true, collapsed: false };
+  return { ok: true, enabled: true, collapsed: false, edge: curtainState.edge, offsetRatio: curtainState.offsetRatio, bounds: exp };
 }
 
 app.on('will-quit', () => {
@@ -2907,10 +3434,56 @@ app.on('will-quit', () => {
 
 ipcMain.handle('window:curtain-set', (_e, opts) => curtainSet(opts && opts.enabled));
 ipcMain.handle('window:curtain-toggle', () => curtainToggle());
+ipcMain.handle('window:curtain-snap', (_e, opts) => curtainSnapTo(opts && opts.edge, opts && opts.offsetRatio));
+ipcMain.handle('window:curtain-bar-drag-start', () => {
+  if (!curtainBarWin || curtainBarWin.isDestroyed()) return { ok: false };
+  try {
+    const pt = screen.getCursorScreenPoint();
+    const b = curtainBarWin.getBounds();
+    curtainState.dragOffset = { dx: pt.x - b.x, dy: pt.y - b.y, w: b.width, h: b.height };
+    return { ok: true };
+  } catch { return { ok: false }; }
+});
+ipcMain.handle('window:curtain-bar-drag-move', () => {
+  if (!curtainBarWin || curtainBarWin.isDestroyed() || !curtainState.dragOffset) return { ok: false };
+  try {
+    const pt = screen.getCursorScreenPoint();
+    const wa = screen.getDisplayNearestPoint(pt).workArea;
+    const { dx, dy, w, h } = curtainState.dragOffset;
+    const x = Math.max(wa.x, Math.min(wa.x + wa.width - w, Math.round(pt.x - dx)));
+    const y = Math.max(wa.y, Math.min(wa.y + wa.height - h, Math.round(pt.y - dy)));
+    curtainBarWin.setBounds({ x, y, width: w, height: h });
+    return { ok: true, x, y };
+  } catch { return { ok: false }; }
+});
+ipcMain.handle('window:curtain-bar-drag-end', () => {
+  curtainState.dragOffset = null;
+  if (!curtainBarWin || curtainBarWin.isDestroyed()) return { ok: false };
+  try {
+    const pt = screen.getCursorScreenPoint();
+    const b = curtainBarWin.getBounds();
+    const cx = b.x + b.width / 2;
+    const cy = b.y + b.height / 2;
+    const wa = screen.getDisplayNearestPoint(pt).workArea;
+    const dists = [
+      { edge: 'top', d: Math.abs(cy - wa.y) },
+      { edge: 'bottom', d: Math.abs(wa.y + wa.height - cy) },
+      { edge: 'left', d: Math.abs(cx - wa.x) },
+      { edge: 'right', d: Math.abs(wa.x + wa.width - cx) }
+    ].sort((a, b2) => a.d - b2.d);
+    const edge = dists[0].edge;
+    const ratio = (edge === 'left' || edge === 'right')
+      ? (cy - wa.y) / Math.max(1, wa.height)
+      : (cx - wa.x) / Math.max(1, wa.width);
+    return curtainSnapTo(edge, ratio);
+  } catch { return { ok: false }; }
+});
 ipcMain.handle('window:curtain-state', () => ({
   ok: true,
   enabled: curtainState.enabled,
   collapsed: curtainState.collapsed,
+  edge: curtainState.edge,
+  offsetRatio: curtainState.offsetRatio,
   barVisible: !!(curtainBarWin && !curtainBarWin.isDestroyed() && curtainBarWin.isVisible()),
   barBounds: curtainBarWin && !curtainBarWin.isDestroyed() ? curtainBarWin.getBounds() : null
 }));
@@ -3255,9 +3828,9 @@ ipcMain.handle('prefs:save-shared', (_e, prefs) => {
 });
 ipcMain.handle('prefs:export-file', async (_e, prefs) => {
   const res = await dialog.showSaveDialog(mainWindow, {
-    title: '导出 SoundBin 个性配置（不含 API 密钥与音频库）',
+    title: mTr('dlg.exportPrefs'),
     defaultPath: `SoundBin-prefs-${new Date().toISOString().slice(0, 10)}.json`,
-    filters: [{ name: 'SoundBin 配置', extensions: ['json'] }]
+    filters: [{ name: mTr('dlg.filterPrefs'), extensions: ['json'] }]
   });
   if (res.canceled || !res.filePath) return { ok: false, canceled: true };
   try {
@@ -3268,15 +3841,15 @@ ipcMain.handle('prefs:export-file', async (_e, prefs) => {
 });
 ipcMain.handle('prefs:import-file', async () => {
   const res = await dialog.showOpenDialog(mainWindow, {
-    title: '导入 SoundBin 个性配置 JSON',
+    title: mTr('dlg.importPrefs'),
     properties: ['openFile'],
-    filters: [{ name: 'SoundBin 配置', extensions: ['json'] }]
+    filters: [{ name: mTr('dlg.filterPrefs'), extensions: ['json'] }]
   });
   if (res.canceled || !res.filePaths?.[0]) return { ok: false, canceled: true };
   try {
     const raw = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8'));
     const prefs = raw && raw.prefs && typeof raw.prefs === 'object' ? raw.prefs : (raw && typeof raw === 'object' ? raw : null);
-    if (!prefs) return { ok: false, error: '配置文件格式无效' };
+    if (!prefs) return mainErr('ERR_INVALID_PREFS');
     return { ok: true, prefs };
   } catch (err) { return { ok: false, error: String(err) }; }
 });
@@ -3331,7 +3904,7 @@ function profilesPublic() {
 function activateProfile(id) {
   const file = ensureProfilesSeed();
   const p = file.profiles.find((x) => x.id === id);
-  if (!p) return { ok: false, error: '找不到这套配置' };
+  if (!p) return mainErr('ERR_PROFILE_NOT_FOUND');
   const next = {
     baseUrl: p.baseUrl || '',
     model: p.model || '',
@@ -3544,7 +4117,7 @@ ipcMain.handle('gen:profile-activate', (_e, payload) => {
   try {
     const file = readGenFile();
     const id = String(payload?.id || '');
-    if (!file.profiles.find((x) => x.id === id)) return { ok: false, error: '找不到这套配置' };
+    if (!file.profiles.find((x) => x.id === id)) return mainErr('ERR_PROFILE_NOT_FOUND');
     writeGenFile({ active: id, profiles: file.profiles });
     return { ok: true, ...genProfilesPublic() };
   } catch (err) {
@@ -3601,11 +4174,11 @@ async function genReadAudio(res) {
 
 ipcMain.handle('gen:generate', async (_e, payload) => {
   const cfg = genActive();
-  if (!cfg) return { ok: false, error: '还没配置音频生成接口，去 设置 → 音频生成 里填一个' };
-  if (!cfg.key) return { ok: false, error: '这套配置还没有密钥' };
+  if (!cfg) return mainErr('ERR_GEN_NO_CFG');
+  if (!cfg.key) return mainErr('ERR_GEN_NO_KEY');
 
   const prompt = String(payload?.prompt || '').trim();
-  if (!prompt) return { ok: false, error: '先写一句你要的声音' };
+  if (!prompt) return mainErr('ERR_GEN_EMPTY_PROMPT');
   const seconds = Math.min(180, Math.max(1, Number(payload?.seconds) || 20));
   const saveDir = path.join(app.getPath('userData'), 'generated');
   try { fs.mkdirSync(saveDir, { recursive: true }); } catch { /* ignore */ }
@@ -3641,7 +4214,7 @@ ipcMain.handle('gen:generate', async (_e, payload) => {
       });
     } else {
       url = String(cfg.endpoint || '').trim();
-      if (!url) return { ok: false, error: '自定义接口要填一个地址' };
+      if (!url) return mainErr('ERR_GEN_NO_ENDPOINT');
       headers = { Authorization: 'Bearer ' + cfg.key, 'Content-Type': 'application/json' };
       body = JSON.stringify({ prompt, seconds, model: cfg.model || undefined, duration: seconds });
     }
@@ -3650,21 +4223,17 @@ ipcMain.handle('gen:generate', async (_e, payload) => {
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       let hint = '';
-      if (res.status === 401) hint = '（密钥不对）';
-      else if (res.status === 402 || res.status === 429) hint = '（额度用完或请求太频繁）';
-      else if (res.status === 404) hint = '（接口地址或模型名不对）';
+      if (res.status === 401) hint = mTr('ERR_GEN_HTTP_401');
+      else if (res.status === 402 || res.status === 429) hint = mTr('ERR_GEN_HTTP_402');
+      else if (res.status === 404) hint = mTr('ERR_GEN_HTTP_404');
       else if (res.status === 403 && /content_moderation|flagged|moderation/i.test(text)) {
-        return {
-          ok: false,
-          status: 403,
-          error: '描述被服务商的内容审核拦下了（本次不计费）。把「撞击 / 爆炸 / 尖叫 / 猛砸」这类词换成中性说法，例如「猛地关上」→「轻轻关上」，再试一次'
-        };
+        return mainErr('ERR_GEN_MODERATION', null, { status: 403 });
       }
-      return { ok: false, error: `HTTP ${res.status}${hint} ${text.slice(0, 300)}`.trim(), status: res.status };
+      return { ok: false, code: 'ERR_HTTP_' + res.status, error: `HTTP ${res.status}${hint} ${text.slice(0, 300)}`.trim(), status: res.status };
     }
     const got = await genReadAudio(res);
     if (!got.buffer || got.buffer.length < 512) {
-      return { ok: false, error: '接口没返回音频数据：' + JSON.stringify(got.json || {}).slice(0, 200) };
+      return mainErr('ERR_GEN_NO_AUDIO', { detail: JSON.stringify(got.json || {}).slice(0, 200) });
     }
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const safe = prompt.replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 24) || 'gen';
@@ -3696,8 +4265,8 @@ ipcMain.handle('gen:generate', async (_e, payload) => {
 
 ipcMain.handle('gen:balance', async () => {
   const cfg = genActive();
-  if (!cfg) return { ok: false, error: '还没配置音频生成接口' };
-  if (!cfg.key) return { ok: false, error: '这套配置还没有密钥' };
+  if (!cfg) return mainErr('ERR_GEN_NO_CFG_SHORT');
+  if (!cfg.key) return mainErr('ERR_GEN_NO_KEY');
   try {
     if (cfg.provider === 'elevenlabs') {
       // ElevenLabs 没有「积分」，订阅接口回的是字符额度（本月已用 / 上限）
@@ -3719,7 +4288,7 @@ ipcMain.handle('gen:balance', async () => {
         raw: text.slice(0, 400)
       };
     }
-    if (cfg.provider !== 'stability') return { ok: false, error: '只有 Stability / ElevenLabs 有余额接口' };
+    if (cfg.provider !== 'stability') return mainErr('ERR_GEN_BALANCE_UNSUPPORTED');
     const base = String(cfg.endpoint || GEN_DEFAULTS.stability.endpoint).replace(/\/+$/, '');
     const res = await fetch(base + '/v1/user/balance', { headers: { Authorization: 'Bearer ' + cfg.key } });
     const text = await res.text();
@@ -3879,9 +4448,9 @@ ipcMain.handle('gen:delete', async (_e, payload) => {
     for (const raw of list) {
       if (typeof raw !== 'string' || !raw.trim()) continue;
       // 原字符串里带 .. 直接拒绝；再用 resolve 后的绝对路径做前缀校验
-      if (/(^|[\\/])\.\.([\\/]|$)/.test(raw)) return { ok: false, error: '路径不在生成目录内' };
+      if (/(^|[\\/])\.\.([\\/]|$)/.test(raw)) return mainErr('ERR_PATH_OUTSIDE_GEN');
       const abs = path.resolve(raw);
-      if (!allowed.some((d) => insideDir(d, abs))) return { ok: false, error: '路径不在生成目录内' };
+      if (!allowed.some((d) => insideDir(d, abs))) return mainErr('ERR_PATH_OUTSIDE_GEN');
       targets.push(abs);
     }
   }
@@ -3896,7 +4465,7 @@ ipcMain.handle('gen:delete', async (_e, payload) => {
     seen.add(src.toLowerCase());
     try {
       const st = await fsp.stat(src);
-      if (!st.isFile()) { failed.push({ path: src, error: '不是文件' }); continue; }
+      if (!st.isFile()) { failed.push({ path: src, code: 'ERR_NOT_FILE', error: mTr('ERR_NOT_FILE') }); continue; }
       await fsp.mkdir(dest, { recursive: true });
       const base = path.basename(src);
       const ext = path.extname(base);
@@ -3974,7 +4543,7 @@ ipcMain.handle('soundbox:status', async () => {
 ipcMain.handle('soundbox:locate', async () => {
   try {
     const picked = await dialog.showOpenDialog({
-      title: '选择 SoundBox（Mirli）主程序',
+      title: mTr('dlg.pickSoundbox'),
       properties: ['openFile'],
       filters: [{ name: 'SoundBox', extensions: ['exe'] }]
     });
@@ -4015,7 +4584,7 @@ ipcMain.handle('soundbox:runtime-install', async () => {
 ipcMain.handle('soundbox:model-download', async (e, payload) => {
   const p = payload && typeof payload === 'object' ? payload : {};
   const id = String(p.id || '').trim();
-  if (!id) return { ok: false, error: '缺少模型 id' };
+  if (!id) return mainErr('ERR_SB_NO_MODEL_ID');
   try {
     return await soundbox.startModelDownload(id);
   } catch (err) {
@@ -4026,7 +4595,7 @@ ipcMain.handle('soundbox:model-download', async (e, payload) => {
 ipcMain.handle('soundbox:model-job', async (e, payload) => {
   const p = payload && typeof payload === 'object' ? payload : {};
   const jobId = String(p.jobId || '').trim();
-  if (!jobId) return { ok: false, error: '缺少下载任务 id' };
+  if (!jobId) return mainErr('ERR_SB_NO_JOB_ID');
   try {
     const job = await soundbox.jobStatus(jobId);
     return { ok: true, job };
@@ -4045,7 +4614,7 @@ ipcMain.handle('soundbox:launch', async () => {
     if (st.reachable) return { ...r, status: st };
     await new Promise((resolve) => setTimeout(resolve, 800));
   }
-  return { ...r, ok: false, error: 'SoundBox 已启动，但 25 秒内没有连上 17494 端口' };
+  return mainErr('ERR_SB_START_TIMEOUT', null, r);
 });
 
 ipcMain.handle('soundbox:open-download', async () => {
@@ -4060,7 +4629,7 @@ ipcMain.handle('soundbox:open-download', async () => {
 ipcMain.handle('soundbox:cancel', async (e, payload) => {
   const p = payload && typeof payload === 'object' ? payload : {};
   const jobId = String(p.jobId || soundboxJobs.get(e.sender.id) || '');
-  if (!jobId) return { ok: false, error: '当前没有正在生成的 SoundBox 任务' };
+  if (!jobId) return mainErr('ERR_SB_NO_ACTIVE_JOB');
   return soundbox.cancel(jobId);
 });
 
@@ -4068,13 +4637,13 @@ ipcMain.handle('soundbox:generate', async (e, payload) => {
   const p = payload && typeof payload === 'object' ? payload : {};
   const model = String(p.model || '').trim();
   const prompt = String(p.prompt || '').trim();
-  if (!model) return { ok: false, error: '先选一个 SoundBox 模型' };
-  if (!prompt) return { ok: false, error: '先写一句提示词' };
+  if (!model) return mainErr('ERR_SB_NO_MODEL');
+  if (!prompt) return mainErr('ERR_SB_NO_PROMPT');
 
   const sec = Number(p.duration_s);
   const duration = Number.isFinite(sec) && sec > 0 ? Math.min(600, sec) : undefined;
   const started = Date.now();
-  soundboxSend(e.sender, { type: 'started', jobId: '', progress: 0, phase: 'queued', message: '正在提交给 SoundBox…' });
+  soundboxSend(e.sender, { type: 'started', jobId: '', progress: 0, phase: 'queued', message: mTr('sb.submitting') });
 
   let result;
   try {
@@ -4089,7 +4658,7 @@ ipcMain.handle('soundbox:generate', async (e, payload) => {
     }, {
       onJob: (jobId) => {
         soundboxJobs.set(e.sender.id, jobId);
-        soundboxSend(e.sender, { type: 'started', jobId, progress: 0, phase: 'queued', message: '已排队' });
+        soundboxSend(e.sender, { type: 'started', jobId, progress: 0, phase: 'queued', message: mTr('sb.queued') });
       },
       onProgress: (job) => {
         soundboxSend(e.sender, {
@@ -4163,7 +4732,7 @@ ipcMain.handle('soundbox:generate', async (e, payload) => {
       seed: result.seed || null
     };
   } catch (err) {
-    return { ok: false, error: '生成成功但保存失败：' + String(err && err.message ? err.message : err), code: 'save' };
+    return mainErr('ERR_SB_SAVE', { detail: String(err && err.message ? err.message : err) });
   }
 });
 
@@ -4177,8 +4746,8 @@ function agentEndpoint(baseUrl) {
 async function agentRequest(messages, opts = {}) {
   const cfg = agentPublic();
   const url = agentEndpoint(cfg.baseUrl);
-  if (!url) return { ok: false, error: '还没填接口地址（例如 https://api.deepseek.com/v1）' };
-  if (!cfg.model) return { ok: false, error: '还没填模型名（例如 deepseek-chat）' };
+  if (!url) return mainErr('ERR_AGENT_NO_URL');
+  if (!cfg.model) return mainErr('ERR_AGENT_NO_MODEL');
 
   const key = agentKey();
   const headers = { 'Content-Type': 'application/json' };
@@ -4212,26 +4781,23 @@ async function agentRequest(messages, opts = {}) {
       };
     }
     let json;
-    try { json = JSON.parse(text); } catch { return { ok: false, error: '接口返回的不是 JSON', ms: Date.now() - started }; }
+    try { json = JSON.parse(text); } catch { return mainErr('ERR_AGENT_BAD_JSON', null, { ms: Date.now() - started }); }
     const content = json?.choices?.[0]?.message?.content;
     if (typeof content !== 'string') {
-      return { ok: false, error: '返回里没有 choices[0].message.content', ms: Date.now() - started };
+      return mainErr('ERR_AGENT_NO_CONTENT', null, { ms: Date.now() - started });
     }
     const trimmed = content.trim();
     if (!trimmed) {
       // 带推理的新模型会先把 max_tokens 花在 reasoning 上，content 就空了
       const used = json?.usage?.completion_tokens;
-      return {
-        ok: false,
-        error: '接口返回了空内容' + (used ? `（completion_tokens=${used}）` : '') +
-          '：多半是 max_tokens 被推理过程吃掉了，把这一栏调大一点',
-        ms: Date.now() - started
-      };
+      return mainErr('ERR_AGENT_EMPTY_CONTENT', { tokens: used ? ` (completion_tokens=${used})` : '' }, { ms: Date.now() - started });
     }
     return { ok: true, text: content, ms: Date.now() - started, usage: json.usage || null };
   } catch (err) {
     const aborted = err && (err.name === 'AbortError' || /abort/i.test(String(err)));
-    return { ok: false, error: aborted ? '请求超时' : String(err), ms: Date.now() - started };
+    return aborted
+      ? mainErr('ERR_REQ_TIMEOUT', null, { ms: Date.now() - started })
+      : { ok: false, error: String(err), ms: Date.now() - started };
   } finally {
     clearTimeout(timer);
   }
@@ -4239,7 +4805,7 @@ async function agentRequest(messages, opts = {}) {
 
 ipcMain.handle('agent:chat', (_e, payload) => {
   const messages = Array.isArray(payload?.messages) ? payload.messages : [];
-  if (!messages.length) return { ok: false, error: '没有消息' };
+  if (!messages.length) return mainErr('ERR_AGENT_NO_MESSAGES');
   return agentRequest(messages, { temperature: payload?.temperature, maxTokens: payload?.maxTokens, timeoutMs: payload?.timeoutMs });
 });
 
@@ -4247,7 +4813,7 @@ ipcMain.handle('agent:test', async () => {
   // 预算给宽一点：带推理的新模型会把 tokens 先花在 reasoning 上，
   // max_tokens 太小就会只剩一截 thinking、content 为空
   const r = await agentRequest(
-    [{ role: 'user', content: '只回复两个字：可用' }],
+    [{ role: 'user', content: mTr('agent.ping') }],
     { maxTokens: 1200, temperature: 0, timeoutMs: 45000 }
   );
   return r.ok ? { ok: true, ms: r.ms, reply: r.text.trim().slice(0, 60) } : r;
@@ -4338,14 +4904,14 @@ ipcMain.handle('plugins:scan', () => scanPlugins());
 ipcMain.handle('audio:save-wav', async (_e, payload) => {
   const src = payload?.buffer;
   if (!src || typeof src.length !== 'number' || src.length < 44) {
-    return { ok: false, error: '音频数据为空' };
+    return mainErr('ERR_AUDIO_EMPTY');
   }
   if (src.length > 600 * 1024 * 1024) {
-    return { ok: false, error: '文件超过 600 MB，先在 DAW 里处理更合适' };
+    return mainErr('ERR_AUDIO_TOO_BIG');
   }
   const suggested = typeof payload?.name === 'string' && payload.name ? payload.name : 'soundbin_fx.wav';
   const res = await dialog.showSaveDialog(mainWindow, {
-    title: '导出处理后的音频',
+    title: mTr('dlg.exportAudio'),
     defaultPath: path.join(payload?.dir || app.getPath('music'), suggested),
     filters: [{ name: 'WAV', extensions: ['wav'] }]
   });
@@ -4407,7 +4973,7 @@ async function synthWriteUnique(dir, base, buf) {
       throw err;
     }
   }
-  throw new Error('同名文件过多，换个名字再存');
+  throw new Error(mTr('ERR_TOO_MANY_DUPES'));
 }
 
 ipcMain.handle('synth:stage', async (_e, payload) => {
@@ -4419,10 +4985,10 @@ ipcMain.handle('synth:stage', async (_e, payload) => {
       ? (typeof raw.byteLength === 'number' ? raw.byteLength : raw.length)
       : undefined;
     if (typeof declared === 'number' && declared > 600 * 1024 * 1024) {
-      return { ok: false, error: '文件超过 600 MB，换个更短的时长' };
+      return mainErr('ERR_AUDIO_TOO_BIG_SHORT');
     }
     const buf = synthBytes(raw);
-    if (!buf || buf.length < 44) return { ok: false, error: '音频数据为空或不是有效的 WAV' };
+    if (!buf || buf.length < 44) return mainErr('ERR_AUDIO_INVALID_WAV');
     const dir = path.join(userDataDir(), 'generated', '_preview');
     await fsp.mkdir(dir, { recursive: true });
     const full = await synthWriteUnique(dir, synthSafeName(payload?.name), buf);
@@ -4455,9 +5021,9 @@ ipcMain.handle('synth:save', async (_e, payload) => {
     // 预览文件转正：直接复制过去，省得把几百 MB 再从渲染层传一遍
     const from = typeof payload?.from === 'string' ? payload.from : '';
     if (from) {
-      if (!/\.wav$/i.test(from)) return { ok: false, error: '来源文件不是 WAV' };
+      if (!/\.wav$/i.test(from)) return mainErr('ERR_AUDIO_NOT_WAV');
       const st = await fsp.stat(from).catch(() => null);
-      if (!st || !st.isFile()) return { ok: false, error: '来源文件不存在' };
+      if (!st || !st.isFile()) return mainErr('ERR_AUDIO_NOT_FOUND');
       const full = await synthWriteUnique(dir, synthSafeName(payload?.name), await fsp.readFile(from));
       return { ok: true, path: full, bytes: st.size };
     }
@@ -4468,10 +5034,10 @@ ipcMain.handle('synth:save', async (_e, payload) => {
       ? (typeof raw.byteLength === 'number' ? raw.byteLength : raw.length)
       : undefined;
     if (typeof declared === 'number' && declared > 600 * 1024 * 1024) {
-      return { ok: false, error: '文件超过 600 MB，换个更短的时长' };
+      return mainErr('ERR_AUDIO_TOO_BIG_SHORT');
     }
     const buf = synthBytes(raw);
-    if (!buf || buf.length < 44) return { ok: false, error: '音频数据为空或不是有效的 WAV' };
+    if (!buf || buf.length < 44) return mainErr('ERR_AUDIO_INVALID_WAV');
 
     const full = await synthWriteUnique(dir, synthSafeName(payload?.name), buf);
     return { ok: true, path: full, bytes: buf.length };
@@ -4526,8 +5092,8 @@ function vstRenderScript() {
 async function vstRunJob(job, timeoutMs = 240000) {
   const exe = vstRuntimeExe();
   const script = vstRenderScript();
-  if (!exe) return { ok: false, error: '缺少内置 Python 运行时（resources\\py）' };
-  if (!script) return { ok: false, error: '缺少 vst_render.py' };
+  if (!exe) return mainErr('ERR_VST_NO_PY');
+  if (!script) return mainErr('ERR_VST_NO_SCRIPT');
 
   const tmpDir = path.join(cacheDir(), 'vst', 'jobs');
   await fsp.mkdir(tmpDir, { recursive: true });
@@ -4552,19 +5118,19 @@ async function vstRunJob(job, timeoutMs = 240000) {
     };
     const timer = setTimeout(() => {
       try { child.kill(); } catch { /* 已经退出了 */ }
-      finish({ ok: false, error: '插件处理超时（超过 ' + Math.round(timeoutMs / 1000) + ' 秒）' });
+      finish(mainErr('ERR_VST_TIMEOUT', { sec: Math.round(timeoutMs / 1000) }));
     }, timeoutMs);
 
     child.stdout.on('data', (b) => { out += b.toString('utf8'); });
     child.stderr.on('data', (b) => { err += b.toString('utf8'); });
-    child.on('error', (e) => finish({ ok: false, error: '启动插件运行环境失败：' + e.message }));
+    child.on('error', (e) => finish(mainErr('ERR_VST_SPAWN', { detail: e.message })));
     child.on('close', () => {
       const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       const last = lines.length ? lines[lines.length - 1] : '';
       let parsed = null;
       try { parsed = JSON.parse(last); } catch { /* 不是 JSON */ }
       if (!parsed) {
-        finish({ ok: false, error: '插件没有返回结果', detail: (err || out).slice(-400) });
+        finish(mainErr('ERR_VST_NO_RESULT', null, { detail: (err || out).slice(-400) }));
         return;
       }
       finish(parsed);
@@ -4575,7 +5141,7 @@ async function vstRunJob(job, timeoutMs = 240000) {
 /** 非 WAV 的素材先解成 WAV，再交给插件；转换结果按原文件指纹缓存。 */
 async function vstInputWav(item) {
   const src = item && item.path;
-  if (!src || !fs.existsSync(src)) return { ok: false, error: '文件不存在' };
+  if (!src || !fs.existsSync(src)) return mainErr('ERR_FILE_NOT_FOUND');
   if (path.extname(src).toLowerCase() === '.wav') return { ok: true, path: src };
 
   const st = await fsp.stat(src);
@@ -4591,14 +5157,14 @@ async function vstInputWav(item) {
   } catch { /* 还没有缓存 */ }
 
   const info = await audio.inspect(src);
-  if (!info.ok || !info.pcm) return { ok: false, error: '这个格式解不开，先转成 WAV 再试' };
+  if (!info.ok || !info.pcm) return mainErr('ERR_AUDIO_DECODE');
   const pcm = info.pcm;
   pcm.path = src;
   const dur = info.duration || (pcm.frames ? pcm.frames / (pcm.sampleRate || 44100) : 0);
-  if (!(dur > 0)) return { ok: false, error: '读不出时长' };
+  if (!(dur > 0)) return mainErr('ERR_AUDIO_NO_DUR');
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   const res = await audio.writeWavRegion(pcm, 0, dur, dest);
-  if (!res || res.ok === false) return { ok: false, error: '转 WAV 失败' };
+  if (!res || res.ok === false) return mainErr('ERR_AUDIO_TO_WAV');
   return { ok: true, path: dest };
 }
 
@@ -4609,14 +5175,14 @@ ipcMain.handle('vst:status', async () => {
 
 ipcMain.handle('vst:names', async (_e, payload) => {
   const plugin = payload && payload.plugin;
-  if (typeof plugin !== 'string' || !plugin) return { ok: false, error: '缺少插件路径' };
+  if (typeof plugin !== 'string' || !plugin) return mainErr('ERR_VST_NO_PLUGIN');
   // 壳插件（Waves 这种）列举子插件可能很慢，超时就放弃，不能把界面挂住
   return await vstRunJob({ mode: 'names', plugin }, 25000);
 });
 
 ipcMain.handle('vst:params', async (_e, payload) => {
   const plugin = payload && payload.plugin;
-  if (typeof plugin !== 'string' || !plugin) return { ok: false, error: '缺少插件路径' };
+  if (typeof plugin !== 'string' || !plugin) return mainErr('ERR_VST_NO_PLUGIN');
   return await vstRunJob({
     mode: 'params',
     plugin,
@@ -4626,9 +5192,9 @@ ipcMain.handle('vst:params', async (_e, payload) => {
 
 ipcMain.handle('vst:render', async (_e, payload) => {
   const opts = payload || {};
-  if (typeof opts.plugin !== 'string' || !opts.plugin) return { ok: false, error: '缺少插件路径' };
-  if (typeof opts.path !== 'string' || !opts.path) return { ok: false, error: '缺少素材路径' };
-  if (!fs.existsSync(opts.plugin)) return { ok: false, error: '插件文件不在了：' + opts.plugin };
+  if (typeof opts.plugin !== 'string' || !opts.plugin) return mainErr('ERR_VST_NO_PLUGIN');
+  if (typeof opts.path !== 'string' || !opts.path) return mainErr('ERR_VST_NO_ASSET');
+  if (!fs.existsSync(opts.plugin)) return mainErr('ERR_VST_PLUGIN_MISSING', { detail: opts.plugin });
 
   const prepared = await vstInputWav({ path: opts.path });
   if (!prepared.ok) return prepared;
@@ -4680,7 +5246,7 @@ ipcMain.handle('vst:render', async (_e, payload) => {
 
   let bytes = 0;
   try { bytes = (await fsp.stat(dest)).size - 44; } catch { /* 插件没写出文件 */ }
-  if (!bytes) return { ok: false, error: '插件没有产生音频（可能是纯乐器插件，不接受音频输入）' };
+  if (!bytes) return mainErr('ERR_VST_NO_AUDIO');
   noteDerived({
     child: dest,
     parent: opts.path,

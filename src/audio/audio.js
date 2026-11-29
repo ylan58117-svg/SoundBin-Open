@@ -100,7 +100,11 @@ function channelLayout(channels, mask) {
   if (!labels.length) {
     if (n === 1) labels.push('M');
     else if (n === 2) labels.push('L', 'R');
+    else if (n === 3) labels.push('L', 'R', 'C');
+    else if (n === 4) labels.push('L', 'R', 'Ls', 'Rs');
+    else if (n === 5) labels.push('L', 'R', 'C', 'Ls', 'Rs');
     else if (n === 6) labels.push('L', 'R', 'C', 'LFE', 'Lb', 'Rb');
+    else if (n === 7) labels.push('L', 'R', 'C', 'LFE', 'Cb', 'Ls', 'Rs');
     else if (n === 8) labels.push('L', 'R', 'C', 'LFE', 'Lb', 'Rb', 'Ls', 'Rs');
   }
   while (labels.length < n) labels.push('C' + (labels.length + 1));
@@ -1672,6 +1676,108 @@ async function writeWavRegion(pcm, startSec, endSec, destPath) {
   return { path: destPath, frames: frames - left, bytes: dataBytes };
 }
 
+/**
+ * 2.6.0 多声道无损拆单声道 WAV（流式分块提取，支持 5.1 / 7.1 / Quad / Stereo / 任意 PCM 声道数）。
+ * 保持原始采样率与位深（16/24/32-bit int 或 32-bit float），零解码整文件内存开销。
+ */
+async function writeWavChannel(pcm, chIndex, destPath) {
+  const sr = pcm.sampleRate | 0;
+  const channels = pcm.channels | 0;
+  const inBlock = pcm.blockAlign | 0;
+  const targetCh = Math.floor(Number(chIndex));
+  if (!sr || !channels || !inBlock || targetCh < 0 || targetCh >= channels) return null;
+
+  const bytesPerSample = Math.max(1, Math.round(inBlock / channels));
+  const frames = pcm.frames || Math.floor(pcm.dataSize / inBlock);
+  if (frames <= 0) return null;
+
+  const isFloat = !!pcm.isFloat;
+  const outBits = isFloat ? 32 : Math.min(32, Math.max(16, pcm.bitDepth || bytesPerSample * 8));
+  const outBytes = outBits / 8;
+  const outBlock = outBytes; // mono: 1 channel
+  const dataBytes = frames * outBlock;
+  if (dataBytes > 0x7fffffff) return null;
+
+  const is8bitUnsigned = !isFloat && bytesPerSample === 1 && !pcm.bigEndian;
+  const reader = decodeSampleReader(pcm, inBlock, channels, bytesPerSample,
+                                    isFloat, pcm.bigEndian, is8bitUnsigned);
+  const rawCopy = !isFloat && outBits === bytesPerSample * 8 && bytesPerSample >= 2;
+  const swapEndian = rawCopy && !!pcm.bigEndian;
+
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'latin1');
+  header.writeUInt32LE(36 + dataBytes, 4);
+  header.write('WAVE', 8, 'latin1');
+  header.write('fmt ', 12, 'latin1');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(isFloat ? 3 : 1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sr, 24);
+  header.writeUInt32LE(sr * outBlock, 28);
+  header.writeUInt16LE(outBlock, 32);
+  header.writeUInt16LE(outBits, 34);
+  header.write('data', 36, 'latin1');
+  header.writeUInt32LE(dataBytes, 40);
+
+  await fsp.mkdir(path.dirname(destPath), { recursive: true });
+  const fh = await fsp.open(pcm.path, 'r');
+  const out = fs.createWriteStream(destPath);
+  const put = (chunk) => new Promise((res, rej) => {
+    out.once('error', rej);
+    if (out.write(chunk)) { out.removeListener('error', rej); res(); }
+    else out.once('drain', () => { out.removeListener('error', rej); res(); });
+  });
+
+  const chunkFrames = Math.max(1, Math.floor((1 << 20) / inBlock));
+  const inBuf = Buffer.allocUnsafe(chunkFrames * inBlock);
+  let pos = pcm.dataOffset;
+  let left = frames;
+
+  try {
+    await put(header);
+    while (left > 0) {
+      const wantFrames = Math.min(chunkFrames, left);
+      const n = await readAt(fh, inBuf, 0, wantFrames * inBlock, pos);
+      const got = Math.floor(n / inBlock);
+      if (got <= 0) break;
+      const outBuf = Buffer.allocUnsafe(got * outBlock);
+      if (rawCopy) {
+        let o = 0;
+        const chByteOff = targetCh * bytesPerSample;
+        for (let f = 0; f < got; f++) {
+          const base = f * inBlock + chByteOff;
+          if (swapEndian) {
+            for (let k = 0; k < outBytes; k++) outBuf[o + k] = inBuf[base + outBytes - 1 - k];
+          } else {
+            for (let k = 0; k < outBytes; k++) outBuf[o + k] = inBuf[base + k];
+          }
+          o += outBytes;
+        }
+      } else {
+        let o = 0;
+        for (let f = 0; f < got; f++) {
+          let v = reader(inBuf, f * channels + targetCh);
+          if (v > 1) v = 1; else if (v < -1) v = -1;
+          if (isFloat) { outBuf.writeFloatLE(v, o); o += 4; }
+          else if (outBytes === 2) { outBuf.writeInt16LE(Math.round(v * 32767), o); o += 2; }
+          else if (outBytes === 3) {
+            const q = Math.round(v * 8388607);
+            outBuf[o] = q & 0xff; outBuf[o + 1] = (q >> 8) & 0xff; outBuf[o + 2] = (q >> 16) & 0xff;
+            o += 3;
+          } else { outBuf.writeInt32LE(Math.round(v * 2147483647), o); o += 4; }
+        }
+      }
+      await put(outBuf);
+      pos += got * inBlock;
+      left -= got;
+    }
+  } finally {
+    await new Promise((res) => out.end(res));
+    await fh.close().catch(() => {});
+  }
+  return { path: destPath, frames: frames - left, bytes: dataBytes, channel: targetCh };
+}
+
 // ---------------------------------------------------------------------------
 // Cache keys
 // ---------------------------------------------------------------------------
@@ -2277,6 +2383,8 @@ module.exports = {
   extractCover,
   aiffToWav,
   writeWavRegion,
+  writeWavChannel,
+  channelLayout,
   analyzeDeep,
   computeSpectralFeatures,
   writeWavInfo,

@@ -4,6 +4,10 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const INVOKE = new Set([
   'app:info',
+  'app:get-lang',
+  'app:set-lang',
+  'app:open-repo',
+  'app:check-update',
   'library:load',
   'library:save',
   'library:save-delta',
@@ -11,6 +15,10 @@ const INVOKE = new Set([
   'db:stats',
   'db:vacuum',
   'db:export-json',
+  'db:relink-paths',
+  'sidecar:read-dirs',
+  'sidecar:write',
+  'sidecar:export-batch',
   'basket:export',
   'ucs:table',
   'ucs:import-table',
@@ -94,8 +102,19 @@ const INVOKE = new Set([
   'window:curtain-set',
   'window:curtain-toggle',
   'window:curtain-state',
+  'window:curtain-snap',
+  'window:curtain-bar-drag-start',
+  'window:curtain-bar-drag-move',
+  'window:curtain-bar-drag-end',
   'import:scan-start',
   'import:scan-cancel',
+  'import:session-get',
+  'import:session-save',
+  'import:session-clear',
+  'perf:get',
+  'perf:set',
+  'audio:channel-wav',
+  'audio:split-channels',
   // Agent 检索：密钥存在主进程，渲染层只拿 hasKey
   'agent:config-load',
   'agent:config-save',
@@ -151,6 +170,7 @@ const SEND = new Set([
 
 // 主进程推给渲染层的事件（贴边状态变化 / 快捷键没开关时的提示）
 const EVENTS = new Set([
+  'app:lang-changed',
   'dock:mode',
   'dock:hint',
   'curtain:mode',

@@ -6,6 +6,7 @@
 
 import {
   PRESETS,
+  getAiPresets,
   parseQuery,
   searchLibrary,
   candidateRows,
@@ -32,7 +33,23 @@ import {
   createFxChain,
   renderOffline,
   encodeWav24,
-  bufferPeakDb
+  bufferPeakDb,
+  fadeCurveDefaultShape,
+  evalFadeCurve,
+  fadeShapeFromMidGain,
+  normalizeFade,
+  fadeSignature,
+  hasFade,
+  clampFadeToSpan,
+  fadeGainAt,
+  sliceAudioBuffer,
+  applyFadeToBuffer,
+  clampPitchSt,
+  hasPitch,
+  varispeedRate,
+  renderVarispeedBuffer,
+  extractChannelFromBuffer,
+  detectLeadingSilenceFromPeaks
 } from './fx.js';
 
 import {
@@ -83,12 +100,27 @@ import {
   suggestUcsForItem,
   expandTermsFromCatIds,
   formatUcsLabel,
-  getUcsMeta
+  getUcsMeta,
+  ucsLocalPair
 } from './ucs-engine.js';
 import { initSpectralStudio } from './spectral-studio.js';
 import { initUcsHub } from './ucs-hub.js';
+import {
+  DEFAULT_ADV_FILTER,
+  normalizeAdvFilter,
+  countActiveAdvFilters,
+  matchAdvFilter,
+  describeAdvFilter,
+  extractTechConstraintsFromText,
+  LIST_COL_DEFS,
+  INFO_SECTION_DEFS,
+  planSmartRelink
+} from './studio-enhancements.js';
+import { initAbCompare } from './ab-compare.js';
+import { initI18n, getLang, setLang, isEn, tr, tPair, localizeErr, onLangChange, applyDomI18n, LANG_META } from './i18n.js';
 
 import { SYNTH_DEFAULTS, clampSynth, decodeBuffer, buildBed, buildTexture, clampTexture } from './synth.js';
+let studioAbCtl = null;
 
 const sb = window.sb;
 
@@ -314,6 +346,12 @@ const state = {
   hoverAudition: true,
   // 悬停多久开始播（秒）。用户可调，默认 0.3
   hoverDelay: 0.3,
+  // 2.6.0 轻量化跳过开头静音开关（本地记忆，零破坏）
+  skipSilence: (() => { try { return localStorage.getItem('sbSkipSilenceV1') === '1'; } catch { return false; } })(),
+  // 2.6.0 常驻快捷悬浮球开关（默认常驻）
+  orbAlways: (() => { try { return localStorage.getItem('sbOrbAlwaysV1') !== '0'; } catch { return true; } })(),
+  // 2.6.0 硬件档位与防卡死保护状态（启动时由主进程 perf:get 同步）
+  perf: { lowSpec: false, lowSpecMode: 'auto', autoLowSpec: false, autoSpectral: true, cpus: 0, totalMemGB: 0 },
   sideWNarrow: 132,
   // 侧栏宽度（拖动 —— 需求 1）
   sideW: 228,
@@ -369,6 +407,9 @@ const state = {
     settingsTab: 'general'
   },
 
+  advFilter: { ...DEFAULT_ADV_FILTER },
+  advFilterOpen: false,
+  sidecarSync: false,
   lastRemoved: null
 };
 
@@ -401,11 +442,13 @@ function serializeItemCached(it) {
   const m = it.meta || null;
   const colKey = it.collections && it.collections.length ? it.collections.join('\u0001') : '';
   const trimKey = it.trim ? `${it.trim.start},${it.trim.end}` : '';
+  const fadeKey = fadeSignature(it.fade);
+  const pitchSt = clampPitchSt(it.pitchSt);
   const fx = it.fx || null;
   const fxKey = fx
     ? `${fx.enabled ? 1 : 0}|${fx.hp}|${fx.lp}|${fx.bellFreq}|${fx.bellGain}|${fx.bellQ}|${fx.compOn ? 1 : 0}|${fx.compThreshold}|${fx.compRatio}|${fx.revOn ? 1 : 0}|${fx.revMix}|${fx.revTime}|${fx.revDamp}|${fx.delayOn ? 1 : 0}|${fx.delayTime}|${fx.delayFeedback}|${fx.delayMix}|${fx.driveOn ? 1 : 0}|${fx.drive}|${fx.driveMix}`
     : '';
-  const sig = `${it.path}\0${it.name}\0${it.size}\0${it.mtimeMs}\0${it.addedAt}\0${it.categoryId || ''}\0${colKey}\0${trimKey}\0${it.fpHash || ''}\0${it.xyUsed ? 1 : 0}\0${fxKey}\0${m ? m.duration || 0 : -1}`;
+  const sig = `${it.path}\0${it.name}\0${it.size}\0${it.mtimeMs}\0${it.addedAt}\0${it.categoryId || ''}\0${colKey}\0${trimKey}\0${fadeKey}\0${pitchSt}\0${it.fpHash || ''}\0${it.xyUsed ? 1 : 0}\0${fxKey}\0${it.rating || 0}\0${it.notes || ''}\0${m ? m.duration || 0 : -1}`;
   if (
     it._json &&
     it._jsonSig === sig &&
@@ -428,11 +471,15 @@ function serializeItemCached(it) {
     collections: it.collections.slice(),
     categoryId: it.categoryId || null,
     trim: it.trim || null,
+    fade: it.fade || null,
+    pitchSt: pitchSt || 0,
     fp: it.fp || null,
     zcr: it.zcr || null,
     fpHash: it.fpHash || null,
     fx,
-    xyUsed: !!it.xyUsed
+    xyUsed: !!it.xyUsed,
+    rating: Number(it.rating) || 0,
+    notes: typeof it.notes === 'string' ? it.notes : ''
   });
   it._json = str;
   it._jsonSig = sig;
@@ -505,7 +552,7 @@ async function flushDirtyDbChunk(drainAll = false) {
         if (!it) continue;
         const str = serializeItemCached(it);
         if (!dbBaselineSynced || lastSavedItemJson.get(p) !== str) {
-          upserts.push({ item: { path: it.path, name: it.name, dir: it.dir, ext: it.ext, size: it.size, mtime: it.mtimeMs, categoryId: it.categoryId, notes: it.notes, meta: it.meta }, json: str });
+          upserts.push({ item: { path: it.path, name: it.name, dir: it.dir, ext: it.ext, size: it.size, mtime: it.mtimeMs, categoryId: it.categoryId, rating: Number(it.rating) || 0, notes: it.notes || '', meta: it.meta }, json: str });
         }
       }
       if (upserts.length) {
@@ -546,7 +593,7 @@ async function saveLibraryNow() {
       const str = serializeItemCached(it);
       seen.add(it.path);
       if (!dbBaselineSynced || lastSavedItemJson.get(it.path) !== str) {
-        upserts.push({ item: { path: it.path, name: it.name, dir: it.dir, ext: it.ext, size: it.size, mtime: it.mtimeMs, categoryId: it.categoryId, notes: it.notes, meta: it.meta }, json: str });
+        upserts.push({ item: { path: it.path, name: it.name, dir: it.dir, ext: it.ext, size: it.size, mtime: it.mtimeMs, categoryId: it.categoryId, rating: Number(it.rating) || 0, notes: it.notes || '', meta: it.meta }, json: str });
       }
     }
     const deletes = [];
@@ -654,6 +701,9 @@ function makeItem(file) {
     // User-made collections this item lives in (ids). Empty = only in "all".
     collections: Array.isArray(file.collections) ? file.collections.slice() : [],
     trim: file.trim && file.trim.end > file.trim.start ? { start: file.trim.start, end: file.trim.end } : null,
+    fade: normalizeFade(file.fade),
+    pitchSt: clampPitchSt(file.pitchSt),
+    soloChannel: -1,
     fp: Array.isArray(file.fp) && file.fp.length === FP_BINS ? file.fp : null,
     zcr: Array.isArray(file.zcr) ? file.zcr : null,
     fpHash: typeof file.fpHash === 'string' ? file.fpHash : null,
@@ -661,6 +711,8 @@ function makeItem(file) {
     fx: file.fx && typeof file.fx === 'object' ? clampFx(file.fx) : null,
     // XY Control 修改过这条素材（哪怕面板关闭，chip 也要保持点亮）
     xyUsed: !!file.xyUsed,
+    rating: Math.max(0, Math.min(5, Math.round(Number(file.rating) || 0))),
+    notes: typeof file.notes === 'string' ? file.notes : '',
     haystack: ''
   };
   rebuildHaystack(it);
@@ -670,6 +722,7 @@ function makeItem(file) {
 function rebuildHaystack(it) {
   const parts = [
     it.name,
+    it.notes || '',
     it.ucs ? it.ucs.category : '',
     it.ucs ? it.ucs.sub : '',
     it.ucs ? it.ucs.desc : '',
@@ -705,10 +758,14 @@ class Player {
     this._lastRawTime = -1;
     this._smoothTime = 0;
 
-    // 声像节点：干声与效果器输出都先经过 panner，再到总音量。
+    // 声像节点 -> 实时淡入淡出包络节点 -> 总音量（同时馈入底栏 OUT 电平表）
     this.panner = this.ctx.createStereoPanner();
     this.panner.pan.value = Math.max(-1, Math.min(1, Number(state.pan) || 0));
-    this.panner.connect(this.gain);
+    this.fadeGain = this.ctx.createGain();
+    this.fadeGain.gain.value = 1;
+    this.fade = null;
+    this.panner.connect(this.fadeGain);
+    this.fadeGain.connect(this.gain);
 
     this.el = new Audio();
     this.el.crossOrigin = 'anonymous';
@@ -745,6 +802,10 @@ class Player {
     // 播放入口区间（秒）：被修剪过的素材只播 [clipStart, clipEnd]
     this.clipStart = null;
     this.clipEnd = null;
+    // 2.6.0 跳过开头静音起音偏移（秒）+ 磁带变调/变速（半音）
+    this.silenceOffset = 0;
+    this.pitchSt = 0;
+    this._applyPlaybackRate();
 
     this.el.addEventListener('ended', () => {
       this._syncClock(this.el.currentTime || 0);
@@ -757,7 +818,34 @@ class Player {
       const e = this.el.error;
       this.onError && this.onError(e ? `解码失败 (code ${e.code})` : '加载失败');
     });
-    this.el.addEventListener('loadedmetadata', () => this.onLoaded && this.onLoaded());
+    this.el.addEventListener('loadedmetadata', () => {
+      this._applyPlaybackRate();
+      this.onLoaded && this.onLoaded();
+    });
+  }
+
+  _applyPlaybackRate() {
+    try {
+      this.el.preservesPitch = false;
+      if ('mozPreservesPitch' in this.el) this.el.mozPreservesPitch = false;
+      if ('webkitPreservesPitch' in this.el) this.el.webkitPreservesPitch = false;
+      this.el.playbackRate = varispeedRate(this.pitchSt);
+    } catch { /* ignore */ }
+  }
+
+  setPitchSt(st) {
+    this.pitchSt = clampPitchSt(st);
+    this._applyPlaybackRate();
+    this._syncClock(this.el.currentTime || 0);
+  }
+
+  setSilenceOffset(sec) {
+    this.silenceOffset = Number.isFinite(sec) && sec > 0.025 ? sec : 0;
+    this.el.loop = (this.clipActive || this.silenceOffset > 0) ? false : state.loop;
+  }
+
+  get effectiveStart() {
+    return this.clipActive ? this.clipStart : (this.silenceOffset > 0 ? this.silenceOffset : 0);
   }
 
   _syncClock(t) {
@@ -830,6 +918,7 @@ class Player {
     this._syncClock(0);
     this.el.src = url;
     this.el.load();
+    this._applyPlaybackRate();
   }
 
   async play() {
@@ -839,6 +928,7 @@ class Player {
     try {
       await this.el.play();
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       this.onError && this.onError('无法播放：' + (err && err.message ? err.message : err));
     }
   }
@@ -856,13 +946,13 @@ class Player {
       this.clipStart = start;
       this.clipEnd = end;
     }
-    // 区间播放自己管循环，交给 <audio loop> 会循环整段
-    this.el.loop = this.clipActive ? false : state.loop;
+    // 区间播放或跳过开头静音时由 tickPlayhead 管循环，交给 <audio loop> 会循环回 0
+    this.el.loop = (this.clipActive || this.silenceOffset > 0) ? false : state.loop;
   }
 
   stop() {
     this.el.pause();
-    const target = this.clipActive ? this.clipStart : 0;
+    const target = this.effectiveStart;
     try { this.el.currentTime = target; } catch { /* ignore */ }
     this._syncClock(target);
   }
@@ -879,7 +969,26 @@ class Player {
       const clamped = Math.max(lo, Math.min(t, hi));
       this.el.currentTime = clamped;
       this._syncClock(clamped);
+      this.applyLiveFade(clamped, d, true);
     } catch { /* ignore */ }
+  }
+
+  setFade(fade) {
+    this.fade = normalizeFade(fade);
+    this.applyLiveFade(this.smoothTime || this.currentTime || 0, this.duration || 0, true);
+  }
+
+  applyLiveFade(t, dur, instant = false) {
+    if (!this.fadeGain) return;
+    const winStart = this.clipActive ? this.clipStart : 0;
+    const winEnd = this.clipActive ? this.clipEnd : (dur || this.duration || 0);
+    const target = hasFade(this.fade) && winEnd > winStart + 0.001
+      ? fadeGainAt(t, winStart, winEnd, this.fade)
+      : 1;
+    const now = this.ctx.currentTime;
+    this.fadeGain.gain.cancelScheduledValues(now);
+    if (instant) this.fadeGain.gain.setValueAtTime(target, now);
+    else this.fadeGain.gain.setTargetAtTime(target, now, 0.004);
   }
 
   setGainDb(db) {
@@ -899,8 +1008,8 @@ class Player {
   }
 
   setLoop(on) {
-    // 有播放入口区间时，循环由 tickPlayhead() 在区间内自己滚，不用 <audio.loop>
-    this.el.loop = this.clipActive ? false : on;
+    // 有播放入口区间或跳过开头静音时，循环由 tickPlayhead() 自己滚，不用 <audio.loop>
+    this.el.loop = (this.clipActive || this.silenceOffset > 0) ? false : on;
   }
 
   setMono(on) {
@@ -1153,6 +1262,12 @@ class WaveView {
     this.follow = true;         // 缩放后播放头是否自动跟随
     this.selection = null;      // { start, end } 秒，修剪选区
     this.selDragging = null;    // 拖动选区时的临时 { start, end }
+    this.fade = null;           // { inSec, outSec, inCurve, outCurve, inShape, outShape } 非破坏性淡入淡出
+    this.fadeHoverSide = null;  // 'in' | 'out' | null
+    this.fadeBendHoverSide = null; // 'in' | 'out' | null
+    this.fadeBendDragSide = null;  // 'in' | 'out' | null
+    this.silenceOffset = 0;     // 2.6.0 跳过开头静音视觉标记（秒）
+    this.soloChannel = -1;      // 2.6.0 多声道单轨独听泳道高亮索引
     this.srcPath = null;        // 原始 PCM 路径，缩放时用来取真实采样
     this.detail = null;         // { key, channels, cols, data } 当前视窗的真实采样包络
     this.detailReq = null;      // 已发出的请求键
@@ -1214,6 +1329,9 @@ class WaveView {
     this.viewStart = 0;
     this.selection = null;
     this.selDragging = null;
+    this.fade = null;
+    this.silenceOffset = 0;
+    this.soloChannel = -1;
     this.srcPath = srcPath || null;
     this.detail = null;
     this.detailReq = null;
@@ -1387,6 +1505,7 @@ class WaveView {
       c.fillRect(0, rh + (H - rh) / 2, W, 1);
       this.drawGrid(c, W, H, span, rh);
       this.drawSelection(c, W, H, rh);
+      this.drawFade(c, W, H, rh);
       return;
     }
 
@@ -1424,6 +1543,14 @@ class WaveView {
       const top = rh + padY + lane * laneH;
       const mid = top + laneH / 2;
       const half = Math.max(1, laneH / 2 - 2);
+      const laneDimmed = this.soloChannel >= 0 && ch > 1 && lane !== this.soloChannel;
+      const laneSoloed = this.soloChannel >= 0 && ch > 1 && lane === this.soloChannel;
+      c.save();
+      if (laneDimmed) c.globalAlpha = 0.22;
+      if (laneSoloed) {
+        c.fillStyle = 'rgba(79, 179, 255, 0.08)';
+        c.fillRect(0, top, W, laneH);
+      }
 
       c.fillStyle = pal.zeroLine;
       c.fillRect(0, Math.round(mid), W, 1);
@@ -1483,7 +1610,7 @@ class WaveView {
 
       // 上下包络线
       c.strokeStyle = lane % 2 === 0 ? pal.strokeL : pal.strokeR;
-      c.lineWidth = 1;
+      c.lineWidth = laneSoloed ? 1.3 : 1;
       c.lineJoin = 'round';
       c.beginPath();
       c.moveTo(0, tops[0]);
@@ -1496,19 +1623,42 @@ class WaveView {
 
       // 多声道时在每条泳道左上角标 L/R/C/LFE…，双声道不标，保持干净
       if (ch > 2 && laneLabels[lane]) {
-        const label = laneLabels[lane];
+        const label = laneSoloed ? `${laneLabels[lane]} · SOLO` : laneLabels[lane];
         c.font = '9px "Cascadia Mono", Consolas, monospace';
         c.textBaseline = 'top';
         const tw = c.measureText(label).width;
-        c.fillStyle = pal.laneBadgeBg;
+        c.fillStyle = laneSoloed ? 'rgba(79, 179, 255, 0.85)' : pal.laneBadgeBg;
         c.fillRect(3, top + 2, tw + 6, 12);
-        c.fillStyle = pal.laneBadgeTx;
+        c.fillStyle = laneSoloed ? '#05111e' : pal.laneBadgeTx;
         c.fillText(label, 6, top + 3);
       }
+      c.restore();
     }
 
     c.restore();
+    this.drawSilenceSkip(c, W, H, rh);
     this.drawSelection(c, W, H, rh);
+    this.drawFade(c, W, H, rh);
+  }
+
+  drawSilenceSkip(c, W, H, rh = 0) {
+    if (!state.skipSilence || this.selection || this.selDragging) return;
+    const off = this.silenceOffset || 0;
+    if (!(off > 0.025) || !this.duration) return;
+    const xEnd = Math.max(0, Math.min(W, this.tToX(off)));
+    if (xEnd <= 1) return;
+    c.save();
+    c.fillStyle = 'rgba(245, 158, 11, 0.11)';
+    c.fillRect(0, rh, xEnd, H - rh);
+    c.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+    c.lineWidth = 1;
+    c.setLineDash([3, 3]);
+    const px = Math.round(xEnd) + 0.5;
+    c.beginPath();
+    c.moveTo(px, rh);
+    c.lineTo(px, H);
+    c.stroke();
+    c.restore();
   }
 
   drawGrid(c, W, H, span, rh = 0) {
@@ -1576,13 +1726,188 @@ class WaveView {
 
     c.font = '600 10px "Cascadia Mono", Consolas, monospace';
     c.textBaseline = 'top';
-    const label = `选区 ${fmtTC(a)} – ${fmtTC(b)}`;
+    const label = tr(`选区 ${fmtTC(a)} – ${fmtTC(b)}`);
     const tw = c.measureText(label).width;
-    if (tw + 12 < Math.max(40, x1 - x0)) {
+    const fClamped = clampFadeToSpan(this.fade, b - a);
+    const xIn = fClamped.inSec > 0.0005 ? this.tToX(a + fClamped.inSec) : x0;
+    const xOut = fClamped.outSec > 0.0005 ? this.tToX(b - fClamped.outSec) : x1;
+    const safeL = Math.max(x0, xIn) + 10;
+    const safeR = Math.min(x1, xOut) - 10;
+    if (tw + 8 < Math.max(0, safeR - safeL)) {
       c.fillStyle = pal.selPillBg;
       c.fillRect(x0, rh, x1 - x0, 15);
       c.fillStyle = pal.selPillTx;
-      c.fillText(label, x0 + 5, rh + 2);
+      c.fillText(label, safeL, rh + 2);
+    } else if (tw + 14 < Math.max(40, x1 - x0)) {
+      c.fillStyle = pal.selPillBg;
+      c.fillRect(x0, rh, x1 - x0, 15);
+      c.fillStyle = pal.selPillTx;
+      c.fillText(label, x0 + 13, rh + 2);
+    }
+  }
+
+  activeFadeWindow() {
+    if (!this.duration || this.duration <= 0.001) return null;
+    const sel = this.selDragging || this.selection;
+    if (sel && Math.abs(sel.end - sel.start) > 0.002) {
+      return { start: Math.max(0, Math.min(sel.start, sel.end)), end: Math.min(this.duration, Math.max(sel.start, sel.end)) };
+    }
+    return { start: 0, end: this.duration };
+  }
+
+  hitFadeHandle(x, y) {
+    const win = this.activeFadeWindow();
+    if (!win) return null;
+    const rh = this.rulerH || 0;
+    if (y < rh - 2 || y > rh + 24) return null;
+    const f = clampFadeToSpan(this.fade, win.end - win.start);
+    const xIn = Math.max(6, Math.min(this.w - 6, this.tToX(win.start + f.inSec)));
+    const xOut = Math.max(6, Math.min(this.w - 6, this.tToX(win.end - f.outSec)));
+    const dIn = Math.abs(x - xIn);
+    const dOut = Math.abs(x - xOut);
+    if (dIn <= 13 && dIn <= dOut) return 'in';
+    if (dOut <= 13) return 'out';
+    return null;
+  }
+
+  fadeBendPoint(side) {
+    const win = this.activeFadeWindow();
+    if (!win) return null;
+    const span = win.end - win.start;
+    const f = clampFadeToSpan(this.fade, span);
+    const sec = side === 'in' ? f.inSec : f.outSec;
+    if (sec <= 0.0005) return null;
+    const xEdge = this.tToX(side === 'in' ? win.start : win.end);
+    const xTip = this.tToX(side === 'in' ? (win.start + f.inSec) : (win.end - f.outSec));
+    if (Math.abs(xTip - xEdge) < 20) return null;
+    const rh = this.rulerH || 0;
+    const bodyH = Math.max(10, this.h - rh);
+    const curve = side === 'in' ? f.inCurve : f.outCurve;
+    const shape = side === 'in' ? f.inShape : f.outShape;
+    const gMid = evalFadeCurve(0.5, curve, shape);
+    return {
+      x: (xEdge + xTip) * 0.5,
+      y: this.h - gMid * bodyH,
+      xEdge,
+      xTip,
+      curve,
+      shape
+    };
+  }
+
+  hitFadeBendHandle(x, y) {
+    let best = null;
+    let bestD = 12;
+    for (const side of ['in', 'out']) {
+      const pt = this.fadeBendPoint(side);
+      if (!pt) continue;
+      const d = Math.hypot(x - pt.x, y - pt.y);
+      if (d <= bestD) { best = side; bestD = d; }
+    }
+    return best;
+  }
+
+  hitFadeRegion(x, y) {
+    const win = this.activeFadeWindow();
+    if (!win) return null;
+    const rh = this.rulerH || 0;
+    if (y < rh) return null;
+    const f = clampFadeToSpan(this.fade, win.end - win.start);
+    if (f.inSec > 0.0005) {
+      const xA = this.tToX(win.start), xIn = this.tToX(win.start + f.inSec);
+      if (x >= Math.min(xA, xIn) - 4 && x <= Math.max(xA, xIn) + 4) return 'in';
+    }
+    if (f.outSec > 0.0005) {
+      const xB = this.tToX(win.end), xOut = this.tToX(win.end - f.outSec);
+      if (x >= Math.min(xB, xOut) - 4 && x <= Math.max(xB, xOut) + 4) return 'out';
+    }
+    return null;
+  }
+
+  /** 2.5.0 / 2.7.0 非破坏性淡入淡出独立曲线、顶角时长把手与中段弧度控制点 */
+  drawFade(c, W, H, rh = 0) {
+    const win = this.activeFadeWindow();
+    if (!win) return;
+    const span = win.end - win.start;
+    const f = clampFadeToSpan(this.fade, span);
+    const xA = this.tToX(win.start);
+    const xB = this.tToX(win.end);
+    const xIn = this.tToX(win.start + f.inSec);
+    const xOut = this.tToX(win.end - f.outSec);
+    const bodyH = Math.max(10, H - rh);
+    const fmtMs = (s) => (s >= 1 ? `${s.toFixed(2)}s` : `${Math.round(s * 1000)}ms`);
+
+    const drawCurve = (side, sec, xEdge, xTip, curve, shape) => {
+      if (sec <= 0.0005 || Math.abs(xTip - xEdge) < 1) return;
+      const steps = Math.max(12, Math.min(56, Math.round(Math.abs(xTip - xEdge) / 3)));
+      const strokeCol = side === 'in' ? '#38bdf8' : '#fb923c';
+      c.save();
+      c.beginPath();
+      c.moveTo(xEdge, rh);
+      c.lineTo(xTip, rh);
+      for (let i = steps; i >= 0; i--) {
+        const u = i / steps;
+        const g = evalFadeCurve(u, curve, shape);
+        c.lineTo(xEdge + (xTip - xEdge) * u, H - g * bodyH);
+      }
+      c.closePath();
+      c.fillStyle = 'rgba(8, 13, 22, 0.56)';
+      c.fill();
+      c.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        const g = evalFadeCurve(u, curve, shape);
+        const px = xEdge + (xTip - xEdge) * u;
+        const py = H - g * bodyH;
+        if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+      }
+      c.strokeStyle = strokeCol;
+      c.lineWidth = (this.fadeBendHoverSide === side || this.fadeBendDragSide === side) ? 2.4 : 1.8;
+      c.stroke();
+
+      // 视觉宽度 ≥ 20px 时在中段绘制可拖拽弧度控制点
+      if (Math.abs(xTip - xEdge) >= 20) {
+        const mx = (xEdge + xTip) * 0.5;
+        const my = H - evalFadeCurve(0.5, curve, shape) * bodyH;
+        const hotBend = this.fadeBendHoverSide === side || this.fadeBendDragSide === side;
+        c.beginPath();
+        c.arc(mx, my, hotBend ? 5.2 : 3.6, 0, Math.PI * 2);
+        c.fillStyle = hotBend ? '#ffffff' : strokeCol;
+        c.fill();
+        c.strokeStyle = hotBend ? strokeCol : '#07111f';
+        c.lineWidth = hotBend ? 2 : 1.2;
+        c.stroke();
+      }
+
+      const tag = `${side === 'in' ? 'IN' : 'OUT'} ${fmtMs(sec)}`;
+      c.font = '600 9.5px "Cascadia Mono", Consolas, monospace';
+      c.fillStyle = side === 'in' ? '#7dd3fc' : '#fdba74';
+      c.textBaseline = 'top';
+      const tw = c.measureText(tag).width;
+      const lx = side === 'in' ? Math.max(4, Math.min(W - tw - 4, xEdge + 4)) : Math.max(4, Math.min(W - tw - 4, xEdge - tw - 4));
+      c.fillText(tag, lx, rh + 17);
+      c.restore();
+    };
+    drawCurve('in', f.inSec, xA, xIn, f.inCurve, f.inShape);
+    drawCurve('out', f.outSec, xB, xOut, f.outCurve, f.outShape);
+
+    // 顶角小三角/圆角把手（随时可向右/向左拖拽拉出淡入淡出）
+    for (const [side, hx, active, col] of [
+      ['in', xIn, f.inSec > 0.0005, '#38bdf8'],
+      ['out', xOut, f.outSec > 0.0005, '#fb923c']
+    ]) {
+      if (hx < -8 || hx > W + 8) continue;
+      const cx = Math.max(6, Math.min(W - 6, hx));
+      const hot = this.fadeHoverSide === side;
+      c.save();
+      c.fillStyle = active || hot ? col : 'rgba(148, 179, 218, 0.45)';
+      c.beginPath();
+      c.roundRect(cx - 5, rh + 2, 10, 10, 3);
+      c.fill();
+      c.strokeStyle = '#07111f';
+      c.lineWidth = 1;
+      c.stroke();
+      c.restore();
     }
   }
 
@@ -1700,6 +2025,31 @@ const dom = {
   waveHint: $('waveHint'),
   chipLoop: $('chipLoop'),
   chipMono: $('chipMono'),
+  chipSkipSilence: $('chipSkipSilence'),
+  chipPitch: $('chipPitch'),
+  pitchPop: $('pitchPop'),
+  pitchPopVal: $('pitchPopVal'),
+  pitchPopReset: $('pitchPopReset'),
+  pitchSlider: $('pitchSlider'),
+  pitchPresets: $('pitchPresets'),
+  waveChBar: $('waveChBar'),
+  waveChBadge: $('waveChBadge'),
+  waveChPills: $('waveChPills'),
+  btnChDragAll: $('btnChDragAll'),
+  btnChExportAll: $('btnChExportAll'),
+  segLowSpecMode: $('segLowSpecMode'),
+  perfHwInfo: $('perfHwInfo'),
+  chkAutoSpectral: $('chkAutoSpectral'),
+  chkOrbAlways: $('chkOrbAlways'),
+  fadePop: $('fadePop'),
+  fadePopVal: $('fadePopVal'),
+  fadePopClear: $('fadePopClear'),
+  fadeTargetSeg: $('fadeTargetSeg'),
+  fadeCurveGrid: $('fadeCurveGrid'),
+  fadeRatioRow: $('fadeRatioRow'),
+  fadeBatchRow: $('fadeBatchRow'),
+  fadeBatchChk: $('fadeBatchChk'),
+  fadeBatchLabel: $('fadeBatchLabel'),
   chipWaveGain: $('chipWaveGain'),
   chipLiveSpec: $('chipLiveSpec'),
   chipZoom: $('chipZoom'),
@@ -1772,6 +2122,7 @@ const dom = {
   chipInfo: $('chipInfo'),
   chipSimilar: $('chipSimilar'),
   chipTrim: $('chipTrim'),
+  chipFade: $('chipFade'),
   chipAi: $('chipAi'),
   chipFx: $('chipFx'),
   similarPanel: $('similarPanel'),
@@ -1833,13 +2184,13 @@ function toast(msg, opts = {}) {
   const ms = typeof opts === 'number' ? opts : (opts.ms || 2200);
   const action = typeof opts === 'object' ? opts.action : null;
 
-  dom.toast.textContent = msg;
+  dom.toast.textContent = tr(msg);
   dom.toast.classList.toggle('has-action', !!action);
   if (action) {
     const btn = document.createElement('button');
     btn.className = 'toast-action';
     btn.type = 'button';
-    btn.textContent = action.label;
+    btn.textContent = tr(action.label);
     btn.addEventListener('click', () => {
       dom.toast.classList.remove('show');
       if (toastTimer) clearTimeout(toastTimer);
@@ -1896,12 +2247,18 @@ function computeView() {
     list = list.filter((i) => terms.every((t) => i.haystack.includes(t)));
   }
 
+  if (countActiveAdvFilters(state.advFilter) > 0) {
+    list = list.filter((i) => matchAdvFilter(i, state.advFilter, extOf));
+  }
+
   // Agent 检索的「只看这些结果」：按相关度顺序展示，忽略当前排序键
   const aiRank = aiRankMap();
   if (aiRank) {
     list = list.filter((i) => aiRank.has(i.path));
     list = list.slice().sort((a, b) => aiRank.get(a.path).rank - aiRank.get(b.path).rank);
     state.view = list;
+    updateTitlebarStatus();
+    updateMissingBanner();
     return;
   }
 
@@ -1912,6 +2269,7 @@ function computeView() {
   const sorters = {
     addedAt: (a, b) => a.addedAt - b.addedAt,
     name: (a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }),
+    rating: (a, b) => (Number(a.rating) || 0) - (Number(b.rating) || 0),
     duration: (a, b) => metaVal(a, 'duration') - metaVal(b, 'duration'),
     sampleRate: (a, b) => metaVal(a, 'sampleRate') - metaVal(b, 'sampleRate'),
     bitDepth: (a, b) => metaVal(a, 'bitDepth') - metaVal(b, 'bitDepth'),
@@ -1927,6 +2285,8 @@ function computeView() {
   });
 
   state.view = list;
+  updateTitlebarStatus();
+  updateMissingBanner();
 }
 
 // ---------------------------------------------------------------------------
@@ -3001,22 +3361,25 @@ function missingItems() {
 }
 
 /** 改一条素材的路径，并把所有以路径为键的地方一起搬过去。 */
-function relinkItemPath(it, newPath) {
+function relinkItemPath(it, newPath, { keepCache = false } = {}) {
   const old = it.path;
   if (!newPath || old === newPath) return false;
   if (state.byPath.has(newPath) && state.byPath.get(newPath) !== it) return false;
   state.byPath.delete(old);
   it.path = newPath;
   it.name = baseName(newPath);
+  it.dir = dirName(newPath);
   it.playPath = newPath;
   it.missing = false;
-  // 峰值/指纹是按旧路径缓存的，换了位置就作废，下次看波形时重算
-  it.peaks = null;
-  it.peaksState = 'idle';
-  it.fp = null;
-  it.analysis = 'known';
+  if (!keepCache) {
+    it.peaks = null;
+    it.peaksState = 'idle';
+    it.fp = null;
+    it.analysis = 'known';
+  }
   rebuildHaystack(it);
   state.byPath.set(newPath, it);
+  pendingDirtyPaths.add(newPath);
   if (state.selection.delete(old)) state.selection.add(newPath);
   if (state.focusPath === old) state.focusPath = newPath;
   if (state.currentPath === old) state.currentPath = newPath;
@@ -3073,58 +3436,42 @@ async function relinkMissing({ silent = false, limit = 0 } = {}) {
 }
 
 /**
- * 整库换位置：用户挑一个新根目录（比如 F:\ 代替 E:\），
- * 按"文件名相同 + 大小相同"把丢失的条目重新对上。
+ * 整库/单库换位置（2.2.0 升级）：优先按相对子路径与公共前缀精确映射，
+ * 找不到再按同名+同大小兜底；同时迁移 SQLite 频谱索引、派生记录与收集篮路径。
  */
-async function relinkFromFolder() {
-  const miss = missingItems();
+async function relinkFromFolder(scopeItems = null, scopeLabel = '') {
+  const miss = Array.isArray(scopeItems) ? scopeItems.filter((it) => it && it.missing) : missingItems();
   if (!miss.length) {
-    toast('没有丢失的素材');
+    toast(scopeLabel ? `「${scopeLabel}」里没有丢失的素材` : '没有丢失的素材');
     return;
   }
   const dirs = await sb.invoke('dialog:pick-folder');
   if (!dirs || !dirs.length) return;
-  await relinkFromRoot(dirs[0]);
+  await relinkFromRoot(dirs[0], miss);
 }
 
-/** 真正的"换位置找回"：给定新根目录，按同名 + 同大小重新对上（对话流程之外的入口，便于自动化测试）。 */
-async function relinkFromRoot(root) {
-  const miss = missingItems();
+/** 真正的"换位置找回"：给定新根目录，按智能前缀优先 + 同名同大小兜底。 */
+async function relinkFromRoot(root, scopeMissing = null) {
+  const miss = Array.isArray(scopeMissing) ? scopeMissing.filter((it) => it && it.missing) : missingItems();
   if (!miss.length) {
     toast('没有丢失的素材');
     return { matched: 0, total: 0 };
   }
   const tree = await sb.invoke('library:scan-tree', [root]);
-  const index = new Map(); // 小写文件名 → [{path, size}]
+  const scanned = [];
   const walk = (node) => {
     if (!node) return;
-    for (const f of node.files || []) {
-      const k = String(f.name).toLowerCase();
-      if (!index.has(k)) index.set(k, []);
-      index.get(k).push({ path: f.path, size: f.size });
-    }
+    for (const f of node.files || []) scanned.push(f);
     for (const c of node.children || []) walk(c);
   };
   for (const t of tree || []) walk(t);
-  if (!index.size) {
+  if (!scanned.length) {
     toast('这个文件夹里没找到音频文件');
     return { matched: 0, total: miss.length };
   }
 
-  const pairs = [];
-  let nameOnly = 0;
-  for (const it of miss) {
-    const cands = index.get(String(it.name).toLowerCase());
-    if (!cands || !cands.length) continue;
-    let pick = cands.length === 1 ? cands[0] : cands.find((c) => c.size === it.size);
-    if (!pick) {
-      // 同名但大小都对不上：多半是另一条同名素材，先不认
-      continue;
-    }
-    if (pick.size !== it.size) nameOnly++;
-    pairs.push({ it, to: pick.path });
-  }
-
+  const plan = planSmartRelink(miss, scanned, root);
+  const pairs = plan.pairs;
   if (!pairs.length) {
     toast(`在「${baseName(root)}」里没对上任何一条（${miss.length} 条缺失）`);
     return { matched: 0, total: miss.length };
@@ -3132,29 +3479,44 @@ async function relinkFromRoot(root) {
 
   const lines = pairs.slice(0, 12).map((p) => `${p.it.name}\n  → ${p.to}`);
   if (pairs.length > 12) lines.push(`…… 还有 ${pairs.length - 12} 条`);
+  const prefixHint = plan.byPrefixCount
+    ? `其中 ${plan.byPrefixCount} 条按目录结构精确映射` + (plan.topOldPrefix ? `（原根 ${plan.topOldPrefix}）` : '') + '。'
+    : '';
 
   showBatchDialog({
-    title: `按新位置找回（${pairs.length} 条）`,
-    hint: `把「${baseName(root)}」里同名（并且大小相同）的文件对回清单。原文件不会被移动或改名。`,
+    title: `智能重定位找回（${pairs.length} / ${miss.length} 条）`,
+    hint: `将「${baseName(root)}」里的音频重新关联回清单，同时迁移频谱索引与收集篮路径；原文件不动。${prefixHint}`,
     lines,
-    okText: '开始找回',
-    onOk: () => applyRelinkPairs(pairs, nameOnly)
+    okText: '开始重定位',
+    onOk: () => applyRelinkPairs(pairs, plan.nameOnlyCount)
   });
-  return { matched: pairs.length, total: miss.length, pending: true };
+  return { matched: pairs.length, total: miss.length, byPrefix: plan.byPrefixCount, pending: true };
 }
 
-/** 把"找回"的配对真正落到清单上（对话框确认后，或自动化直接调）。 */
+/** 把"找回"的配对真正落到清单、SQLite 频谱表、派生血缘与收集篮上。 */
 function applyRelinkPairs(pairs, nameOnly = 0) {
   let n = 0;
+  const movedPairs = [];
   for (const p of pairs) {
-    if (relinkItemPath(p.it, p.to)) n++;
+    const oldPath = p.it.path;
+    if (relinkItemPath(p.it, p.to, { keepCache: p.via === 'prefix' })) {
+      movedPairs.push({ oldPath, newPath: p.to });
+      n++;
+    }
+  }
+  if (movedPairs.length) {
+    sb.invoke('db:relink-paths', movedPairs).catch(() => {});
+    if (studioWorkflowCtl && typeof studioWorkflowCtl.relinkPaths === 'function') {
+      studioWorkflowCtl.relinkPaths(movedPairs);
+    }
+    loadLineage().catch(() => {});
   }
   computeView();
   renderSidebar();
   scheduleRender();
   scheduleSave();
   renderRelinkStats();
-  toast(`已找回 ${n} 条${nameOnly ? `（其中 ${nameOnly} 条大小不同，请随手抽查）` : ''}`);
+  toast(`已智能重定位 ${n} 条${nameOnly ? `（其中 ${nameOnly} 条大小不同，建议抽查）` : ''}`);
   return n;
 }
 
@@ -3576,6 +3938,8 @@ function categoryRow(id, name, n, color, opts = {}) {
   dot.style.background = color;
   const label = document.createElement('span');
   label.className = 'side-label';
+  const isBuiltinCat = id === UNCAT_SENTINEL || id === AI_ROOT_ID || id === PROCESSED_ID;
+  if (!isBuiltinCat) label.setAttribute('data-i18n-skip', '1');
   label.textContent = name;
   label.title = name;
   const cnt = document.createElement('span');
@@ -4112,6 +4476,7 @@ function renderCollections() {
     dot.style.background = colorForCollection(col.id);
     const label = document.createElement('span');
     label.className = 'side-label';
+    label.setAttribute('data-i18n-skip', '1');
     label.textContent = col.name;
     label.title = col.name;
     const cnt = document.createElement('span');
@@ -4264,32 +4629,38 @@ function makeRow() {
   const el = document.createElement('div');
   el.className = 'row';
   el.draggable = true;
+  const starsHtml = '<span class="star-row empty">' + [1, 2, 3, 4, 5].map((n) => `<button type="button" class="star-btn" data-star="${n}" tabindex="-1" title="评 ${n} 星（再点取消）">★</button>`).join('') + '</span>';
   el.innerHTML =
-    '<div class="col col-idx"></div>' +
-    '<div class="col col-art"><img class="row-art empty" alt="" /></div>' +
-    '<div class="col col-name"><span class="cat-dot"></span><span class="name-text"></span></div>' +
-    '<div class="col col-desc"></div>' +
-    '<div class="col col-dur"></div>' +
-    '<div class="col col-fmt"></div>' +
-    '<div class="col col-sr"></div>' +
-    '<div class="col col-bd"></div>' +
-    '<div class="col col-ch"></div>' +
-    '<div class="col col-size"></div>' +
-    '<div class="col col-path"></div>';
+    '<div class="col col-idx" data-col="idx"></div>' +
+    '<div class="col col-art" data-col="art"><img class="row-art empty" alt="" /></div>' +
+    '<div class="col col-name" data-col="name"><span class="cat-dot"></span><span class="name-text"></span></div>' +
+    '<div class="col col-desc" data-col="desc"></div>' +
+    `<div class="col col-rating" data-col="rating">${starsHtml}</div>` +
+    '<div class="col col-dur" data-col="dur"></div>' +
+    '<div class="col col-fmt" data-col="fmt"></div>' +
+    '<div class="col col-sr" data-col="sr"></div>' +
+    '<div class="col col-bd" data-col="bd"></div>' +
+    '<div class="col col-ch" data-col="ch"></div>' +
+    '<div class="col col-size" data-col="size"></div>' +
+    '<div class="col col-path" data-col="path"></div>';
   el._r = {
     idx: el.children[0],
     art: el.children[1].children[0],
     dot: el.children[2].children[0],
     name: el.children[2].children[1],
     desc: el.children[3],
-    dur: el.children[4],
-    fmt: el.children[5],
-    sr: el.children[6],
-    bd: el.children[7],
-    ch: el.children[8],
-    size: el.children[9],
-    path: el.children[10]
+    rating: el.children[4],
+    stars: [...el.children[4].querySelectorAll('.star-btn')],
+    starRow: el.children[4].firstElementChild,
+    dur: el.children[5],
+    fmt: el.children[6],
+    sr: el.children[7],
+    bd: el.children[8],
+    ch: el.children[9],
+    size: el.children[10],
+    path: el.children[11]
   };
+  applyRowHiddenCols(el);
   return el;
 }
 
@@ -4549,11 +4920,19 @@ function updateSelectionBar() {
   }
   if (count <= 1) {
     bar.classList.add('hidden');
+    if (typeof syncFadePop === 'function') syncFadePop();
     return;
   }
   bar.classList.remove('hidden');
   const cntEl = $('selBarCount');
   if (cntEl) cntEl.textContent = `已选 ${count} 条`;
+  const cmpBtn = $('selBarCompare');
+  if (cmpBtn) {
+    const showCmp = count >= 2 && count <= 6;
+    cmpBtn.classList.toggle('hidden', !showCmp);
+    if (showCmp) cmpBtn.textContent = count === 2 ? tr('A/B 对比') : `${tr('多轨对比')} (${count})`;
+  }
+  if (typeof syncFadePop === 'function') syncFadePop();
 }
 
 // ---------------------------------------------------------------------------
@@ -4621,9 +5000,15 @@ function updateRow(el, it, idx) {
 
   const m = it.meta;
   const tags = (m && m.tags) || {};
-  const desc = tags.comment || tags.description || '';
+  const desc = it.notes || tags.comment || tags.description || '';
   r.desc.textContent = desc;
   r.desc.title = desc;
+  const rate = Math.max(0, Math.min(5, Math.round(Number(it.rating) || 0)));
+  if (r.starRow) r.starRow.classList.toggle('empty', rate === 0);
+  if (r.stars) {
+    for (let s = 0; s < r.stars.length; s++) r.stars[s].classList.toggle('on', s < rate);
+  }
+  applyRowHiddenCols(el);
   const clip = trimmableClip(it);
   if (clip) {
     // 时长列显示"拖出去会得到多长"，title 里保留原长
@@ -4719,7 +5104,48 @@ function updateHeaderCounts() {
 // ---------------------------------------------------------------------------
 // 最后一列（路径）永远吃掉剩余宽度，其余 10 列是固定像素，所以任何一次拖动
 // 都要先把当前渲染出来的宽度量下来"冻结"，否则列宽会在拖动瞬间跳一下。
-const COL_MIN = [28, 26, 64, 52, 52, 40, 48, 36, 28, 52, 60];
+const COL_MIN = LIST_COL_DEFS.map((c) => c.min);
+const COL_COUNT = LIST_COL_DEFS.length;
+const HIDDEN_COLS_KEY = 'sbHiddenColsV1';
+let hiddenColsSet = new Set();
+try {
+  const savedHc = JSON.parse(localStorage.getItem(HIDDEN_COLS_KEY) || '[]');
+  if (Array.isArray(savedHc)) hiddenColsSet = new Set(savedHc.filter((k) => LIST_COL_DEFS.some((c) => c.key === k && !c.lock)));
+} catch { /* ignore */ }
+
+function applyRowHiddenCols(rowEl) {
+  if (!rowEl) return;
+  for (const cell of rowEl.children) {
+    const k = cell.dataset && cell.dataset.col;
+    if (k) cell.classList.toggle('col-hidden', hiddenColsSet.has(k));
+  }
+}
+
+function saveHiddenCols() {
+  try { localStorage.setItem(HIDDEN_COLS_KEY, JSON.stringify([...hiddenColsSet])); } catch { /* ignore */ }
+}
+
+function applyHiddenColsLayout() {
+  if (dom.listHeader) {
+    for (const cell of dom.listHeader.querySelectorAll('.col')) {
+      const k = cell.dataset.col;
+      if (k) cell.classList.toggle('col-hidden', hiddenColsSet.has(k));
+    }
+  }
+  for (const rowEl of rowPool) applyRowHiddenCols(rowEl);
+  applyColWidths();
+}
+
+function toggleColVisibility(key) {
+  const def = LIST_COL_DEFS.find((c) => c.key === key);
+  if (!def || def.lock) return false;
+  if (hiddenColsSet.has(key)) hiddenColsSet.delete(key);
+  else hiddenColsSet.add(key);
+  saveHiddenCols();
+  applyHiddenColsLayout();
+  return !hiddenColsSet.has(key);
+}
+
 // 侧栏宽度（需求 1：侧栏可以拖宽）。宽窗口 150~360，贴边面板里 100~240
 const SIDE_MIN = 100;
 const SIDE_MAX = 360;
@@ -4727,29 +5153,24 @@ const COL_GAP = 12; // 与 style.css 里 .row / .list-header 的 column-gap 保�
 let colDrag = null;
 let suppressHeaderClick = false;
 
-/**
- * 某一列当前最多能拖到多宽：总宽不能超过容器，最后一列（路径）可以一路缩到
- * COL_MIN[10]，所以可用的多余空间都要先让给它。
- */
 function colMaxWidth(i, widths) {
   const cs = getComputedStyle(dom.listHeader);
   const inner = (dom.listHeader.clientWidth || 800) - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+  const lastIdx = COL_COUNT - 1;
   const gaps = COL_GAP * (widths.length - 1);
   const others = widths.reduce((a, w, j) => {
-    if (j === i || j === 10) return a;
+    if (j === i || j === lastIdx || hiddenColsSet.has(LIST_COL_DEFS[j].key)) return a;
     return a + Math.max(COL_MIN[j], Math.round(w));
   }, 0);
-  // 最后一列是 1fr，永远是"剩下多少"，不提供拖拽把手
-  const tailMin = COL_MIN[10];
+  const tailMin = hiddenColsSet.has(LIST_COL_DEFS[lastIdx].key) ? 0 : COL_MIN[lastIdx];
   return Math.max(COL_MIN[i], Math.floor(inner - gaps - others - tailMin));
 }
 
 function captureColWidths() {
   const cells = [...dom.listHeader.querySelectorAll('.col')];
+  const lastIdx = COL_COUNT - 1;
   return cells.map((el, i) => {
-    // 最后一列（路径）是 1fr，实时宽度只是"剩下多少"；固定记成它的最小宽度，
-    // 这样别的列加宽时它会自动让位。
-    if (i === 10) return COL_MIN[10];
+    if (i === lastIdx) return COL_MIN[lastIdx];
     const w = Math.round(el.getBoundingClientRect().width);
     return Math.max(COL_MIN[i] || 28, w);
   });
@@ -4757,40 +5178,37 @@ function captureColWidths() {
 
 function applyColWidths() {
   const root = document.documentElement;
-  // 窄面板（贴边 320~820）里只留 4 列，用户拖过的 11 列宽在这里没有意义：
-  // 内联 --cols 会压过媒体查询，导致表头比窗口还宽、右边一列被裁掉。
   if (window.innerWidth <= 820) {
     root.style.removeProperty('--cols');
     return;
   }
-  if (!state.colWidths || state.colWidths.length !== 11) {
-    root.style.removeProperty('--cols');
-    return;
+  const hasCustomW = Array.isArray(state.colWidths) && state.colWidths.length === COL_COUNT && Math.round(state.colWidths[2]) >= 120;
+  const parts = [];
+  const visDefs = LIST_COL_DEFS.map((d, idx) => ({ d, idx })).filter(({ d }) => !hiddenColsSet.has(d.key));
+  for (let k = 0; k < visDefs.length; k++) {
+    const { d, idx } = visDefs[k];
+    const isLast = k === visDefs.length - 1;
+    if (hasCustomW) {
+      const px = Math.max(COL_MIN[idx], Math.round(state.colWidths[idx]));
+      parts.push(isLast ? `minmax(${px}px, 1fr)` : `${px}px`);
+    } else {
+      parts.push(isLast && !d.def.includes('fr') ? `minmax(${d.min}px, 1fr)` : d.def);
+    }
   }
-  // 旧版在贴边面板里压过的列宽会带到普通窗口，
-  // 名称列只剩几十像素（只能看到 “M…”）：这种情况就当没存过
-  if (Math.round(state.colWidths[2]) < 120) {
-    root.style.removeProperty('--cols');
-    return;
-  }
-  const fixed = state.colWidths.slice(0, 10).map((w, i) => `${Math.max(COL_MIN[i], Math.round(w))}px`);
-  const tail = Math.max(COL_MIN[10], Math.round(state.colWidths[10]));
-  root.style.setProperty('--cols', `${fixed.join(' ')} minmax(${tail}px, 1fr)`);
+  root.style.setProperty('--cols', parts.join(' '));
 }
 
 function resetColWidths() {
   state.colWidths = null;
-  applyColWidths();
+  hiddenColsSet.clear();
+  saveHiddenCols();
+  applyHiddenColsLayout();
   scheduleSave();
-  toast('列宽已恢复默认');
+  toast('列宽与显示列已恢复默认');
 }
 
-/**
- * 窗口变窄（或早先存下的列宽比窗口还宽）时，把多出来的宽度从最宽的列一路削回去，
- * 保证表头永远不会撑出容器。
- */
 function fitColWidths() {
-  if (!state.colWidths || state.colWidths.length !== 11) return false;
+  if (!state.colWidths || state.colWidths.length !== COL_COUNT) return false;
   const cs = getComputedStyle(dom.listHeader);
   const inner =
     (dom.listHeader.clientWidth || 0) - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
@@ -4901,7 +5319,9 @@ function setupColumnResize() {
 const analysisQueue = [];
 const analysisSet = new Set();
 let analysisActive = 0;
-const ANALYSIS_CONCURRENCY = 6;
+function maxAnalysisConcurrency() {
+  return (state.perf && state.perf.lowSpec) ? 2 : 6;
+}
 
 // 峰值只给最近看过的几条留着，别的算完就丢（.bin 缓存还在，回来时秒开）
 const PEAKS_KEEP = 8;
@@ -4919,7 +5339,8 @@ function requestAnalysis(it, priority = false) {
 }
 
 function pumpAnalysis() {
-  while (analysisActive < ANALYSIS_CONCURRENCY && analysisQueue.length) {
+  const cap = maxAnalysisConcurrency();
+  while (analysisActive < cap && analysisQueue.length) {
     const it = analysisQueue.shift();
     analysisActive++;
     runAnalysis(it).finally(() => {
@@ -5025,6 +5446,13 @@ function ensurePeaks(it) {
       scheduleRender();
       scheduleStats();
       refreshWaveIfCurrent(it);
+      if (state.currentPath === it.path && state.skipSilence && !trimmableClip(it)) {
+        const sk = getLeadingSilenceOffset(it);
+        player.setSilenceOffset(sk);
+        if (sk > 0.025 && state.playing && !player.paused && (player.currentTime || 0) < sk - 0.015) {
+          player.seek(sk);
+        }
+      }
       return it.peaks;
     }
     it.peaksState = 'failed';
@@ -5413,7 +5841,8 @@ function renderSimilarPanel() {
 }
 
 function kickVisibleAnalysis(rows, first, last) {
-  const limit = Math.min(last, first + 40);
+  const cap = (state.perf && state.perf.lowSpec) ? 20 : 36;
+  const limit = Math.min(last, first + cap);
   for (let i = first; i < limit; i++) {
     const it = rows[i];
     if (it && it.analysis === 'idle') requestAnalysis(it);
@@ -5476,8 +5905,366 @@ function playheadOutsideClip() {
   return t < player.clipStart - 0.005 || t >= player.clipEnd - 0.005;
 }
 
+// ---------------------------------------------------------------------------
+// 2.6.0 跳过开头静音 / 变调变速 (Varispeed) / 多声道单轨独听与拆轨拖出
+// ---------------------------------------------------------------------------
+const channelSoloCache = new Map();
+
+function getLeadingSilenceOffset(it) {
+  if (!state.skipSilence || !it || !it.peaks || trimmableClip(it)) return 0;
+  if (it._silencePeaksRef !== it.peaks) {
+    const dur = (it.meta && it.meta.duration) || player.duration || 0;
+    it._silenceOffset = detectLeadingSilenceFromPeaks(it.peaks, dur);
+    it._silencePeaksRef = it.peaks;
+  }
+  return it._silenceOffset || 0;
+}
+
+function channelLayoutForItem(it) {
+  const m = (it && it.meta) || {};
+  const count = Math.max(1, Number((it && it.peaks && it.peaks.channels) || m.channels || 1));
+  const rawLayout = (it && it.peaks && it.peaks.layout) || m.channelLayout || null;
+  let labels = rawLayout && Array.isArray(rawLayout.labels) && rawLayout.labels.length === count
+    ? rawLayout.labels.slice()
+    : null;
+  if (!labels) {
+    if (count === 1) labels = ['M'];
+    else if (count === 2) labels = ['L', 'R'];
+    else if (count === 3) labels = ['L', 'R', 'C'];
+    else if (count === 4) labels = ['L', 'R', 'Ls', 'Rs'];
+    else if (count === 5) labels = ['L', 'R', 'C', 'Ls', 'Rs'];
+    else if (count === 6) labels = ['L', 'R', 'C', 'LFE', 'Lb', 'Rb'];
+    else if (count === 7) labels = ['L', 'R', 'C', 'LFE', 'Cb', 'Ls', 'Rs'];
+    else if (count === 8) labels = ['L', 'R', 'C', 'LFE', 'Lb', 'Rb', 'Ls', 'Rs'];
+    else labels = Array.from({ length: count }, (_, i) => `C${i + 1}`);
+  }
+  const name = (rawLayout && rawLayout.name)
+    || (count === 6 ? '5.1' : count === 8 ? '7.1' : count === 4 ? 'Quad' : count === 2 ? 'Stereo' : count === 1 ? 'Mono' : `${count}ch`);
+  return { count, name, labels };
+}
+
+async function ensureChannelMonoPath(it, chIndex, labelHint) {
+  if (!it) return null;
+  const src = it.playPath || it.path;
+  const idx = Math.floor(Number(chIndex));
+  const lay = channelLayoutForItem(it);
+  if (idx < 0 || idx >= lay.count) return null;
+  const label = labelHint || lay.labels[idx] || `C${idx + 1}`;
+  const key = `${src}|${it.size || 0}|${Math.round(it.mtimeMs || 0)}|ch:${idx}`;
+  const hit = channelSoloCache.get(key);
+  if (hit) return hit;
+
+  const native = await sb.invoke('audio:channel-wav', { path: src, channel: idx, label }).catch(() => null);
+  if (native && native.ok && native.path) {
+    channelSoloCache.set(key, native.path);
+    return native.path;
+  }
+  try {
+    const res = await fetch(audioUrl(src));
+    if (!res.ok) return null;
+    const rawBuf = await res.arrayBuffer();
+    const rate = peekWavRate(rawBuf);
+    const decodeCtx = rate ? new OfflineAudioContext(Math.min(8, lay.count), 1, rate) : player.ctx;
+    const decoded = await decodeCtx.decodeAudioData(rawBuf.slice(0));
+    const monoBuf = extractChannelFromBuffer(decoded, idx);
+    if (!monoBuf) return null;
+    const wav = encodeWav24(monoBuf);
+    const base = String(it.name || 'audio').replace(/\.[^.]+$/, '') + '_' + label;
+    const saved = await sb.invoke('audio:fx-wav', {
+      buffer: wav,
+      sig: hash32(key),
+      base,
+      suffix: '',
+      parent: it.path,
+      params: { channel: idx, label }
+    });
+    if (saved && saved.ok && saved.path) {
+      channelSoloCache.set(key, saved.path);
+      return saved.path;
+    }
+  } catch (err) {
+    console.warn('channel mono extract fallback failed', err);
+  }
+  return null;
+}
+
+function syncSkipSilenceChip() {
+  if (!dom.chipSkipSilence) return;
+  dom.chipSkipSilence.classList.toggle('on', !!state.skipSilence);
+  const it = state.byPath.get(state.currentPath);
+  const off = it ? getLeadingSilenceOffset(it) : 0;
+  dom.chipSkipSilence.textContent = (state.skipSilence && off > 0.025)
+    ? `${tr('去静音')} +${Math.round(off * 1000)}ms`
+    : tr('去静音');
+}
+
+function toggleSkipSilence(forceVal) {
+  const next = typeof forceVal === 'boolean' ? forceVal : !state.skipSilence;
+  state.skipSilence = next;
+  try { localStorage.setItem('sbSkipSilenceV1', next ? '1' : '0'); } catch { /* ignore */ }
+  const it = state.byPath.get(state.currentPath);
+  const off = it ? getLeadingSilenceOffset(it) : 0;
+  player.setSilenceOffset(off);
+  wave.silenceOffset = off;
+  wave.markDirty();
+  if (next && off > 0.025 && !trimmableClip(it) && (player.currentTime || 0) < off) {
+    player.seek(off);
+    wave.setTime(off);
+  }
+  syncSkipSilenceChip();
+  if (studioImportMgr && typeof studioImportMgr.refreshToolbox === 'function') studioImportMgr.refreshToolbox();
+  toast(next ? '已开启跳过开头静音（自动从有效起音试听）' : '已关闭跳过开头静音');
+}
+
+function fmtPitchBadge(st) {
+  const s = clampPitchSt(st);
+  const r = varispeedRate(s);
+  const sign = s > 0 ? '+' : '';
+  return `${sign}${s.toFixed(1)} st · ${r.toFixed(2)}×`;
+}
+
+function syncPitchChip() {
+  const it = state.byPath.get(state.currentPath);
+  const st = clampPitchSt(it ? it.pitchSt : 0);
+  const on = hasPitch(st);
+  if (dom.chipPitch) {
+    dom.chipPitch.classList.toggle('on', on);
+    dom.chipPitch.textContent = on
+      ? `${st > 0 ? '+' : ''}${st % 1 === 0 ? st.toFixed(0) : st.toFixed(1)} st`
+      : tr('变调');
+  }
+  if (dom.pitchSlider && Number(dom.pitchSlider.value) !== st) dom.pitchSlider.value = String(st);
+  if (dom.pitchPopVal) dom.pitchPopVal.textContent = fmtPitchBadge(st);
+  if (dom.pitchPresets) {
+    for (const b of dom.pitchPresets.querySelectorAll('button[data-st]')) {
+      b.classList.toggle('on', Math.abs(Number(b.dataset.st) - st) < 0.05);
+    }
+  }
+  if (studioImportMgr && typeof studioImportMgr.refreshToolbox === 'function') studioImportMgr.refreshToolbox();
+}
+
+function setCurrentPitchSt(nextSt, { undo = true, announce = false } = {}) {
+  const it = state.byPath.get(state.currentPath);
+  if (!it) { if (announce) toast('先选一条音频'); return false; }
+  const prev = clampPitchSt(it.pitchSt);
+  const norm = clampPitchSt(nextSt);
+  if (Math.abs(prev - norm) < 0.01) { syncPitchChip(); return true; }
+  const apply = (val) => {
+    it.pitchSt = clampPitchSt(val);
+    if (state.currentPath === it.path) {
+      player.setPitchSt(it.pitchSt);
+      syncPitchChip();
+    }
+    scheduleSave();
+    if (hasPitch(it.pitchSt)) scheduleDragPrebake(it);
+  };
+  apply(norm);
+  if (undo) {
+    pushHistory({
+      kind: 'pitch',
+      label: norm === 0 ? '重置变调' : `变调 ${fmtPitchBadge(norm)}`,
+      undo: () => apply(prev),
+      redo: () => apply(norm)
+    });
+  }
+  if (announce) {
+    toast(norm === 0 ? '已重置为原调原速 (0 st · 1.00×)' : `变调 / 变速：${fmtPitchBadge(norm)}（拖入 DAW 自动烘焙）`);
+  }
+  return true;
+}
+
+function positionPitchPop() {
+  if (!dom.pitchPop || !dom.chipPitch) return;
+  const br = dom.chipPitch.getBoundingClientRect();
+  const popW = dom.pitchPop.offsetWidth || 296;
+  const popH = dom.pitchPop.offsetHeight || 126;
+  const left = Math.max(8, Math.min(window.innerWidth - popW - 8, Math.round(br.left + br.width / 2 - popW / 2)));
+  const top = Math.max(46, Math.round(br.top - popH - 8));
+  dom.pitchPop.style.left = left + 'px';
+  dom.pitchPop.style.top = top + 'px';
+  dom.pitchPop.style.right = 'auto';
+  dom.pitchPop.style.bottom = 'auto';
+}
+
+function syncTransportPopBodyClass() {
+  const fOpen = !!(dom.fadePop && !dom.fadePop.classList.contains('hidden'));
+  const pOpen = !!(dom.pitchPop && !dom.pitchPop.classList.contains('hidden'));
+  document.body.classList.toggle('transport-pop-open', fOpen || pOpen);
+}
+
+function togglePitchPop(force) {
+  if (!dom.pitchPop) return;
+  const open = typeof force === 'boolean' ? force : dom.pitchPop.classList.contains('hidden');
+  if (open && typeof toggleFadePop === 'function') toggleFadePop(false);
+  dom.pitchPop.classList.toggle('hidden', !open);
+  syncTransportPopBodyClass();
+  if (open) {
+    syncPitchChip();
+    positionPitchPop();
+  }
+}
+
+function renderWaveChannelBar(it) {
+  if (!dom.waveChBar || !dom.waveChPills) return;
+  const lay = it ? channelLayoutForItem(it) : { count: 1, name: 'Mono', labels: ['M'] };
+  const show = !!(it && !it.missing && lay.count >= 3);
+  dom.waveChBar.classList.toggle('hidden', !show);
+  if (!show) {
+    wave.soloChannel = -1;
+    return;
+  }
+  if (dom.waveChBadge) dom.waveChBadge.textContent = `${lay.name} · ${lay.count}ch`;
+  const soloIdx = Number.isInteger(it.soloChannel) && it.soloChannel >= 0 && it.soloChannel < lay.count ? it.soloChannel : -1;
+  wave.soloChannel = soloIdx;
+
+  const frag = document.createDocumentFragment();
+  const allBtn = document.createElement('button');
+  allBtn.type = 'button';
+  allBtn.className = 'ch-pill' + (soloIdx < 0 ? ' on' : '');
+  allBtn.textContent = tr('全部');
+  allBtn.title = tr('恢复全部多声道混合试听');
+  allBtn.addEventListener('click', () => void setSoloChannel(it, -1));
+  frag.appendChild(allBtn);
+
+  lay.labels.forEach((lbl, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ch-pill' + (soloIdx === idx ? ' on solo' : '');
+    btn.draggable = true;
+    btn.dataset.ch = String(idx);
+    btn.setAttribute('data-i18n-skip', '1');
+    btn.textContent = lbl;
+    btn.title = tr('单击独听此声道 · 按住直接拖出单声道 WAV 到 DAW');
+    btn.addEventListener('click', () => void setSoloChannel(it, soloIdx === idx ? -1 : idx));
+    btn.addEventListener('dragstart', (e) => void dragChannelOut(it, idx, lbl, e));
+    frag.appendChild(btn);
+  });
+  dom.waveChPills.replaceChildren(frag);
+}
+
+async function setSoloChannel(it, chIndex) {
+  if (!it) return;
+  const lay = channelLayoutForItem(it);
+  const next = (Number.isInteger(chIndex) && chIndex >= 0 && chIndex < lay.count) ? chIndex : -1;
+  if (it.soloChannel === next) return;
+  const wasPlaying = state.playing && !player.paused && state.currentPath === it.path;
+  const curPos = state.currentPath === it.path ? (player.currentTime || 0) : 0;
+  it.soloChannel = next;
+  wave.soloChannel = next;
+  wave.markDirty();
+  renderWaveChannelBar(it);
+
+  let targetPath = it.playPath || it.path;
+  if (next >= 0) {
+    const lbl = lay.labels[next] || `C${next + 1}`;
+    const monoPath = await ensureChannelMonoPath(it, next, lbl);
+    if (!monoPath) {
+      it.soloChannel = -1;
+      wave.soloChannel = -1;
+      wave.markDirty();
+      renderWaveChannelBar(it);
+      toast('无法提取该声道');
+      return;
+    }
+    targetPath = monoPath;
+    toast(`正在独听 ${lbl} 声道（单声道居中监听 · 可直接拖拽该声道按钮到 DAW）`, 2800);
+  } else {
+    toast(`已恢复全部 ${lay.name} 声道试听`, 2000);
+  }
+
+  if (state.currentPath === it.path) {
+    const url = audioUrl(targetPath);
+    player.setUrl(url);
+    player.setPitchSt(it.pitchSt || 0);
+    player.setFade(it.fade || null);
+    if (curPos > 0.01) {
+      const seekBack = () => { try { player.seek(curPos); } catch { /* ignore */ } };
+      player.el.addEventListener('loadedmetadata', seekBack, { once: true });
+    }
+    if (wasPlaying) {
+      try { await player.play(); state.playing = true; } catch { state.playing = false; }
+      updateTransport();
+    }
+  }
+}
+
+async function dragChannelOut(it, chIndex, label, e) {
+  if (!it) return;
+  if (e) e.preventDefault();
+  dragOutActive = true;
+  dragOutGuardUntil = Infinity;
+  cancelHoverPreview(true);
+  if (state.playing) { player.pause(); state.playing = false; updateTransport(); }
+  toast(`正在准备 ${label} 单声道轨拖入 DAW…`, 1800);
+  try {
+    let filePath = await ensureChannelMonoPath(it, chIndex, label);
+    if (!filePath) { toast('该声道拆轨失败'); return; }
+    const clip = trimmableClip(it);
+    const pitchSt = clampPitchSt(it.pitchSt);
+    if (clip || hasPitch(pitchSt) || hasFade(it.fade)) {
+      const processed = await ensureProcessedDragFile(it, filePath, { clip, pitchSt, fade: it.fade, chLabel: label });
+      if (processed) filePath = processed;
+    }
+    await sb.invoke('drag:start', { files: [filePath] });
+  } finally {
+    dragOutActive = false;
+    dragOutGuardUntil = performance.now() + 900;
+  }
+}
+
+async function dragAllSplitChannels(it, e) {
+  if (!it) return;
+  if (e) e.preventDefault();
+  dragOutActive = true;
+  dragOutGuardUntil = Infinity;
+  cancelHoverPreview(true);
+  if (state.playing) { player.pause(); state.playing = false; updateTransport(); }
+  const lay = channelLayoutForItem(it);
+  toast(`正在拆分全部 ${lay.count} 个单声道轨并拖入 DAW…`, 2200);
+  try {
+    const src = it.playPath || it.path;
+    const res = await sb.invoke('audio:split-channels', { path: src }).catch(() => null);
+    let files = (res && res.ok && Array.isArray(res.files)) ? res.files.map((f) => f.path).filter(Boolean) : [];
+    if (!files.length) {
+      for (let c = 0; c < lay.count; c++) {
+        const p = await ensureChannelMonoPath(it, c, lay.labels[c]);
+        if (p) files.push(p);
+      }
+    }
+    if (!files.length) { toast('未能拆分出单声道文件'); return; }
+    await sb.invoke('drag:start', { files });
+  } finally {
+    dragOutActive = false;
+    dragOutGuardUntil = performance.now() + 900;
+  }
+}
+
+async function exportAllSplitChannels(it) {
+  if (!it) return;
+  const src = it.playPath || it.path;
+  const res = await sb.invoke('audio:split-channels', { path: src, destDir: 'pick' }).catch(() => null);
+  if (!res || res.canceled) return;
+  if (!res.ok || !res.files || !res.files.length) {
+    toast('拆轨导出失败（请确认音频为 WAV / BWF / RF64 / W64 / AIFF）');
+    return;
+  }
+  toast(`已无损拆分导出 ${res.files.length} 条单声道 WAV（${res.layout || ''}）`, {
+    ms: 6000,
+    action: res.destDir ? { label: '打开目录', run: () => sb.invoke('shell:open', res.destDir) } : null
+  });
+}
+
 async function playItem(it) {
   if (!it) return;
+  if (studioAbCtl && studioAbCtl.isActive() && !hoverPlayIntent) {
+    if (it.missing) { toast('文件已不在原位置: ' + it.name); return; }
+    const st = studioAbCtl.getState();
+    const emptyIdx = (st.tracks || []).findIndex((x) => !x);
+    const slot = emptyIdx >= 0 ? st.activeIds[emptyIdx] : (st.selectedSlot || 'B');
+    studioAbCtl.setTrack(slot, it, { autoOpen: true, autoPlay: true });
+    toast(`已载入对比 ${slot} 轨：${it.name}`);
+    return;
+  }
   // 悬停试听的 playItem 是异步的：如果拖拽已经开始，哪怕文件已经读完也不能再出声
   if (hoverPlayIntent && dragOutActive) return;
   // 不是悬停发起的播放 → 这条归用户管，之后鼠标移开也不许停它
@@ -5494,17 +6281,33 @@ async function playItem(it) {
   // 其余格式直接播，波形可以晚一步到。
   if (it.needsTranscode || !it.peaks) ensurePeaks(it);
 
-  const path = it.playPath || it.path;
-  const url = audioUrl(path);
+  let playSrc = it.playPath || it.path;
+  if (Number.isInteger(it.soloChannel) && it.soloChannel >= 0) {
+    const lay = channelLayoutForItem(it);
+    if (it.soloChannel < lay.count) {
+      const monoP = await ensureChannelMonoPath(it, it.soloChannel, lay.labels[it.soloChannel]);
+      if (monoP) playSrc = monoP;
+    } else {
+      it.soloChannel = -1;
+    }
+  }
+  const url = audioUrl(playSrc);
 
-  // 被修剪过的素材：只播保留的那一段（见 Player.setClip）
+  // 被修剪过的素材：只播保留的那一段（见 Player.setClip）；未修剪时按开关跳过开头静音
   const clip = trimmableClip(it);
+  const skipStart = clip ? 0 : getLeadingSilenceOffset(it);
   player.setClip(clip ? clip.start : null, clip ? clip.end : null);
+  player.setSilenceOffset(skipStart);
+  player.setFade(it.fade || null);
+  player.setPitchSt(it.pitchSt || 0);
 
   // Already loaded? just resume.
   if (state.currentPath === it.path && player.url === url) {
     if (!player.paused) return;
     if (player.clipActive && playheadOutsideClip()) player.seek(player.clipStart);
+    else if (!player.clipActive && skipStart > 0.025 && ((player.currentTime || 0) < skipStart - 0.015 || (player.duration > 0 && (player.currentTime || 0) >= player.duration - 0.02))) {
+      player.seek(skipStart);
+    }
     state.playing = true;
     updateTransport();
     await player.play();
@@ -5542,12 +6345,19 @@ async function playItem(it) {
     state.playing = false;
   }
   if (player.clipActive && playheadOutsideClip()) player.seek(player.clipStart);
+  else if (!player.clipActive && skipStart > 0.025 && (player.currentTime || 0) < skipStart - 0.015) {
+    player.seek(skipStart);
+  }
   state.loading = false;
   updateTransport();
   scheduleRender();
 }
 
 function togglePlay() {
+  if (studioAbCtl && studioAbCtl.isActive()) {
+    studioAbCtl.togglePlay();
+    return;
+  }
   if (!state.currentPath) {
     const first = state.view[0] || state.items[0];
     if (first) selectItem(first);
@@ -5559,6 +6369,9 @@ function togglePlay() {
   } else {
     // 已播到修剪区间的尾巴时，空格应该是"从头再听一遍"，而不是原地卡住
     if (player.clipActive && playheadOutsideClip()) player.seek(player.clipStart);
+    else if (!player.clipActive && player.silenceOffset > 0.025 && ((player.currentTime || 0) < player.silenceOffset - 0.015 || (player.duration > 0 && (player.currentTime || 0) >= player.duration - 0.02))) {
+      player.seek(player.silenceOffset);
+    }
     state.playing = true;
     player.play();
   }
@@ -5567,6 +6380,10 @@ function togglePlay() {
 }
 
 function stopPlayback() {
+  if (studioAbCtl && studioAbCtl.isActive()) {
+    studioAbCtl.stop();
+    return;
+  }
   player.stop();
   state.playing = false;
   updateTransport();
@@ -5647,14 +6464,21 @@ function scrollToRow(idx) {
 }
 
 function updateTransport() {
-  const it = state.items.find((i) => i.path === state.currentPath) || null;
-  dom.iconPlay.classList.toggle('hidden', state.playing);
-  dom.iconPause.classList.toggle('hidden', !state.playing);
-  dom.btnPlay.title = state.playing ? '暂停 (空格)' : '播放 (空格)';
-
-  const dur = player.duration || (it && it.meta ? it.meta.duration : 0) || 0;
-  dom.tcTotal.textContent = fmtTC(dur);
-  dom.tcCurrent.textContent = fmtTC(player.currentTime || 0);
+  if (studioAbCtl && studioAbCtl.isActive()) {
+    const st = studioAbCtl.getState();
+    dom.iconPlay.classList.toggle('hidden', st.playing);
+    dom.iconPause.classList.toggle('hidden', !st.playing);
+    dom.btnPlay.title = st.playing ? '暂停对比 (空格)' : '播放对比 (空格)';
+  } else {
+    const it = state.items.find((i) => i.path === state.currentPath) || null;
+    dom.iconPlay.classList.toggle('hidden', state.playing);
+    dom.iconPause.classList.toggle('hidden', !state.playing);
+    dom.btnPlay.title = state.playing ? '暂停 (空格)' : '播放 (空格)';
+    const dur = player.duration || (it && it.meta ? it.meta.duration : 0) || 0;
+    dom.tcTotal.textContent = fmtTC(dur);
+    dom.tcCurrent.textContent = fmtTC(player.currentTime || 0);
+  }
+  updateTitlebarStatus();
 
   dom.iconVol.classList.toggle('hidden', state.muted);
   dom.iconMuted.classList.toggle('hidden', !state.muted);
@@ -5698,15 +6522,20 @@ function updateWavePanel() {
 function updateWavePanelInner() {
   const it = state.items.find((i) => i.path === state.currentPath) || null;
   if (!it) {
-    dom.waveName.textContent = '未选择音频';
+    dom.waveName.removeAttribute('data-i18n-skip');
+    dom.waveName.textContent = tr('未选择音频');
     dom.waveMeta.textContent = '';
     dom.waveHint.classList.remove('hidden');
-    dom.waveHint.textContent = '点击列表中的音频开始试听';
+    dom.waveHint.textContent = tr('点击列表中的音频开始试听');
     wave.setData(null, 0);
     dom.waveTime.textContent = '00:00.000';
+    if (dom.waveChBar) dom.waveChBar.classList.add('hidden');
+    syncSkipSilenceChip();
+    syncPitchChip();
     return;
   }
 
+  dom.waveName.setAttribute('data-i18n-skip', '1');
   dom.waveName.textContent = it.name;
   const m = it.meta || {};
   const bits = [];
@@ -5725,9 +6554,18 @@ function updateWavePanelInner() {
     const srcKey = it.playPath || it.path;
     // 同一个文件的波形已经在画布上了：不要重建，否则缩放和选区都会被抹掉。
     const sameData = wave.peaks === it.peaks && wave.srcPath === srcKey;
+    const silOff = getLeadingSilenceOffset(it);
     if (!sameData) {
       wave.setData(it.peaks, m.duration || player.duration || 0, srcKey);
       if (it.trim) wave.selection = { start: it.trim.start, end: it.trim.end };
+      wave.fade = it.fade || null;
+      wave.silenceOffset = silOff;
+      wave.soloChannel = Number.isInteger(it.soloChannel) ? it.soloChannel : -1;
+      wave.markDirty();
+    } else if (wave.fade !== (it.fade || null) || wave.silenceOffset !== silOff || wave.soloChannel !== (Number.isInteger(it.soloChannel) ? it.soloChannel : -1)) {
+      wave.fade = it.fade || null;
+      wave.silenceOffset = silOff;
+      wave.soloChannel = Number.isInteger(it.soloChannel) ? it.soloChannel : -1;
       wave.markDirty();
     }
   } else {
@@ -5744,6 +6582,10 @@ function updateWavePanelInner() {
   syncWaveGainChip();
   syncZoomChip();
   syncTrimChip();
+  if (typeof syncFadeChip === 'function') syncFadeChip();
+  syncSkipSilenceChip();
+  syncPitchChip();
+  renderWaveChannelBar(it);
   if (state.infoOpen) renderInfoPanel(it);
   // 需求：点一条音频，右侧空白处自动出现信息
   else if (state.autoInfo && it && window.innerWidth > 820) openInfoPanel(it);
@@ -5758,6 +6600,7 @@ function tickPlayhead() {
   const activePlay = state.playing && !player.paused;
   const t = activePlay ? player.smoothTime : (player.currentTime || 0);
   const dur = player.duration || 0;
+  if (activePlay && hasFade(player.fade)) player.applyLiveFade(t, dur, false);
   wave.setTime(t);
 
   const shown = Math.round(t * 1000);
@@ -5789,7 +6632,13 @@ function tickPlayhead() {
     }
   }
 
-  if (state.playing && dur > 0 && t > dur - 0.01 && player.paused) {
+  if (state.playing && !player.clipActive && state.loop && player.silenceOffset > 0.025 && dur > 0 && t >= dur - 0.015) {
+    player.seek(player.silenceOffset);
+    wave.setTime(player.silenceOffset);
+    if (player.paused) player.play();
+  }
+
+  if (state.playing && dur > 0 && t > dur - 0.01 && player.paused && !(state.loop && player.silenceOffset > 0.025)) {
     state.playing = false;
     updateTransport();
     scheduleRender();
@@ -5918,6 +6767,7 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
     fresh.slice(0, 8).forEach((it) => requestAnalysis(it, true));
     for (let i = 8; i < fresh.length; i++) requestAnalysis(fresh[i]);
   }
+  if (fresh.length) void hydrateSidecarForItems(fresh, { silent: true });
   return { added, skipped, tagged, fresh };
 }
 
@@ -6088,15 +6938,103 @@ async function ensureFxDragFile(it) {
  * 返回 { path, clipped, fxed }：没有修剪区间／格式不支持时 clipped=false；
  * 开着效果器时 fxed=true，path 是离线渲染过的版本。
  */
+const procDragPending = new Map();
+const dragPrebakeTimers = new Map();
+
+function scheduleDragPrebake(it, delayMs = 420) {
+  if (!it || !it.path) return;
+  if (state.perf && state.perf.lowSpec) return;
+  if (!hasFade(it.fade) && !hasPitch(it.pitchSt) && !trimmableClip(it)) return;
+  const key = it.path;
+  const old = dragPrebakeTimers.get(key);
+  if (old) clearTimeout(old);
+  dragPrebakeTimers.set(key, setTimeout(() => {
+    dragPrebakeTimers.delete(key);
+    const cur = state.byPath.get(key);
+    if (!cur) return;
+    if (!hasFade(cur.fade) && !hasPitch(cur.pitchSt) && !trimmableClip(cur)) return;
+    ensureDragFile(cur).catch(() => {});
+  }, delayMs));
+}
+
+async function ensureProcessedDragFile(it, basePath, { clip = null, pitchSt = 0, fade = null, chLabel = '' } = {}) {
+  const f = hasFade(fade) ? normalizeFade(fade) : null;
+  const pSt = clampPitchSt(pitchSt);
+  if (!f && !hasPitch(pSt) && !clip) return null;
+  const clipTag = clip ? `${clip.start.toFixed(4)}-${clip.end.toFixed(4)}` : 'full';
+  const fadeTag = f ? fadeSignature(f) : 'nofade';
+  const sig = `proc|${basePath}|${clipTag}|p:${pSt}|${fadeTag}|ch:${chLabel}`;
+  const hit = fxDragCache.get(sig);
+  if (hit) return hit;
+  const inflight = procDragPending.get(sig);
+  if (inflight) return inflight;
+  const task = (async () => {
+    try {
+      const res = await fetch(audioUrl(basePath));
+      if (!res.ok) return null;
+      const rawBuf = await res.arrayBuffer();
+      const rate = peekWavRate(rawBuf);
+      const decodeCtx = rate ? new OfflineAudioContext(2, 1, rate) : player.ctx;
+      let buf = await decodeCtx.decodeAudioData(rawBuf.slice(0));
+      if (clip) buf = sliceAudioBuffer(buf, clip.start, clip.end);
+      // 2.7.0 先按原时间轴套淡入淡出，再做 Varispeed 变速：保证试听与拖入 DAW 时长比例 100% 一致
+      if (f) buf = applyFadeToBuffer(buf, f);
+      if (hasPitch(pSt)) buf = await renderVarispeedBuffer(buf, pSt);
+      const wav = encodeWav24(buf);
+      const tags = [];
+      if (chLabel) tags.push(chLabel);
+      if (clip) tags.push('trim');
+      if (hasPitch(pSt)) tags.push(`p${pSt > 0 ? '+' : ''}${pSt}st`);
+      if (f) tags.push('fade');
+      const base = String(it.name || 'audio').replace(/\.[^.]+$/, '') + (tags.length ? '_' + tags.join('_') : '');
+      const saved = await sb.invoke('audio:fx-wav', {
+        buffer: wav,
+        sig: hash32(sig),
+        base,
+        suffix: '',
+        parent: it.path,
+        params: { fade: f, pitchSt: pSt, trim: clip || null, chLabel: chLabel || null }
+      });
+      if (saved && saved.ok && saved.path) {
+        fxDragCache.set(sig, saved.path);
+        return saved.path;
+      }
+    } catch (err) {
+      console.warn('processed drag render failed', err);
+    } finally {
+      procDragPending.delete(sig);
+    }
+    return null;
+  })();
+  procDragPending.set(sig, task);
+  return task;
+}
+
 async function ensureDragFile(it) {
+  let soloPath = null;
+  let chLabel = '';
+  if (Number.isInteger(it.soloChannel) && it.soloChannel >= 0) {
+    const lay = channelLayoutForItem(it);
+    if (it.soloChannel < lay.count) {
+      chLabel = lay.labels[it.soloChannel] || `C${it.soloChannel + 1}`;
+      soloPath = await ensureChannelMonoPath(it, it.soloChannel, chLabel).catch(() => null);
+    }
+  }
   let fxPath = null;
-  try { fxPath = await ensureFxDragFile(it); } catch { fxPath = null; }
-  const basePath = fxPath || it.playPath || it.path;
+  if (!soloPath) {
+    try { fxPath = await ensureFxDragFile(it); } catch { fxPath = null; }
+  }
+  const basePath = soloPath || fxPath || it.playPath || it.path;
   const clip = trimmableClip(it);
-  if (!clip) return { path: basePath, clipped: false, fxed: !!fxPath };
+  const pitchSt = clampPitchSt(it.pitchSt);
+  if (hasFade(it.fade) || hasPitch(pitchSt)) {
+    const procPath = await ensureProcessedDragFile(it, basePath, { clip, pitchSt, fade: it.fade, chLabel });
+    if (procPath) return { path: procPath, clipped: !!clip, fxed: !!fxPath, faded: hasFade(it.fade), pitched: hasPitch(pitchSt), soloed: !!soloPath };
+  }
+  if (!clip) return { path: basePath, clipped: false, fxed: !!fxPath, soloed: !!soloPath };
   const key = clipCacheKey(basePath, clip);
   const hit = clipPathCache.get(key);
-  if (hit) return { path: hit, clipped: true, fxed: !!fxPath };
+  if (hit) return { path: hit, clipped: true, fxed: !!fxPath, soloed: !!soloPath };
 
   let pending = clipPending.get(key);
   if (!pending) {
@@ -6117,19 +7055,31 @@ async function ensureDragFile(it) {
     clipPending.set(key, pending);
   }
   const done = await pending;
-  return done ? { path: done, clipped: true, fxed: !!fxPath } : { path: basePath, clipped: false, fxed: !!fxPath };
+  return done ? { path: done, clipped: true, fxed: !!fxPath, soloed: !!soloPath } : { path: basePath, clipped: false, fxed: !!fxPath, soloed: !!soloPath };
 }
 
-/** 把本次拖拽要交给系统的文件收集齐（多选时逐个处理）。 */
+/** 把本次拖拽要交给系统的文件收集齐（多选时限并发处理，保持原顺序）。 */
 async function collectDragFiles(item) {
   const items = dragPathsFor(item)
     .map((p) => state.byPath.get(p))
     .filter(Boolean);
+  const results = new Array(items.length);
+  const concurrency = (state.perf && state.perf.lowSpec) ? 1 : 3;
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < items.length) {
+      const i = nextIdx++;
+      results[i] = await ensureDragFile(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
   const out = [];
   let fallback = false;
   let fxed = false;
-  for (const it of items) {
-    const got = await ensureDragFile(it);
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const got = results[i];
+    if (!got) continue;
     if (!got.clipped && trimmableClip(it)) fallback = true;
     if (got.fxed) fxed = true;
     if (got.path && !out.includes(got.path)) out.push(got.path);
@@ -6287,6 +7237,15 @@ function setupListInteraction() {
     const rowEl = e.target.closest ? e.target.closest('.row') : null;
     if (!rowEl || !rowEl._item) return;
     const it = rowEl._item;
+    const starBtn = e.target.closest ? e.target.closest('.star-btn') : null;
+    if (starBtn && e.button === 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      const want = Number(starBtn.dataset.star) || 0;
+      const next = (Number(it.rating) || 0) === want ? 0 : want;
+      setItemRating(it, next);
+      return;
+    }
     const idx = state.view.indexOf(it);
 
     if (e.button === 2) return; // context menu handled separately
@@ -6433,6 +7392,21 @@ function showContextMenu(x, y, item, customActions) {
   const actions = customActions || [
     { label: '试听 / 暂停', run: () => playItem(item) },
     { label: '音频信息 (Ctrl+I)', run: () => openInfoPanel(item) },
+    ...(state.selection.size >= 2 && state.selection.size <= 6
+      ? [{ label: `多轨实时对比所选 ${state.selection.size} 条`, run: () => openAbCompareFromSelection() }]
+      : [
+          { label: '加入多轨对比（最多 6 轨）', run: () => {
+            if (!studioAbCtl) return;
+            const cur = state.byPath.get(state.currentPath);
+            if (!studioAbCtl.isActive() && cur && cur.path !== item.path) {
+              studioAbCtl.openMany([cur, item], { autoPlay: true });
+            } else {
+              const slot = studioAbCtl.addItem(item, { autoOpen: true, autoPlay: true });
+              if (slot) toast(`已载入对比 ${slot} 轨：${item.name}`);
+            }
+          } },
+          { label: '设为对比 A 轨（跨目录对比）', run: () => studioAbCtl && studioAbCtl.setTrack('A', item, { autoOpen: true, autoPlay: false }) }
+        ]),
     { label: '找听感相似 (Ctrl+Shift+F)', run: () => openSimilarPanel(item) },
     { label: '✦ AI 找同款 / 变体', run: () => openAiWithRefTrack(item, { autoRun: true }) },
     { label: '按 UCS 整理并导出…', run: () => studioUcsHubCtl && studioUcsHubCtl.open({ items: menuTargets(item) }) },
@@ -6591,6 +7565,7 @@ function removeSelection() {
 // ---------------------------------------------------------------------------
 function applyGain(save = true) {
   player.setGainDb(state.gainDb);
+  if (studioAbCtl) studioAbCtl.syncMasterGain();
   updateTransport();
   if (save) scheduleSave();
 }
@@ -6612,7 +7587,18 @@ function adjustGain(delta) {
 // 设置项越来越多，分成三块：常规 / 数据与位置 / AI 与插件。
 // 只做「显示哪一组」，隐藏逻辑全在 style.css 的 `#settings[data-tab=…]` 规则里，
 // 所以这里只负责给 data-tab 赋值 + 高亮按钮 + 记住上次看的是哪块。
-const SETTINGS_TABS = ['general', 'appearance', 'data', 'ai'];
+const SETTINGS_TABS = ['general', 'appearance', 'data', 'ai', 'about'];
+
+function setSettingsAiSub(sub) {
+  const want = ['agent', 'gen', 'plugins'].includes(sub) ? sub : 'agent';
+  if (dom.settings) dom.settings.dataset.aiSub = want;
+  const subnav = $('aiSettingsSubtabs');
+  if (subnav) {
+    for (const btn of subnav.querySelectorAll('.ai-subtab')) {
+      btn.classList.toggle('active', btn.dataset.aiSub === want);
+    }
+  }
+}
 
 function setSettingsTab(tab, save = true) {
   const want = SETTINGS_TABS.includes(tab) ? tab : 'general';
@@ -6739,6 +7725,7 @@ function infoRow(label, value, opts = {}) {
   k.textContent = label;
   const v = document.createElement('span');
   v.className = 'info-val' + (opts.mono ? ' mono' : '') + (opts.filter ? ' filterable' : '');
+  if (opts.skipI18n) v.setAttribute('data-i18n-skip', '1');
   v.textContent = value;
   v.title = opts.title || (opts.filter ? '点击复制 · 点击右侧放大镜按此值筛选' : '点击复制');
   v.addEventListener('click', () => copyText(String(value)));
@@ -6780,6 +7767,56 @@ function infoSection(title) {
 
 let deepScheduleTimer = 0;
 
+const INFO_HIDDEN_KEY = 'sbInfoHiddenSecV1';
+let infoHiddenSecs = new Set();
+try {
+  const arr = JSON.parse(localStorage.getItem(INFO_HIDDEN_KEY) || '[]');
+  if (Array.isArray(arr)) infoHiddenSecs = new Set(arr.map(String));
+} catch { /* ignore */ }
+const isInfoSecOn = (k) => !infoHiddenSecs.has(k);
+
+function renderInfoCustomizePopover() {
+  const pop = $('infoCustPopover');
+  if (!pop) return;
+  pop.textContent = '';
+  const head = document.createElement('div');
+  head.className = 'info-cust-title';
+  head.innerHTML = '<span>自定义显示区块</span>';
+  const resetBtn = document.createElement('button');
+  resetBtn.type = 'button';
+  resetBtn.className = 'btn small ghost';
+  resetBtn.textContent = '全部显示';
+  resetBtn.addEventListener('click', () => {
+    infoHiddenSecs.clear();
+    try { localStorage.setItem(INFO_HIDDEN_KEY, '[]'); } catch { /* ignore */ }
+    renderInfoCustomizePopover();
+    const cur = state.byPath.get(state.currentPath);
+    if (cur) renderInfoPanel(cur);
+  });
+  head.appendChild(resetBtn);
+  const grid = document.createElement('div');
+  grid.className = 'info-cust-grid';
+  for (const def of INFO_SECTION_DEFS) {
+    const lbl = document.createElement('label');
+    lbl.className = 'info-cust-chk';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = isInfoSecOn(def.key);
+    chk.addEventListener('change', () => {
+      if (chk.checked) infoHiddenSecs.delete(def.key);
+      else infoHiddenSecs.add(def.key);
+      try { localStorage.setItem(INFO_HIDDEN_KEY, JSON.stringify([...infoHiddenSecs])); } catch { /* ignore */ }
+      const cur = state.byPath.get(state.currentPath);
+      if (cur) renderInfoPanel(cur);
+    });
+    const sp = document.createElement('span');
+    sp.textContent = def.label;
+    lbl.append(chk, sp);
+    grid.appendChild(lbl);
+  }
+  pop.append(head, grid);
+}
+
 function renderInfoPanel(it) {
   const body = dom.infoBody;
   body.textContent = '';
@@ -6813,8 +7850,8 @@ function renderInfoPanel(it) {
   }
   body.appendChild(presetBar);
 
-  // 封面置顶展示：内嵌图片优先，其次目录封面，打开检查器一眼即可看到音频自带封面
-  {
+  // 封面置顶展示
+  if (isInfoSecOn('cover')) {
     const cover = infoSection('封面');
     const holder = document.createElement('div');
     holder.className = 'info-cover';
@@ -6824,15 +7861,49 @@ function renderInfoPanel(it) {
     loadCoverInto(holder, it, cover);
   }
 
+  // 2.2.0 评分与备注（支持本地 SQLite + 可选目录伴生 .soundbin.meta.json 跨设备同步）
+  if (isInfoSecOn('rating')) {
+    const rSec = infoSection('评分与备注');
+    const rBar = document.createElement('div');
+    rBar.className = 'info-rate-bar';
+    const starWrap = document.createElement('span');
+    starWrap.className = 'star-row';
+    const curRate = Math.max(0, Math.min(5, Math.round(Number(it.rating) || 0)));
+    for (let s = 1; s <= 5; s++) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'star-btn' + (s <= curRate ? ' on' : '');
+      b.textContent = '★';
+      b.title = `评 ${s} 星（再点取消）`;
+      b.addEventListener('click', () => setItemRating(it, curRate === s ? 0 : s));
+      starWrap.appendChild(b);
+    }
+    const rLbl = document.createElement('span');
+    rLbl.className = 'mono muted';
+    rLbl.textContent = curRate ? `${curRate} / 5 ★` : '未评分';
+    rBar.append(starWrap, rLbl);
+    const ta = document.createElement('textarea');
+    ta.className = 'info-note-input';
+    ta.id = 'infoNoteInput';
+    ta.placeholder = '输入素材备注、场记或听感笔记（失焦自动保存，可搜可跨设备同步）…';
+    ta.value = it.notes || '';
+    ta.addEventListener('change', () => setItemNotes(it, ta.value));
+    const hint = document.createElement('div');
+    hint.className = 'info-note-hint';
+    hint.innerHTML = `<span>${state.sidecarSync ? '✓ 已开启目录伴生同步' : '仅保存在本地数据库'}</span>`;
+    rSec.append(rBar, ta, hint);
+    body.appendChild(rSec);
+  }
+
   // 2.1.7 检查器快捷操作：频谱找相似 + UCS v8.2.1 官方 CatID 识别与归类
-  {
+  if (isInfoSecOn('ucs')) {
     const ucsSec = infoSection('UCS v8.2.1 与声学检索');
     const curUcs = getUcsEntry(it.ucsCatId || it.ucs?.catId) || suggestUcsForItem(it);
     const bar = document.createElement('div');
     bar.className = 'info-ucs-card';
     bar.innerHTML = [
       `<div class="info-ucs-top">`,
-      `  <span class="ucs-pill${it.ucsCatId ? ' assigned' : ''}">${curUcs ? `${curUcs.id} · ${curUcs.catZh || curUcs.cat}/${curUcs.subZh || curUcs.sub}` : '未匹配 UCS'}</span>`,
+      `  <span class="ucs-pill${it.ucsCatId ? ' assigned' : ''}">${curUcs ? (() => { const lp = ucsLocalPair(curUcs, getLang()); return `${curUcs.id} · ${lp.cat}/${lp.sub}`; })() : tr('未匹配 UCS')}</span>`,
       `  <div style="display:flex;gap:4px">`,
       `    <button type="button" class="btn small" id="infoBtnSpecSim">找听感相似</button>`,
       `    <button type="button" class="btn small accent-soft" id="infoBtnAiVar">✦ AI 找变体</button>`,
@@ -6862,7 +7933,8 @@ function renderInfoPanel(it) {
       pendingDirtyPaths.add(it.path);
       scheduleSave();
       renderInfoPanel(it);
-      toast(`已绑定行业标准分类：${e.id}（${e.catZh}/${e.subZh}）`);
+      const lp = ucsLocalPair(e);
+      toast(tPair(`已绑定行业标准分类：${e.id}（${lp.cat}/${lp.sub}）`, `Bound UCS CatID: ${e.id} (${lp.cat}/${lp.sub})`));
     });
     bar.querySelector('#infoBtnSpecSim').addEventListener('click', () => openSimilarPanel(it));
     bar.querySelector('#infoBtnAiVar').addEventListener('click', () => openAiWithRefTrack(it, { autoRun: true }));
@@ -6871,12 +7943,13 @@ function renderInfoPanel(it) {
   }
 
   // 2.1.2 专业元数据摘要卡（按视图预设突出关键字段，每项支持一键点击筛选同类）
-  {
+  if (isInfoSecOn('meta')) {
     const metaRows = [];
     const pushIf = (cond, lbl, val, filter = true) => { if (cond && val) metaRows.push([lbl, String(val), filter]); };
     const isAll = infoViewPreset === 'all', isSfx = infoViewPreset === 'sfx', isRec = infoViewPreset === 'record', isMus = infoViewPreset === 'music';
     const ucsObj = getUcsEntry(it.ucsCatId || it.ucs?.catId);
-    pushIf(true, 'UCS 分类', ucsObj ? `${ucsObj.id} · ${ucsObj.catZh || ucsObj.cat}/${ucsObj.subZh || ucsObj.sub}` : (it.ucs?.catId || ''));
+    const ucsLp = ucsObj ? ucsLocalPair(ucsObj) : null;
+    pushIf(true, 'UCS 分类', ucsObj ? `${ucsObj.id} · ${ucsLp.cat}/${ucsLp.sub}` : (it.ucs?.catId || ''));
     pushIf(isAll || isSfx || isMus, '标题', t.title);
     pushIf(isAll || isSfx || isRec, '描述 / 备注', t.comment || it.notes, false);
     pushIf(isAll || isSfx || isMus, '分类 / 风格', t.genre);
@@ -6898,19 +7971,21 @@ function renderInfoPanel(it) {
     }
   }
 
-  const basic = infoSection('文件');
-  basic.appendChild(infoRow('文件名', it.name));
-  basic.appendChild(infoRow('路径', it.path, { mono: true, title: it.path }));
-  basic.appendChild(infoRow('大小', fmtSize(it.size)));
-  basic.appendChild(infoRow('修改时间', fmtDate(it.mtimeMs)));
-  if (it.trim) {
-    basic.appendChild(infoRow('修剪选区',
-      `${fmtTC(it.trim.start)} – ${fmtTC(it.trim.end)}（${(it.trim.end - it.trim.start).toFixed(3)} s）`));
+  if (isInfoSecOn('file')) {
+    const basic = infoSection('文件');
+    basic.appendChild(infoRow('文件名', it.name, { skipI18n: true }));
+    basic.appendChild(infoRow('路径', it.path, { mono: true, title: it.path, skipI18n: true }));
+    basic.appendChild(infoRow('大小', fmtSize(it.size)));
+    basic.appendChild(infoRow('修改时间', fmtDate(it.mtimeMs)));
+    if (it.trim) {
+      basic.appendChild(infoRow('修剪选区',
+        `${fmtTC(it.trim.start)} – ${fmtTC(it.trim.end)}（${(it.trim.end - it.trim.start).toFixed(3)} s）`));
+    }
+    body.appendChild(basic);
   }
-  body.appendChild(basic);
 
   // 来源（1.9.0）：这条是从哪条素材做出来的、用什么参数、又派生出了什么
-  {
+  if (isInfoSecOn('lineage')) {
     const lin = lineageOf(it.path);
     const kids = lineageChildrenOf(it.path);
     if (lin || kids.length) {
@@ -6938,32 +8013,34 @@ function renderInfoPanel(it) {
     }
   }
 
-  const tech = infoSection('技术参数');
-  if (m.container) tech.appendChild(infoRow('容器', m.container));
-  if (m.codec) tech.appendChild(infoRow('编码', m.codec));
-  if (m.sampleRate) tech.appendChild(infoRow('采样率', `${m.sampleRate} Hz`));
-  if (m.bitDepth) tech.appendChild(infoRow('位深', `${m.bitDepth} bit${m.isFloat ? ' float' : ''}`));
-  if (m.channels) tech.appendChild(infoRow('声道', `${m.channels}（${fmtChannels(m.channels, m.channelLayout)}）`));
-  if (m.channels > 2) {
-    const note = document.createElement('p');
-    note.className = 'setting-desc';
-    note.textContent = '多声道文件仅用于波形显示与声道布局；试听会按立体声降混，内置效果器与导出目前也是立体声。';
-    tech.appendChild(note);
+  if (isInfoSecOn('tech')) {
+    const tech = infoSection('技术参数');
+    if (m.container) tech.appendChild(infoRow('容器', m.container));
+    if (m.codec) tech.appendChild(infoRow('编码', m.codec));
+    if (m.sampleRate) tech.appendChild(infoRow('采样率', `${m.sampleRate} Hz`));
+    if (m.bitDepth) tech.appendChild(infoRow('位深', `${m.bitDepth} bit${m.isFloat ? ' float' : ''}`));
+    if (m.channels) tech.appendChild(infoRow('声道', `${m.channels}（${fmtChannels(m.channels, m.channelLayout)}）`));
+    if (m.channels > 2) {
+      const note = document.createElement('p');
+      note.className = 'setting-desc';
+      note.textContent = '多声道文件仅用于波形显示与声道布局；试听会按立体声降混，内置效果器与导出目前也是立体声。';
+      tech.appendChild(note);
+    }
+    if (m.duration) tech.appendChild(infoRow('时长', fmtTC(m.duration)));
+    if (m.frames) tech.appendChild(infoRow('采样帧数', String(m.frames)));
+    const db = peakDbOf(it.peaks);
+    if (db != null) {
+      tech.appendChild(infoRow('峰值电平', db === -Infinity ? '-∞ dBFS' : `${db.toFixed(2)} dBFS`));
+    }
+    if (m.isBWF) tech.appendChild(infoRow('BWF', '是'));
+    if (it.categoryId) tech.appendChild(infoRow('分类', categoryName(it.categoryId)));
+    const cols = (it.collections || []).map((id) => collectionName(id)).filter(Boolean);
+    if (cols.length) tech.appendChild(infoRow('资料库', cols.join('、')));
+    body.appendChild(tech);
   }
-  if (m.duration) tech.appendChild(infoRow('时长', fmtTC(m.duration)));
-  if (m.frames) tech.appendChild(infoRow('采样帧数', String(m.frames)));
-  const db = peakDbOf(it.peaks);
-  if (db != null) {
-    tech.appendChild(infoRow('峰值电平', db === -Infinity ? '-∞ dBFS' : `${db.toFixed(2)} dBFS`));
-  }
-  if (m.isBWF) tech.appendChild(infoRow('BWF', '是'));
-  if (it.categoryId) tech.appendChild(infoRow('分类', categoryName(it.categoryId)));
-  const cols = (it.collections || []).map((id) => collectionName(id)).filter(Boolean);
-  if (cols.length) tech.appendChild(infoRow('资料库', cols.join('、')));
-  body.appendChild(tech);
 
   // 电平与响度 + 频谱图：本地算，异步填进来（几百 MB 的文件要一两秒）
-  {
+  if (isInfoSecOn('loudness')) {
     const lv = infoSection('电平与响度');
     const lufs = infoRow('响度（LUFS-I）', '计算中…');
     lufs.id = 'infoLufs';
@@ -7034,21 +8111,23 @@ function renderInfoPanel(it) {
     }, deepCache.has(want) ? 0 : 150);
   }
 
-  for (const g of (m.tagGroups || [])) {
-    const sec = infoSection(g.title);
-    for (const [label, value] of g.rows) sec.appendChild(infoRow(label, value));
-    body.appendChild(sec);
-  }
+  if (isInfoSecOn('rawTags')) {
+    for (const g of (m.tagGroups || [])) {
+      const sec = infoSection(g.title);
+      for (const [label, value] of g.rows) sec.appendChild(infoRow(label, value));
+      body.appendChild(sec);
+    }
 
-  if (!m.tagGroups || !m.tagGroups.length) {
-    const none = infoSection('元数据');
-    const p = document.createElement('p');
-    p.className = 'setting-desc';
-    p.textContent = m.tags && Object.keys(m.tags).length
-      ? '只找到通用字段，没有 BWF / iXML / ID3 标签块。'
-      : '这个文件没有内嵌标签（bext / iXML / LIST-INFO / ID3 都没找到）。';
-    none.appendChild(p);
-    body.appendChild(none);
+    if (!m.tagGroups || !m.tagGroups.length) {
+      const none = infoSection('元数据');
+      const p = document.createElement('p');
+      p.className = 'setting-desc';
+      p.textContent = m.tags && Object.keys(m.tags).length
+        ? '只找到通用字段，没有 BWF / iXML / ID3 标签块。'
+        : '这个文件没有内嵌标签（bext / iXML / LIST-INFO / ID3 都没找到）。';
+      none.appendChild(p);
+      body.appendChild(none);
+    }
   }
 
   const foot = document.createElement('div');
@@ -7100,6 +8179,8 @@ function closeInfoPanel(keepAuto = false) {
   if (!keepAuto) state.autoInfo = false;
   document.body.classList.remove('info-open');
   dom.infoPanel.classList.add('hidden');
+  const pop = $('infoCustPopover');
+  if (pop) pop.classList.add('hidden');
   syncInfoToggleBtn();
 }
 
@@ -7259,14 +8340,34 @@ function setupKeyboard() {
     if (e.altKey) return;
 
     switch (e.key) {
+      case 'Tab':
+        if (studioAbCtl && studioAbCtl.isActive()) {
+          e.preventDefault();
+          studioAbCtl.switchAB();
+        }
+        break;
       case ' ':
       case 'k':
       case 'K':
         e.preventDefault();
         togglePlay();
         break;
+      case 'f':
+      case 'F':
+        e.preventDefault();
+        if (e.shiftKey) clearQuickFadeSide('in', { fallbackAll: true });
+        else fadeInToPlayhead();
+        break;
+      case 'g':
+      case 'G':
+        e.preventDefault();
+        if (e.shiftKey) clearQuickFadeSide('out');
+        else fadeOutFromPlayhead();
+        break;
       case 'Escape':
         e.preventDefault();
+        if (dom.fadePop && !dom.fadePop.classList.contains('hidden')) { toggleFadePop(false); break; }
+        if (dom.pitchPop && !dom.pitchPop.classList.contains('hidden')) { togglePitchPop(false); break; }
         if (xyPad.menuOpen) { xyCloseMenu(); break; }
         if (xyPad.open) { xyClose(); break; }
         if (ctxEl) { closeContextMenu(); break; }
@@ -7280,6 +8381,7 @@ function setupKeyboard() {
         if (state.settingsOpen) { closeSettings(); break; }
         if (state.infoOpen) { closeInfoPanel(); break; }
         if (similarTargetPath) { closeSimilarPanel(); break; }
+        if (studioAbCtl && studioAbCtl.isActive()) { studioAbCtl.close(); break; }
         if (state.sideSelection.ids.size) { resetSideSelection(); break; }
         if (state.selection.size > 1) {
           const keep = state.focusPath && state.byPath.has(state.focusPath) ? state.focusPath : null;
@@ -7356,13 +8458,6 @@ function setupKeyboard() {
         e.preventDefault();
         dom.search.focus();
         dom.search.select();
-        break;
-      case 'f':
-      case 'F':
-        if (state.focusPath) {
-          const it = state.byPath.get(state.focusPath);
-          if (it) openInFinder(it);
-        }
         break;
       default:
         break;
@@ -7550,6 +8645,335 @@ function syncTrimChip() {
     `导出成 WAV 并加入列表 (Ctrl+E)`;
 }
 
+// 2.5.0 / 2.7.0 非破坏性淡入淡出（F 淡入到指针 / G 指针后淡出 / 独立曲线预设与弧度拖拽 / 比例预设与多选批量）
+const FADE_PRESETS = [
+  { id: 'declick', label: '防爆音', fixedSec: 0.015 },
+  { id: 'p5', label: '5%', ratio: 0.05 },
+  { id: 'p15', label: '15%', ratio: 0.15 },
+  { id: 'p30', label: '30%', ratio: 0.30 }
+];
+let fadePopTarget = 'in'; // 'in' | 'out' | 'both'
+
+function calcFadePresetSec(preset, span) {
+  const s = Math.max(0.01, Number(span) || 1);
+  if (preset && preset.fixedSec != null) return Math.max(0.005, Math.min(preset.fixedSec, s * 0.45));
+  const r = (preset && preset.ratio) || 0.15;
+  return Math.max(0.008, Math.min(s * 0.45, s * r));
+}
+
+function fmtFadeShort(s) {
+  return s >= 1 ? `${s.toFixed(2)}s` : `${Math.round(s * 1000)}ms`;
+}
+
+function activeClipSpan(it) {
+  const clip = trimmableClip(it);
+  if (clip) return Math.max(0.01, clip.end - clip.start);
+  return Math.max(0.01, (it && it.meta && Number(it.meta.duration)) || wave.duration || player.duration || 1);
+}
+
+function fadeCurveLabel(curve) {
+  if (curve === 'linear') return tr('直线');
+  if (curve === 'concave') return tr('下凹');
+  if (curve === 'scurve') return tr('S 型');
+  if (curve === 'custom') return tr('自定义');
+  return tr('上凸');
+}
+
+function syncFadePop() {
+  if (!dom.fadePop) return;
+  dom.fadePop.dataset.target = fadePopTarget;
+  const it = state.byPath.get(state.currentPath);
+  const span = it ? activeClipSpan(it) : 1;
+  const f = it && hasFade(it.fade) ? clampFadeToSpan(it.fade, span) : null;
+  if (dom.fadePopVal) {
+    dom.fadePopVal.textContent = f
+      ? `IN ${fmtFadeShort(f.inSec)} · OUT ${fmtFadeShort(f.outSec)}`
+      : tr('未启用');
+  }
+  if (dom.fadeTargetSeg) {
+    for (const b of dom.fadeTargetSeg.querySelectorAll('button[data-fade-target]')) {
+      b.classList.toggle('on', b.dataset.fadeTarget === fadePopTarget);
+    }
+  }
+  if (dom.fadeCurveGrid) {
+    const activeCurve = !f ? '' : (
+      fadePopTarget === 'in' ? f.inCurve
+        : fadePopTarget === 'out' ? f.outCurve
+          : (f.inCurve === f.outCurve ? f.inCurve : '')
+    );
+    for (const b of dom.fadeCurveGrid.querySelectorAll('button[data-curve]')) {
+      b.classList.toggle('on', !!activeCurve && b.dataset.curve === activeCurve);
+    }
+  }
+  if (dom.fadeRatioRow) {
+    for (const p of FADE_PRESETS) {
+      const sec = calcFadePresetSec(p, span);
+      const em = dom.fadeRatioRow.querySelector(`em[data-est="${p.id}"]`);
+      if (em) em.textContent = it ? fmtFadeShort(sec) : '--';
+      const btn = dom.fadeRatioRow.querySelector(`button[data-fade-preset="${p.id}"]`);
+      if (btn) {
+        const match = !!(f && Math.abs(f.inSec - sec) < Math.max(0.005, sec * 0.04) && Math.abs(f.outSec - sec) < Math.max(0.005, sec * 0.04));
+        btn.classList.toggle('on', match);
+      }
+    }
+  }
+  if (dom.fadeBatchRow && dom.fadeBatchLabel) {
+    const selN = state.selection.size;
+    dom.fadeBatchRow.classList.toggle('hidden', selN <= 1);
+    if (selN > 1) dom.fadeBatchLabel.textContent = tr(`应用到已选 ${selN} 条（拖入 DAW 一并生效）`);
+    else if (dom.fadeBatchChk) dom.fadeBatchChk.checked = false;
+  }
+}
+
+function syncFadeChip() {
+  if (!dom.chipFade) return;
+  const it = state.byPath.get(state.currentPath);
+  const f = it && hasFade(it.fade) ? clampFadeToSpan(it.fade, activeClipSpan(it)) : null;
+  const on = !!(f && (f.inSec > 0.0005 || f.outSec > 0.0005));
+  dom.chipFade.classList.toggle('on', on);
+  if (!on) {
+    dom.chipFade.textContent = tr('淡入淡出');
+  } else {
+    const same = Math.abs(f.inSec - f.outSec) < 0.002;
+    dom.chipFade.textContent = same
+      ? `${tr('淡入淡出')} ${fmtFadeShort(f.inSec)}`
+      : `${fmtFadeShort(f.inSec)} / ${fmtFadeShort(f.outSec)}`;
+  }
+  syncFadePop();
+  if (studioImportMgr && typeof studioImportMgr.refreshToolbox === 'function') studioImportMgr.refreshToolbox();
+}
+
+function positionFadePop() {
+  if (!dom.fadePop || !dom.chipFade) return;
+  const br = dom.chipFade.getBoundingClientRect();
+  const popW = dom.fadePop.offsetWidth || 316;
+  const popH = dom.fadePop.offsetHeight || 220;
+  const left = Math.max(8, Math.min(window.innerWidth - popW - 8, Math.round(br.left + br.width / 2 - popW / 2)));
+  const top = Math.max(46, Math.round(br.top - popH - 8));
+  dom.fadePop.style.left = left + 'px';
+  dom.fadePop.style.top = top + 'px';
+  dom.fadePop.style.right = 'auto';
+  dom.fadePop.style.bottom = 'auto';
+}
+
+function toggleFadePop(force) {
+  if (!dom.fadePop) return;
+  const open = typeof force === 'boolean' ? force : dom.fadePop.classList.contains('hidden');
+  if (open && typeof togglePitchPop === 'function') togglePitchPop(false);
+  dom.fadePop.classList.toggle('hidden', !open);
+  syncTransportPopBodyClass();
+  if (open) {
+    syncFadePop();
+    positionFadePop();
+  }
+}
+
+function setCurrentFade(nextFade, { undo = true, announce = true, prebake = true, label = '淡入淡出' } = {}) {
+  const it = state.byPath.get(state.currentPath);
+  if (!it) { if (announce) toast('先选一条音频'); return false; }
+  const prev = it.fade ? { ...it.fade } : null;
+  const norm = normalizeFade(nextFade);
+  const apply = (val) => {
+    it.fade = val ? { ...val } : null;
+    if (state.currentPath === it.path) {
+      player.setFade(it.fade);
+      wave.fade = it.fade;
+      wave.markDirty();
+      syncFadeChip();
+    }
+    scheduleSave();
+    if (prebake && hasFade(it.fade)) scheduleDragPrebake(it);
+  };
+  apply(norm);
+  if (undo) {
+    pushHistory({
+      kind: 'fade',
+      label,
+      undo: () => apply(prev),
+      redo: () => apply(norm)
+    });
+  }
+  if (announce) {
+    if (!norm) toast('已清除淡入淡出');
+    else toast(`淡入 ${fmtFadeShort(norm.inSec)} / 淡出 ${fmtFadeShort(norm.outSec)}（F 淡入到指针 · G 指针后淡出）`);
+  }
+  return true;
+}
+
+function applyFadeBatch(items, buildNextFade, { label = '批量淡入淡出', announceMsg = '' } = {}) {
+  const targets = items.filter(Boolean);
+  if (!targets.length) return false;
+  const snapshots = targets.map((it) => ({
+    it,
+    prev: it.fade ? { ...it.fade } : null,
+    next: normalizeFade(buildNextFade(it))
+  }));
+  const run = (useNext) => {
+    let prebaked = 0;
+    for (const s of snapshots) {
+      const val = useNext ? s.next : s.prev;
+      s.it.fade = val ? { ...val } : null;
+      if (state.currentPath === s.it.path) {
+        player.setFade(s.it.fade);
+        wave.fade = s.it.fade;
+        wave.markDirty();
+        syncFadeChip();
+      }
+      if (hasFade(s.it.fade) && prebaked < 12) {
+        scheduleDragPrebake(s.it, 300 + prebaked * 180);
+        prebaked++;
+      }
+    }
+    scheduleSave();
+  };
+  run(true);
+  pushHistory({ kind: 'fade', label, undo: () => run(false), redo: () => run(true) });
+  if (announceMsg) toast(announceMsg);
+  return true;
+}
+
+function fadeInToPlayhead() {
+  const it = state.byPath.get(state.currentPath);
+  if (!it) { toast('先选一条音频'); return false; }
+  const win = wave.activeFadeWindow();
+  if (!win) { toast('请等待波形加载完成'); return false; }
+  const span = Math.max(0.01, win.end - win.start);
+  const t = Number.isFinite(wave.time) ? wave.time : (player.currentTime || 0);
+  if (t <= win.start + 0.005 || t >= win.end - 0.001) {
+    toast('请先点击波形定位播放指针，再按 F 设为淡入终点');
+    return false;
+  }
+  const cur = clampFadeToSpan(it.fade, span);
+  const inSec = Math.max(0.005, Math.min(span, t - win.start));
+  const outSec = Math.min(cur.outSec, Math.max(0, span - inSec));
+  return setCurrentFade({ ...cur, inSec, outSec }, {
+    label: `淡入到指针 (${fmtFadeShort(inSec)})`,
+    announce: true
+  });
+}
+
+function fadeOutFromPlayhead() {
+  const it = state.byPath.get(state.currentPath);
+  if (!it) { toast('先选一条音频'); return false; }
+  const win = wave.activeFadeWindow();
+  if (!win) { toast('请等待波形加载完成'); return false; }
+  const span = Math.max(0.01, win.end - win.start);
+  const t = Number.isFinite(wave.time) ? wave.time : (player.currentTime || 0);
+  if (t >= win.end - 0.005 || t <= win.start + 0.001) {
+    toast('请先点击波形定位播放指针，再按 G 设为淡出起点');
+    return false;
+  }
+  const cur = clampFadeToSpan(it.fade, span);
+  const outSec = Math.max(0.005, Math.min(span, win.end - t));
+  const inSec = Math.min(cur.inSec, Math.max(0, span - outSec));
+  return setCurrentFade({ ...cur, inSec, outSec }, {
+    label: `指针后淡出 (${fmtFadeShort(outSec)})`,
+    announce: true
+  });
+}
+
+function setFadeCurveSide(side, curve, { announce = true, batch = false } = {}) {
+  const shape = fadeCurveDefaultShape(curve);
+  const build = (it) => {
+    const span = activeClipSpan(it);
+    const cur = clampFadeToSpan(it.fade, span);
+    const seed = calcFadePresetSec(FADE_PRESETS[2], span);
+    const next = { ...cur };
+    if (side === 'in' || side === 'both') {
+      next.inCurve = curve;
+      next.inShape = shape;
+      if (next.inSec <= 0.0005) next.inSec = Math.min(seed, Math.max(0.005, span - next.outSec));
+    }
+    if (side === 'out' || side === 'both') {
+      next.outCurve = curve;
+      next.outShape = shape;
+      if (next.outSec <= 0.0005) next.outSec = Math.min(seed, Math.max(0.005, span - next.inSec));
+    }
+    return next;
+  };
+  if (batch && state.selection.size > 1) {
+    const items = [...state.selection].map((p) => state.byPath.get(p)).filter(Boolean);
+    return applyFadeBatch(items, build, {
+      label: `批量曲线 (${fadeCurveLabel(curve)})`,
+      announceMsg: announce ? `已为 ${items.length} 条音频设置曲线：${fadeCurveLabel(curve)}` : ''
+    });
+  }
+  const it = state.byPath.get(state.currentPath);
+  if (!it) { if (announce) toast('先选一条音频'); return false; }
+  const ok = setCurrentFade(build(it), { announce: false, label: `淡入淡出曲线 (${fadeCurveLabel(curve)})` });
+  if (ok && announce) {
+    const who = side === 'in' ? '淡入' : (side === 'out' ? '淡出' : '淡入淡出');
+    toast(`${who}曲线：${fadeCurveLabel(curve)}`);
+  }
+  return ok;
+}
+
+function applyFadePreset(presetId, { batch = false } = {}) {
+  const preset = FADE_PRESETS.find((p) => p.id === presetId) || FADE_PRESETS[0];
+  const build = (it) => {
+    const span = activeClipSpan(it);
+    const cur = clampFadeToSpan(it.fade, span);
+    const v = calcFadePresetSec(preset, span);
+    return { ...cur, inSec: v, outSec: v };
+  };
+  if (batch && state.selection.size > 1) {
+    const items = [...state.selection].map((p) => state.byPath.get(p)).filter(Boolean);
+    return applyFadeBatch(items, build, {
+      label: `批量淡入淡出 (${preset.label})`,
+      announceMsg: `已为 ${items.length} 条音频应用淡入淡出 (${preset.label})，多选拖入 DAW 将一并烘焙`
+    });
+  }
+  const it = state.byPath.get(state.currentPath);
+  if (!it) { toast('先选一条音频'); return null; }
+  const next = build(it);
+  setCurrentFade(next, { label: `淡入淡出 (${preset.label})` });
+  return next;
+}
+
+function cycleQuickFade() {
+  const it = state.byPath.get(state.currentPath);
+  if (!it) { toast('先选一条音频'); return null; }
+  const span = activeClipSpan(it);
+  const cur = it.fade;
+  let idx = -1;
+  if (hasFade(cur) && Math.abs(cur.inSec - cur.outSec) < 0.004) {
+    idx = FADE_PRESETS.findIndex((p) => {
+      const v = calcFadePresetSec(p, span);
+      return Math.abs(v - cur.inSec) < Math.max(0.005, v * 0.05);
+    });
+  }
+  const next = idx < 0 ? FADE_PRESETS[0] : (idx + 1 < FADE_PRESETS.length ? FADE_PRESETS[idx + 1] : null);
+  if (!next) { setCurrentFade(null, { label: '清除淡入淡出' }); return null; }
+  return applyFadePreset(next.id);
+}
+
+function clearQuickFadeSide(side, { fallbackAll = false } = {}) {
+  const it = state.byPath.get(state.currentPath);
+  if (!it || !hasFade(it.fade)) return false;
+  const cur = clampFadeToSpan(it.fade, activeClipSpan(it));
+  if (side === 'in') {
+    if (cur.inSec > 0.0005) return setCurrentFade({ ...cur, inSec: 0 }, { label: '清除淡入' });
+    if (fallbackAll) return clearQuickFade();
+    return false;
+  }
+  if (cur.outSec > 0.0005) return setCurrentFade({ ...cur, outSec: 0 }, { label: '清除淡出' });
+  return false;
+}
+
+function clearQuickFade({ batch = false } = {}) {
+  if (batch && state.selection.size > 1) {
+    const items = [...state.selection].map((p) => state.byPath.get(p)).filter((x) => x && hasFade(x.fade));
+    if (!items.length) return false;
+    return applyFadeBatch(items, () => null, {
+      label: '批量清除淡入淡出',
+      announceMsg: `已清除 ${items.length} 条音频的淡入淡出`
+    });
+  }
+  const it = state.byPath.get(state.currentPath);
+  if (!it || !hasFade(it.fade)) return false;
+  return setCurrentFade(null, { label: '清除淡入淡出' });
+}
+
 /**
  * 便携修改：把当前选区复制成一个新的 WAV 文件（默认落在源文件旁边），
  * 并加进列表。原文件一个字节都不动，所以"去掉前一段、只把后半段拖进 DAW"
@@ -7573,10 +8997,33 @@ async function exportTrimSelection() {
   dom.chipTrim.disabled = true;
   let res;
   try {
-    res = await sb.invoke('audio:trim', { path: src, start, end, outPath });
+    const pitchSt = clampPitchSt(it.pitchSt);
+    if (hasFade(it.fade) || hasPitch(pitchSt)) {
+      const f = hasFade(it.fade) ? normalizeFade(it.fade) : null;
+      const rawBuf = await (await fetch(audioUrl(src))).arrayBuffer();
+      const rate = peekWavRate(rawBuf);
+      const decodeCtx = rate ? new OfflineAudioContext(2, 1, rate) : player.ctx;
+      const decoded = await decodeCtx.decodeAudioData(rawBuf.slice(0));
+      let outBuf = sliceAudioBuffer(decoded, start, end);
+      if (f) outBuf = applyFadeToBuffer(outBuf, f);
+      if (hasPitch(pitchSt)) outBuf = await renderVarispeedBuffer(outBuf, pitchSt);
+      const wav = encodeWav24(outBuf);
+      const tag = (hasPitch(pitchSt) ? `_p${pitchSt > 0 ? '+' : ''}${pitchSt}st` : '') + (f ? '_fade' : '');
+      const saved = await sb.invoke('audio:save-wav', {
+        buffer: wav,
+        dir: dirName(it.path),
+        name: `${base}_trim${tag}_${trimStamp(start)}-${trimStamp(end)}.wav`
+      });
+      res = saved && saved.ok
+        ? { ok: true, path: saved.path, name: baseName(saved.path), bytes: (saved.size || wav.length) - 44 }
+        : (saved && saved.canceled ? { ok: false, canceled: true } : { ok: false, reason: (saved && saved.error) || 'save-failed' });
+    } else {
+      res = await sb.invoke('audio:trim', { path: src, start, end, outPath });
+    }
   } finally {
     dom.chipTrim.disabled = false;
   }
+  if (res && res.canceled) return;
   if (!res || !res.ok) {
     const why = !res ? '无响应'
       : res.reason === 'not-pcm' ? '该格式不支持裁剪导出（支持 WAV / BWF / RF64 / W64 / AIFF）'
@@ -7911,6 +9358,18 @@ function xyOpenMenu() {
   if (top + mh > window.innerHeight - 8) top = Math.max(8, r.top - mh - 8);
   dom.xyMenu.style.left = left + 'px';
   dom.xyMenu.style.top = top + 'px';
+  const subW = 156;
+  const flipSubLeft = (left + mw + subW > window.innerWidth - 8) && (left - subW >= 8);
+  const flipSubUp = (top + mh > window.innerHeight - 64);
+  dom.xyMenu.classList.toggle('flip-sub-left', flipSubLeft);
+  dom.xyMenu.classList.toggle('flip-sub-up', flipSubUp);
+  if (dom.xySceneBtn) {
+    const arrow = dom.xySceneBtn.querySelector('.xy-sub-arrow, span:last-child');
+    if (arrow && (arrow.textContent === '▸' || arrow.textContent === '◂')) {
+      arrow.textContent = flipSubLeft ? '◂' : '▸';
+    }
+  }
+  applyDomI18n(dom.xyMenu);
   dom.xyPresetBtn.setAttribute('aria-expanded', 'true');
 }
 
@@ -8000,9 +9459,11 @@ try {
 } catch { /* ignore */ }
 
 function xySetReadout(xText, yText) {
-  if (dom.xyReadX) dom.xyReadX.textContent = xText;
-  if (dom.xyReadY) dom.xyReadY.textContent = yText;
-  if (dom.xyReadout) dom.xyReadout.setAttribute('aria-label', xText + '，' + yText);
+  const tx = tr(xText);
+  const ty = tr(yText);
+  if (dom.xyReadX) dom.xyReadX.textContent = tx;
+  if (dom.xyReadY) dom.xyReadY.textContent = ty;
+  if (dom.xyReadout) dom.xyReadout.setAttribute('aria-label', tx + ', ' + ty);
 }
 
 function xyRefreshReadout() {
@@ -8023,17 +9484,17 @@ function xyReadoutText() {
 function xySyncCorners() {
   if (!dom.xyCornerTl) return;
   const def = xyPresetDef();
-  const [tl, tr, bl, br] = def.corners();
-  dom.xyCornerTl.textContent = tl;
-  dom.xyCornerTr.textContent = tr;
-  dom.xyCornerBl.textContent = bl;
-  dom.xyCornerBr.textContent = br;
+  const [tl, trC, bl, br] = def.corners();
+  dom.xyCornerTl.textContent = tr(tl);
+  dom.xyCornerTr.textContent = tr(trC);
+  dom.xyCornerBl.textContent = tr(bl);
+  dom.xyCornerBr.textContent = tr(br);
   if (typeof def.axes === 'function') {
     const ax = def.axes();
-    if (dom.xyAxisTop) dom.xyAxisTop.textContent = `↑ Y ${ax.yMax}`;
-    if (dom.xyAxisBottom) dom.xyAxisBottom.textContent = `↓ Y ${ax.yMin}`;
-    if (dom.xyAxisLeft) dom.xyAxisLeft.textContent = `← X ${ax.xMin}`;
-    if (dom.xyAxisRight) dom.xyAxisRight.textContent = `X ${ax.xMax} →`;
+    if (dom.xyAxisTop) dom.xyAxisTop.textContent = `↑ Y ${tr(ax.yMax)}`;
+    if (dom.xyAxisBottom) dom.xyAxisBottom.textContent = `↓ Y ${tr(ax.yMin)}`;
+    if (dom.xyAxisLeft) dom.xyAxisLeft.textContent = `← X ${tr(ax.xMin)}`;
+    if (dom.xyAxisRight) dom.xyAxisRight.textContent = `X ${tr(ax.xMax)} →`;
   }
 }
 
@@ -8060,11 +9521,12 @@ function xySyncMode() {
 function xySyncPresetUI() {
   const def = xyPresetDef();
   const user = xyPad.userPresetId ? xyUserPresetById(xyPad.userPresetId) : null;
-  const short = def.label.split(/[（/]/)[0].trim();
-  if (dom.xyPresetLabel) dom.xyPresetLabel.textContent = user ? user.name : (xyPad.size <= 200 ? short : def.label);
+  const lblFull = tr(def.label);
+  const short = lblFull.split(/[（(/]/)[0].trim();
+  if (dom.xyPresetLabel) dom.xyPresetLabel.textContent = user ? user.name : (xyPad.size <= 200 ? short : lblFull);
   if (dom.xyPresetBtn) {
     dom.xyPresetBtn.setAttribute('aria-expanded', xyPad.menuOpen ? 'true' : 'false');
-    dom.xyPresetBtn.title = user ? `当前：${user.name}` : `选择 X / Y 分别控制什么（当前：${def.label}）`;
+    dom.xyPresetBtn.title = user ? tr(`当前：${user.name}`) : tr(`选择 X / Y 分别控制什么（当前：${lblFull}）`);
   }
   // 低通/高通只对 filter 预设有意义，别的预设藏起来
   if (dom.xyMode) dom.xyMode.classList.toggle('hidden', !def.showMode);
@@ -8655,13 +10117,18 @@ function setupXyPad() {
 
 
 function setupWaveInteraction() {
-  let mode = null; // 'scrub' | 'pan' | 'select'
+  let mode = null; // 'scrub' | 'pan' | 'select' | 'fade-in' | 'fade-out'
   let selAnchor = 0;
   let panLastX = 0;
+  let fadeBeforeDrag = null;
 
   const posOf = (e) => {
     const rect = dom.waveWrap.getBoundingClientRect();
-    return { x: Math.max(0, Math.min(rect.width, e.clientX - rect.left)), rect };
+    return {
+      x: Math.max(0, Math.min(rect.width, e.clientX - rect.left)),
+      y: Math.max(0, Math.min(rect.height, e.clientY - rect.top)),
+      rect
+    };
   };
 
   const seekFromEvent = (e, silent) => {
@@ -8676,7 +10143,7 @@ function setupWaveInteraction() {
 
   dom.waveWrap.addEventListener('mousedown', (e) => {
     if (!wave.peaks) return;
-    const { x } = posOf(e);
+    const { x, y } = posOf(e);
 
     if (e.button === 1 || (e.button === 0 && e.altKey)) {
       mode = 'pan';
@@ -8686,6 +10153,27 @@ function setupWaveInteraction() {
       return;
     }
     if (e.button !== 0) return;
+
+    if (!e.shiftKey) {
+      const hitFade = wave.hitFadeHandle(x, y);
+      if (hitFade) {
+        const it = state.byPath.get(state.currentPath);
+        fadeBeforeDrag = it && it.fade ? { ...it.fade } : null;
+        mode = hitFade === 'in' ? 'fade-in' : 'fade-out';
+        e.preventDefault();
+        return;
+      }
+      const hitBend = wave.hitFadeBendHandle(x, y);
+      if (hitBend) {
+        const it = state.byPath.get(state.currentPath);
+        fadeBeforeDrag = it && it.fade ? { ...it.fade } : null;
+        wave.fadeBendDragSide = hitBend;
+        mode = hitBend === 'in' ? 'fade-bend-in' : 'fade-bend-out';
+        wave.markDirty();
+        e.preventDefault();
+        return;
+      }
+    }
 
     if (e.shiftKey) {
       mode = 'select';
@@ -8702,10 +10190,41 @@ function setupWaveInteraction() {
   });
 
   window.addEventListener('mousemove', (e) => {
-    const { x, rect } = posOf(e);
+    const { x, y, rect } = posOf(e);
     const inside = e.clientX >= rect.left && e.clientX <= rect.right &&
                    e.clientY >= rect.top && e.clientY <= rect.bottom;
 
+    if (mode === 'fade-in' || mode === 'fade-out') {
+      const win = wave.activeFadeWindow();
+      const it = state.byPath.get(state.currentPath);
+      if (win && it) {
+        const t = wave.xToTime(x);
+        const span = Math.max(0.01, win.end - win.start);
+        const cur = clampFadeToSpan(it.fade, span);
+        let inSec = cur.inSec, outSec = cur.outSec;
+        if (mode === 'fade-in') inSec = Math.max(0, Math.min(span - outSec, t - win.start));
+        else outSec = Math.max(0, Math.min(span - inSec, win.end - t));
+        setCurrentFade({ ...cur, inSec, outSec }, { undo: false, announce: false, prebake: false });
+      }
+      return;
+    }
+    if (mode === 'fade-bend-in' || mode === 'fade-bend-out') {
+      const win = wave.activeFadeWindow();
+      const it = state.byPath.get(state.currentPath);
+      if (win && it && hasFade(it.fade)) {
+        const rh = wave.rulerH || 0;
+        const bodyH = Math.max(10, wave.h - rh);
+        const midGain = (wave.h - y) / bodyH;
+        const shape = fadeShapeFromMidGain(midGain);
+        const curve = shape === 0 ? 'linear' : 'custom';
+        const cur = clampFadeToSpan(it.fade, Math.max(0.01, win.end - win.start));
+        const next = mode === 'fade-bend-in'
+          ? { ...cur, inCurve: curve, inShape: shape }
+          : { ...cur, outCurve: curve, outShape: shape };
+        setCurrentFade(next, { undo: false, announce: false, prebake: false });
+      }
+      return;
+    }
     if (mode === 'scrub') {
       seekFromEvent(e);
       return;
@@ -8723,6 +10242,14 @@ function setupWaveInteraction() {
       return;
     }
 
+    const hitHover = inside ? wave.hitFadeHandle(x, y) : null;
+    const hitBendHover = (!hitHover && inside) ? wave.hitFadeBendHandle(x, y) : null;
+    if (hitHover !== wave.fadeHoverSide || hitBendHover !== wave.fadeBendHoverSide) {
+      wave.fadeHoverSide = hitHover;
+      wave.fadeBendHoverSide = hitBendHover;
+      dom.waveWrap.style.cursor = hitHover ? 'ew-resize' : (hitBendHover ? 'ns-resize' : '');
+      wave.markDirty();
+    }
     wave.hovering = inside;
     if (inside) {
       wave.hoverX = x;
@@ -8734,6 +10261,26 @@ function setupWaveInteraction() {
   });
 
   window.addEventListener('mouseup', () => {
+    if (mode === 'fade-in' || mode === 'fade-out' || mode === 'fade-bend-in' || mode === 'fade-bend-out') {
+      const it = state.byPath.get(state.currentPath);
+      const after = it && it.fade ? { ...it.fade } : null;
+      const before = fadeBeforeDrag;
+      wave.fadeBendDragSide = null;
+      if (it && JSON.stringify(before) !== JSON.stringify(after)) {
+        const lbl = mode === 'fade-in' ? '调整淡入'
+          : mode === 'fade-out' ? '调整淡出'
+          : mode === 'fade-bend-in' ? '调整淡入弧度' : '调整淡出弧度';
+        pushHistory({
+          kind: 'fade',
+          label: lbl,
+          undo: () => setCurrentFade(before, { undo: false, announce: false }),
+          redo: () => setCurrentFade(after, { undo: false, announce: false })
+        });
+        if (typeof scheduleDragPrebake === 'function') scheduleDragPrebake(it);
+      }
+      fadeBeforeDrag = null;
+      wave.markDirty();
+    }
     if (mode === 'select' && wave.selDragging) {
       const a = Math.min(wave.selDragging.start, wave.selDragging.end);
       const b = Math.max(wave.selDragging.start, wave.selDragging.end);
@@ -8765,6 +10312,12 @@ function setupWaveInteraction() {
 
   dom.waveWrap.addEventListener('dblclick', (e) => {
     if (!wave.peaks) return;
+    const { x, y } = posOf(e);
+    const hitBend = wave.hitFadeBendHandle(x, y);
+    if (hitBend && typeof setFadeCurveSide === 'function') {
+      setFadeCurveSide(hitBend, 'convex', { announce: true });
+      return;
+    }
     if (wave.zoom > 1.001) {
       wave.resetZoom();
     } else if (wave.selection) {
@@ -8781,7 +10334,18 @@ function setupWaveInteraction() {
     if (!wave.peaks) return;
     e.preventDefault();
     e.stopPropagation();
+    const { x, y } = posOf(e);
+    const fadeSide = wave.hitFadeRegion(x, y);
+    const fadeMenu = fadeSide && typeof setFadeCurveSide === 'function' ? [
+      { label: fadeSide === 'in' ? '淡入曲线：上凸（默认）' : '淡出曲线：上凸（默认）', run: () => setFadeCurveSide(fadeSide, 'convex') },
+      { label: fadeSide === 'in' ? '淡入曲线：直斜线' : '淡出曲线：直斜线', run: () => setFadeCurveSide(fadeSide, 'linear') },
+      { label: fadeSide === 'in' ? '淡入曲线：下凹（长尾）' : '淡出曲线：下凹（长尾）', run: () => setFadeCurveSide(fadeSide, 'concave') },
+      { label: fadeSide === 'in' ? '淡入曲线：S 型平滑' : '淡出曲线：S 型平滑', run: () => setFadeCurveSide(fadeSide, 'scurve') },
+      { label: fadeSide === 'in' ? '清除淡入 (Shift+F)' : '清除淡出 (Shift+G)', run: () => clearQuickFadeSide(fadeSide) },
+      { sep: true }
+    ] : [];
     showContextMenu(e.clientX, e.clientY, null, [
+      ...fadeMenu,
       {
         label: wave.selection ? '清除修剪选区' : '选区：在波形上 Shift+拖拽',
         muted: !wave.selection,
@@ -9178,14 +10742,17 @@ async function verifyMissing() {
 
 // 后台分块核对（启动时用）。浏览器一帧都不要等它。
 let missingSweepToken = 0;
-async function verifyMissingInBackground({ chunk = 1200 } = {}) {
+async function verifyMissingInBackground({ chunk } = {}) {
   if (!state.items.length) return { checked: 0, changed: false };
+  const low = !!(state.perf && state.perf.lowSpec);
+  const step = Number(chunk) || (low ? 200 : 1200);
+  const pauseMs = low ? 50 : 0;
   const token = ++missingSweepToken;
   const paths = state.items.map((i) => i.path);
   let changed = false;
-  for (let i = 0; i < paths.length; i += chunk) {
+  for (let i = 0; i < paths.length; i += step) {
     if (token !== missingSweepToken) return { cancelled: true, checked: i };
-    const slice = paths.slice(i, i + chunk);
+    const slice = paths.slice(i, i + step);
     let res = null;
     try { res = await sb.invoke('file:exists', slice); } catch { return { failed: true, checked: i }; }
     if (!res) return { failed: true, checked: i };
@@ -9201,8 +10768,8 @@ async function verifyMissingInBackground({ chunk = 1200 } = {}) {
         changed = true;
       }
     }
-    // 让出主线程：用户可以马上滚动、点分类
-    await new Promise((r) => setTimeout(r, 0));
+    // 让出主线程：低配机给磁盘留喘息窗口，用户可以马上滚动、点分类
+    await new Promise((r) => setTimeout(r, pauseMs));
   }
   if (token !== missingSweepToken) return { cancelled: true, checked: paths.length };
   if (changed) {
@@ -9471,13 +11038,15 @@ function toggleAiPanel() {
   else openAiPanel();
 }
 
-function renderAiPresets() {
+function renderAiPresets(force = false) {
   const box = $('aiPresets');
-  if (!box || box.childElementCount) return;
-  for (const p of PRESETS) {
+  if (!box || (!force && box.childElementCount)) return;
+  box.textContent = '';
+  for (const p of getAiPresets()) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'chip';
+    b.setAttribute('data-i18n-skip', '1');
     b.textContent = p.label;
     b.title = p.text;
     b.addEventListener('click', () => {
@@ -10320,16 +11889,23 @@ async function runAiSearch() {
     aiStatus('图片分析要用视觉模型：先在设置里填好接口、模型和密钥。', 'err');
     return;
   }
+  const modLabels = activeMods.map((m) => tr(m));
   if (!q && refItem) {
     const ucsSug = getUcsEntry(refItem.ucsCatId || refItem.ucs?.catId) || suggestUcsForItem(refItem);
     const sp = await sb.invoke('spectral:extract', refItem.path).catch(() => null);
     const cleanStem = String(refItem.name || '').replace(/\.[^.]+$/, '').replace(/[_\-.]+/g, ' ').trim();
-    const ucsDesc = ucsSug ? `${ucsSug.catZh || ucsSug.cat}${ucsSug.subZh ? ' ' + ucsSug.subZh : ''}` : '';
-    const spDesc = sp && sp.ok && Array.isArray(sp.tags) ? sp.tags.join(' ') : '';
-    q = [`寻找与「${cleanStem}」同类相似的声音`, ucsDesc, spDesc, activeMods.join(' ')].filter(Boolean).join('，');
-  } else if (activeMods.length) {
-    const missing = activeMods.filter((m) => !q.includes(m));
-    if (missing.length) q = [q, missing.join(' ')].filter(Boolean).join('，');
+    const pair = ucsSug ? ucsLocalPair(ucsSug, getLang()) : null;
+    const ucsDesc = pair ? `${pair.cat}${pair.sub ? ' ' + pair.sub : ''}` : '';
+    const spDesc = sp && sp.ok && Array.isArray(sp.tags) ? sp.tags.map((t) => tr(t)).join(' ') : '';
+    const refPrefix = getLang() === 'zh-CN' ? `寻找与「${cleanStem}」同类相似的声音`
+      : getLang() === 'zh-TW' ? `尋找與「${cleanStem}」同類相似的聲音`
+      : getLang() === 'ja-JP' ? `「${cleanStem}」に近いサウンドを検索`
+      : getLang() === 'ko-KR' ? `'${cleanStem}'와 유사한 사운드 찾기`
+      : `Find sounds similar to "${cleanStem}"`;
+    q = [refPrefix, ucsDesc, spDesc, modLabels.join(' ')].filter(Boolean).join(', ');
+  } else if (modLabels.length) {
+    const missing = modLabels.filter((m) => !q.includes(m));
+    if (missing.length) q = [q, missing.join(' ')].filter(Boolean).join(', ');
   }
 
   const deepEl = $('aiDeep');
@@ -10409,14 +11985,31 @@ async function runAiSearch() {
     const extraTerms = expandOk ? expand.terms : ucsExtra;
     const extraAvoid = expandOk ? expand.avoid : [];
 
-    // 2) 先按需求取向筛一遍：要「安静/自然」时，整库都是爆炸/尖叫/转场的库直接跳过，
-    //    免得模型在候选里被这些强冲突素材带偏。取向判定只看中文关键词，不花 token。
+    // 2) 先按需求取向与组合式硬技术条件筛一遍（2.2.0：支持 UI 筛选条联动 + 自然语言技术参数解析）
     const intent = classifyQuery(q);
-    const prune = planPrune(state.items, intent, { libraryOf: libraryKeyOf });
+    let baseItems = state.items;
+    const useHardChk = $('aiUseHardFilters');
+    const uiHardActive = (!useHardChk || useHardChk.checked) && countActiveAdvFilters(state.advFilter) > 0;
+    const parsedHard = extractTechConstraintsFromText(q);
+    const mergedHard = uiHardActive
+      ? { ...parsedHard, ...Object.fromEntries(Object.entries(state.advFilter).filter(([, v]) => v !== '')) }
+      : parsedHard;
+    const hardBits = describeAdvFilter(mergedHard);
+    if (hardBits.length) {
+      const hardMatched = baseItems.filter((it) => matchAdvFilter(it, mergedHard, extOf));
+      if (hardMatched.length || uiHardActive) {
+        baseItems = hardMatched;
+      }
+    }
+    const prune = planPrune(baseItems, intent, { libraryOf: libraryKeyOf });
     const pool = prune.keep;
     state.ai.intent = { mood: intent.mood, nature: intent.nature };
     state.ai.prune = { dropped: prune.dropped, libs: prune.libs, labels: prune.labels };
-    if (intent.mood === 'calm') {
+    if (hardBits.length && !pool.length) {
+      renderAiPrune(`已套用技术条件（${hardBits.join(' · ')}）：当前库中无完全符合条件的素材`);
+    } else if (hardBits.length) {
+      renderAiPrune(`已按技术条件（${hardBits.join(' · ')}）锁定 ${pool.length} 条候选参与检索`);
+    } else if (intent.mood === 'calm') {
       renderAiPrune(
         prune.dropped
           ? `安静取向：已跳过 ${prune.dropped} 条强烈无关素材${prune.labels.length ? '（' + prune.labels.join('、') + '）' : ''}，剩下 ${pool.length} 条参与检索`
@@ -12358,6 +13951,7 @@ const GEN_KINDS = {
 };
 
 const HAS_CJK = /[\u3400-\u9fff\uff00-\uffef]/;
+const HAS_NON_ASCII = /[^\x00-\x7F]/;
 
 /** 按类型对齐时长与上限（类型决定「这种声音该多长」）。 */
 function genKindSetup(keepSeconds) {
@@ -12381,20 +13975,21 @@ function genKindSetup(keepSeconds) {
           ? '例如：leather shoes on wet concrete, slow walk'
           : kind === 'ui'
             ? '例如：soft confirmation blip for a desktop app'
-            : '例如：中文也行，打开开关会自动翻成英文';
+            : (getLang() === 'en-US'
+              ? 'e.g. crisp metallic latch clicking shut, close mic, dry room'
+              : tr('例如：中文也行，打开开关会自动翻成英文'));
   }
 }
 
 /** 把中文需求翻成英文（用当前接入的语义检索模型）。失败就原样返回。 */
 async function genTranslateToEnglish(text) {
   const raw = String(text || '').trim();
-  if (!raw || !HAS_CJK.test(raw)) return raw;
+  if (!raw || !HAS_NON_ASCII.test(raw)) return raw;
   const sys =
-    '把用户的中文描述改写成一条给音效生成模型用的英文提示词：' +
-    '只输出英文，逗号分隔的声音要素，8-25 个词，不要解释、不要引号、不要中文。' +
-    '保留材质、动作、远近、空间与情绪；不要添加用户没说的乐器或音乐。' +
-    '另外避开可能触发内容审核的暴力措辞：不用 slam/smash/explode/scream/shoot 一类词，'
-    '改用 shut/close/land/drop/voice 这类中性说法。';
+    'Translate and refine the user sound-effect request from any language into a single concise English prompt for an audio generation model. ' +
+    'Output ONLY English comma-separated acoustic descriptors (8-25 words), no explanations, no quotes, no non-English characters. ' +
+    'Preserve material, action, distance, space, and mood; do not add music unless explicitly requested. ' +
+    'Avoid violent moderation triggers (avoid slam/smash/explode/scream/shoot; prefer neutral wording like shut/close/impact/burst/voice).';
   // deepseek-flash 会先花 token 思考，max_tokens 给小了会「思考吃光预算、正文为空」→ 重试一次
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -12409,7 +14004,7 @@ async function genTranslateToEnglish(text) {
       if (r && r.ok) {
         let out = String(r.text || r.content || '').trim().split(/\r?\n/)[0].trim();
         out = out.replace(/^["'`]+|["'`]+$/g, '').replace(/\s+/g, ' ');
-        if (out && !HAS_CJK.test(out)) return out;
+        if (out && !HAS_NON_ASCII.test(out)) return out;
       }
     } catch {
       /* 再试一次 */
@@ -12659,14 +14254,14 @@ async function genRunCloud() {
   const kindConf = GEN_KINDS[kind] || GEN_KINDS.ambience;
   const trEl = $('genTranslated');
   let finalPrompt = prompt;
-  const cjk = HAS_CJK.test(prompt);
-  const trOn = !$('genTranslate') || $('genTranslate').checked;
-  if (cjk && trOn) {
-    setRun('先把中文需求翻成英文…', 'busy');
+  const nonEn = HAS_NON_ASCII.test(prompt);
+  const trOn = !isEn() && (!$('genTranslate') || $('genTranslate').checked);
+  if (nonEn && trOn) {
+    setRun(tPair('正在将提示词翻成英文…', 'Translating prompt to English…'), 'busy');
     const en = await genTranslateToEnglish(prompt);
     finalPrompt = en;
     if (trEl) {
-      trEl.textContent = '发送给音效模型的英文：' + en;
+      trEl.textContent = tPair('发送给音效模型的英文：', 'English prompt sent to model: ') + en;
       trEl.classList.toggle('hidden', false);
     }
   } else if (trEl) {
@@ -13910,7 +15505,7 @@ async function genFromSearchResults() {
         const it = picks[i];
         aiStatus('生成第 ' + (i + 1) + '/' + picks.length + ' 条…（' + seconds + ' 秒）', 'busy');
         let prompt = genPromptFromItem(it);
-        if (HAS_CJK.test(prompt)) prompt = await genTranslateToEnglish(prompt);
+        if (HAS_NON_ASCII.test(prompt)) prompt = await genTranslateToEnglish(prompt);
         const r = await sb.invoke('gen:generate', { prompt, seconds });
         if (!r || !r.ok) {
           aiStatus('第 ' + (i + 1) + ' 条失败：' + ((r && r.error) || '未知错误'), 'err');
@@ -15107,8 +16702,12 @@ async function init() {
     .then((info) => { document.body.classList.add('platform-' + (info.platform || 'unknown')); })
     .catch(() => {});
 
-  // Restore library（支持 2.1.1 原始 JSON 零克隆快通道）
-  const rawLib = await sb.invoke('library:load');
+  // Restore library（支持 2.1.1 原始 JSON 零克隆快通道）+ 硬件低配档位同步
+  const [rawLib, perfInfo] = await Promise.all([
+    sb.invoke('library:load'),
+    sb.invoke('perf:get').catch(() => null)
+  ]);
+  if (perfInfo && perfInfo.ok) Object.assign(state.perf, perfInfo);
   let lib = { items: [], settings: {} };
   if (rawLib && typeof rawLib.rawJson === 'string') {
     setSplash('正在解析素材索引…', 38);
@@ -15130,7 +16729,7 @@ async function init() {
     state.waveHeight = Math.max(108, savedSettings.waveHeight);
     dom.wavePanel.style.height = state.waveHeight + 'px';
   }
-  if (Array.isArray(savedSettings.colWidths) && savedSettings.colWidths.length === 11 &&
+  if (Array.isArray(savedSettings.colWidths) && savedSettings.colWidths.length === COL_COUNT &&
       savedSettings.colWidths.every((w) => typeof w === 'number' && isFinite(w))) {
     state.colWidths = savedSettings.colWidths.slice();
   }
@@ -15155,7 +16754,7 @@ async function init() {
     if (typeof savedSettings.ai.keepLocal === 'boolean') state.ai.keepLocal = savedSettings.ai.keepLocal;
     if (typeof savedSettings.ai.offline === 'boolean') state.ai.offline = savedSettings.ai.offline;
   }
-  if (typeof lib.settingsTab === 'string' && /^(general|data|ai)$/.test(lib.settingsTab)) {
+  if (typeof lib.settingsTab === 'string' && /^(general|appearance|data|ai|about)$/.test(lib.settingsTab)) {
     state.ai.settingsTab = lib.settingsTab;
   }
   // 检索记录：history（自动）/ saved（手动）两条独立列表，形状一样
@@ -15246,13 +16845,18 @@ async function init() {
         collections: raw.collections,
         categoryId: raw.categoryId || null,
         trim: raw.trim || null,
+        fade: raw.fade || null,
+        pitchSt: raw.pitchSt || 0,
         fp: raw.fp || null,
         zcr: raw.zcr || null,
         fpHash: raw.fpHash || null,
         fx: raw.fx || null,
         xyUsed: !!raw.xyUsed,
-        needsAnalysis: true
+        rating: Number(raw.rating) || 0,
+        notes: typeof raw.notes === 'string' ? raw.notes : '',
+        needsAnalysis: !(raw.meta && Number(raw.meta.duration) > 0)
       });
+      if (/\.(aif|aiff|aifc)$/i.test(raw.path)) it.needsTranscode = true;
       it.addedAt = raw.addedAt || it.addedAt;
       state.items.push(it);
       state.byPath.set(it.path, it);
@@ -15288,9 +16892,8 @@ async function init() {
   markStartup('first-paint');
   dismissSplash();
 
-  // 「文件还在不在」放到后台分块核对：五万条一次性 stat 会把整机读盘队列占满，
-  // 界面能点但每个操作都卡在文件系统后面。这里先出界面，再慢慢核对。
-  verifyMissingInBackground();
+  // 2.6.0 延迟分块核对：先让界面完成首屏绘制与试听，低配机采用小分块+喘息间隔避免盘队列打满
+  setTimeout(() => { void verifyMissingInBackground(); }, state.perf.lowSpec ? 2400 : 650);
 
   player.setGainDb(state.gainDb);
   player.setLoop(state.loop);
@@ -15301,7 +16904,7 @@ async function init() {
   setupColumnResize();
   // 首帧之前表头还没有布局（clientWidth 为 0），等布局出来再校正存下来的列宽
   scheduleFitColWidths();
-  applyColWidths();
+  applyHiddenColsLayout();
   // 第一次点界面时顺手把音频设备打开，避免第一次按播放时卡一下
   window.addEventListener('pointerdown', () => player.warm(), { once: true, capture: true });
   setupKeyboard();
@@ -15415,6 +17018,49 @@ async function init() {
       await runAnalysis(it);
       return it.analysis === 'ready';
     },
+    onImportStateChange: (importing) => {
+      if (importing && studioSpectralCtl && typeof studioSpectralCtl.cancelIndex === 'function') {
+        studioSpectralCtl.cancelIndex();
+      }
+    },
+    toolbox: {
+      tr,
+      fmtSize,
+      isAlwaysVisible: () => !!state.orbAlways,
+      setAlwaysVisible: (on) => setOrbAlways(on),
+      importFolder: () => importViaDialog('folder'),
+      backupNow: () => createBackupNow(),
+      clearCache: () => clearCacheNow(),
+      getCacheSize: () => sb.invoke('cache:size').catch(() => 0),
+      getLibraryCount: () => state.items.length,
+      getCurrentItem: () => state.byPath.get(state.currentPath) || null,
+      getFxPresets: () => [...FX_PRESETS.map((p) => ({ id: p.id, name: p.name, user: false })), ...fxUserPresets.map((p) => ({ id: p.id, name: p.name, user: true }))],
+      getActiveFxPresetId: () => ($('fxPreset') ? $('fxPreset').value : ''),
+      applyFxPreset: (id) => {
+        if (!id) { if (state.fx.enabled) fxBypass(); return; }
+        applyFxPreset(id);
+      },
+      toggleFxBypass: () => fxBypass(),
+      openFxPanel: () => toggleFxPanel(),
+      isFxOn: () => !!state.fx.enabled,
+      isSkipSilence: () => !!state.skipSilence,
+      toggleSkipSilence: () => toggleSkipSilence(),
+      cycleFade: () => cycleQuickFade(),
+      hasCurrentFade: () => {
+        const cur = state.byPath.get(state.currentPath);
+        return !!(cur && hasFade(cur.fade));
+      },
+      getCurrentPitchSt: () => {
+        const cur = state.byPath.get(state.currentPath);
+        return clampPitchSt(cur ? cur.pitchSt : 0);
+      },
+      resetPitch: () => setCurrentPitchSt(0, { announce: true }),
+      openPitchPop: () => togglePitchPop(true),
+      getPerf: () => ({ ...state.perf }),
+      setPerf: (patch) => updatePerfSetting(patch),
+      getSpectralStats: () => sb.invoke('spectral:stats').catch(() => ({ indexed: 0, total: state.items.length })),
+      isSpectralIndexing: () => !!(studioSpectralCtl && studioSpectralCtl.isIndexing && studioSpectralCtl.isIndexing())
+    },
     toast
   });
   studioAppearCtl = initAppearanceCustomizer({
@@ -15445,14 +17091,14 @@ async function init() {
         state.search = dom.search.value;
         if (dom.searchClear) dom.searchClear.classList.toggle('hidden', !state.search);
       }
-      if (rule?.format && rule.format !== 'all') state.format = rule.format;
-      else state.format = 'all';
+      state.advFilter = normalizeAdvFilter(rule?.advFilter || (rule?.format && rule.format !== 'all' ? { format: rule.format } : {}));
+      syncAdvFilterUi();
       computeView();
       renderSidebar();
       renderList();
       toast(`已切换到智能集合「${name}」`);
     },
-    getCurrentRule: () => ({ query: state.search || '', format: state.format || 'all' }),
+    getCurrentRule: () => ({ query: state.search || '', format: state.advFilter.format || 'all', advFilter: { ...state.advFilter } }),
     toast
   });
 
@@ -15463,6 +17109,8 @@ async function init() {
     selectItem,
     addToBasket: (items) => studioWorkflowCtl && studioWorkflowCtl.addItems(items),
     openAiWithSpectral: (target) => openAiWithRefTrack(target, { autoRun: true }),
+    canAutoIndex: () => !!(state.perf && state.perf.autoSpectral) && !(studioImportMgr && studioImportMgr.isImporting()),
+    getBatchLimit: () => (state.perf && state.perf.lowSpec ? 150 : 600),
     fmtDur,
     fmtTC,
     toast
@@ -15502,7 +17150,7 @@ async function init() {
   });
 
   // 2.1.10 跨版本共享外观配置自动继承 + 手动导出/导入个性配置（绝不含密钥与大库）
-  const PREF_KEYS = ['sbStudioTheme', 'sbAppearanceV1', 'sbIconSkinV2', 'sbUcsHubPrefV1', 'sbUcsExportPrefV2', 'sbSmartColsV1', 'sbInfoW'];
+  const PREF_KEYS = ['sbStudioTheme', 'sbAppearanceV1', 'sbIconSkinV2', 'sbUcsHubPrefV1', 'sbUcsExportPrefV2', 'sbSmartColsV1', 'sbInfoW', 'sbHiddenColsV1', 'sbInfoHiddenSecV1', 'sbSidecarSyncV1', 'sbLangV1', 'sbSkipSilenceV1', 'sbOrbAlwaysV1'];
   const collectUiPrefs = () => {
     const out = {};
     for (const k of PREF_KEYS) {
@@ -15524,6 +17172,7 @@ async function init() {
       if (prefs.sbIconSkinV2 && studioIconCtl) studioIconCtl.setSkin(prefs.sbIconSkinV2, true);
       if (prefs.sbAppearanceV1 && studioAppearCtl) studioAppearCtl.setOption(JSON.parse(prefs.sbAppearanceV1));
       if (prefs.sbInfoW) document.documentElement.style.setProperty('--info-w', Math.max(260, Math.min(560, Number(prefs.sbInfoW) || 344)) + 'px');
+      if (prefs.sbLangV1) setLang(prefs.sbLangV1);
     } catch { /* ignore */ }
     if (!silent) toast(`已导入个性配置（${applied} 项外观与规则设置）`);
     return true;
@@ -15552,10 +17201,12 @@ async function init() {
     } else if (r && !r.canceled) toast('导入失败：' + (r.error || '格式无效'));
   });
 
-  // 2.1.8 后台静默听感学习：启动空闲与导入完成后悄悄分析，不再让用户手动点索引
+  // 2.6.0 后台静默听感学习：仅在开启自动学习且非导入空闲期才延迟启动，避免启动期 I/O 撞车
   setTimeout(() => {
-    if (studioSpectralCtl && state.items.length) studioSpectralCtl.scheduleIdleIndex(null, 1500);
-  }, 2500);
+    if (studioSpectralCtl && state.items.length && state.perf.autoSpectral && !(studioImportMgr && studioImportMgr.isImporting())) {
+      studioSpectralCtl.scheduleIdleIndex(null, state.perf.lowSpec ? 6000 : 3000);
+    }
+  }, state.perf.lowSpec ? 6000 : 3500);
 
   initUcsEngine(sb).then((meta) => {
     if (studioWorkflowCtl) studioWorkflowCtl.refreshUcs();
@@ -15892,8 +17543,11 @@ async function init() {
       if (row && sel.ids.size) { clearSideSelection(); renderSidebar(); }
 
       if (row) {
+        const colItems = state.items.filter((i) => i.collections.includes(id));
+        const colMiss = colItems.filter((i) => i.missing).length;
         showContextMenu(e.clientX, e.clientY, null, [
           { label: '重命名…', run: () => beginCollectionInput('rename', id, collectionName(id)) },
+          ...(colMiss ? [{ label: `重定位该库丢失素材 (${colMiss})…`, run: () => relinkFromFolder(colItems, collectionName(id)) }] : []),
           { sep: true },
           { label: '删除资料库（连同音频）…', danger: true, run: () => deleteCollection(id) },
           { sep: true },
@@ -16062,19 +17716,7 @@ async function init() {
     }, { passive: false });
   }
 
-  dom.btnClearCache.addEventListener('click', async () => {
-    await sb.invoke('cache:clear');
-    for (const it of state.items) {
-      it.peaks = null;
-      it.peaksState = 'idle';
-      it.playPath = it.path;
-      if (it.analysis === 'ready') it.analysis = 'idle';
-    }
-    const bytes = await sb.invoke('cache:size');
-    dom.cacheSize.textContent = fmtSize(bytes);
-    toast('缓存已清空');
-    scheduleRender();
-  });
+  dom.btnClearCache.addEventListener('click', () => { void clearCacheNow(); });
 
   dom.btnOpenUserData.addEventListener('click', async () => {
     const info = await sb.invoke('app:info');
@@ -16137,7 +17779,14 @@ async function init() {
   }
 
   player.onEnded = () => {
-    if (state.loop) return;
+    if (state.loop) {
+      if (!player.clipActive && player.silenceOffset > 0.025) {
+        player.seek(player.silenceOffset);
+        wave.setTime(player.silenceOffset);
+        player.play();
+      }
+      return;
+    }
     state.playing = false;
     updateTransport();
     scheduleRender();
@@ -16157,14 +17806,14 @@ async function init() {
   requestAnimationFrame(tickPlayhead);
   wave.resize();
 
-  // Warm metadata for the first screenful, then let the queue drain the rest
-  // in the background (peak caches make this cheap on a restart).
-  state.view.slice(0, 30).forEach((it) => {
+  // 2.6.0 低配防卡死：启动仅按需探测首屏可见条目，其余随滚动/选中惰性探测，彻底消除重启全库 I/O 风暴
+  const initialWarmCount = state.perf.lowSpec ? 16 : 30;
+  state.view.slice(0, initialWarmCount).forEach((it) => {
     if (it.analysis === 'idle') requestAnalysis(it);
   });
-  for (const it of state.items) {
-    if (it.analysis === 'idle') requestAnalysis(it);
-  }
+  syncPerfUi();
+  syncSkipSilenceChip();
+  syncPitchChip();
 
   if (state.items.length) {
     setTimeout(() => {
@@ -17214,4 +18863,764 @@ function closeSamplerPanel() {
     samplerSyncUI();
     samplerLoadBuffer().then(() => samplerSyncUI()).catch(() => {});
   }, 600);
+})();
+
+
+// ===========================================================================
+// 2.2.0 工作台增强：标题栏状态、缺失横幅、组合筛选、星级备注/伴生与列定制
+// ===========================================================================
+function updateTitlebarStatus() {
+  const scopeEl = $('titleScope');
+  const cntEl = $('titleCount');
+  const nowEl = $('titleNowPlaying');
+  if (scopeEl) {
+    const f = state.filter || { type: 'all' };
+    let name = '全部素材';
+    if (f.type === 'missing') name = '丢失素材';
+    else if (f.type === 'ai') name = 'AI 音效库';
+    else if (f.type === 'format') name = `${f.value || ''} 格式`;
+    else if (f.type === 'collection') name = collectionName(f.value) || '资料库';
+    else if (f.type === 'category') name = f.value === UNCAT_SENTINEL ? '未分类' : (categoryName(f.value) || '分类');
+    scopeEl.textContent = name;
+  }
+  if (cntEl) cntEl.textContent = `${state.view.length.toLocaleString()} 条`;
+  if (nowEl) {
+    const cur = state.playing && state.currentPath ? state.byPath.get(state.currentPath) : null;
+    nowEl.setAttribute('data-i18n-skip', '1');
+    nowEl.textContent = cur ? `▶ ${cur.name}` : '';
+    nowEl.classList.toggle('hidden', !cur);
+  }
+}
+
+function updateMissingBanner() {
+  const bar = $('missingBanner');
+  const txt = $('missingBannerText');
+  if (!bar || !txt) return;
+  const f = state.filter || { type: 'all' };
+  const viewMiss = state.view.filter((it) => it.missing).length;
+  const totalMiss = missingItemCount();
+  const show = (f.type === 'missing' && totalMiss > 0) || (viewMiss > 0 && f.type !== 'all');
+  bar.classList.toggle('hidden', !show);
+  if (show) {
+    const n = f.type === 'missing' ? totalMiss : viewMiss;
+    txt.textContent = `检测到 ${n} 条素材文件缺失（盘符变动或文件夹已整体迁移）`;
+  }
+}
+
+function syncSidecarIfEnabled(it) {
+  if (!state.sidecarSync || !it || !it.path || it.missing) return;
+  sb.invoke('sidecar:write', { filePath: it.path, rating: it.rating || 0, notes: it.notes || '' }).catch(() => {});
+}
+
+function setItemRating(it, nextRating, { recordUndo = true } = {}) {
+  if (!it) return;
+  const prev = Number(it.rating) || 0;
+  const val = Math.max(0, Math.min(5, Math.round(Number(nextRating) || 0)));
+  if (prev === val) return;
+  const apply = (r) => {
+    it.rating = r;
+    pendingDirtyPaths.add(it.path);
+    if (countActiveAdvFilters(state.advFilter) > 0 || state.sort.key === 'rating') computeView();
+    scheduleRender();
+    if (state.infoOpen && state.currentPath === it.path) renderInfoPanel(it);
+    scheduleSave();
+    syncSidecarIfEnabled(it);
+  };
+  apply(val);
+  if (recordUndo) {
+    pushHistory({ label: `评分 ${it.name} → ${val}★`, undo: () => apply(prev), redo: () => apply(val) });
+  }
+}
+
+function setItemNotes(it, nextNotes, { recordUndo = true } = {}) {
+  if (!it) return;
+  const prev = String(it.notes || '');
+  const val = String(nextNotes || '').trim();
+  if (prev === val) return;
+  const apply = (txt) => {
+    it.notes = txt;
+    rebuildHaystack(it);
+    pendingDirtyPaths.add(it.path);
+    scheduleRender();
+    if (state.infoOpen && state.currentPath === it.path) {
+      const ta = $('infoNoteInput');
+      if (ta && ta.value !== txt) ta.value = txt;
+    }
+    scheduleSave();
+    syncSidecarIfEnabled(it);
+  };
+  apply(val);
+  if (recordUndo) {
+    pushHistory({ label: `修改备注 ${it.name}`, undo: () => apply(prev), redo: () => apply(val) });
+  }
+}
+
+async function hydrateSidecarForItems(items, { silent = false } = {}) {
+  const list = Array.isArray(items) && items.length ? items : state.items;
+  const dirs = [...new Set(list.map((it) => it && it.dir).filter(Boolean))];
+  if (!dirs.length) return { merged: 0, filesRead: 0 };
+  const res = await sb.invoke('sidecar:read-dirs', dirs).catch(() => null);
+  if (!res || !res.ok || !res.map) return { merged: 0, filesRead: 0 };
+  let merged = 0;
+  for (const it of list) {
+    const sc = res.map[it.path];
+    if (!sc) continue;
+    let changed = false;
+    if (!it.rating && sc.rating > 0) { it.rating = sc.rating; changed = true; }
+    if (!it.notes && sc.notes) { it.notes = sc.notes; rebuildHaystack(it); changed = true; }
+    if (changed) { pendingDirtyPaths.add(it.path); merged++; }
+  }
+  if (merged) {
+    computeView();
+    scheduleRender();
+    scheduleSave();
+    const cur = state.byPath.get(state.currentPath);
+    if (state.infoOpen && cur) renderInfoPanel(cur);
+  }
+  if (!silent) {
+    toast(merged ? `已从 ${res.filesRead} 个目录伴生清单恢复 ${merged} 条评分/备注` : '未发现可合并的新伴生评分或备注');
+  }
+  return { merged, filesRead: res.filesRead || 0 };
+}
+
+function syncAdvFilterUi() {
+  const f = state.advFilter;
+  const setV = (id, val) => { const el = $(id); if (el && el.value !== val) el.value = val; };
+  setV('fltDurPreset', f.durPreset);
+  setV('fltDurMin', f.durMin);
+  setV('fltDurMax', f.durMax);
+  setV('fltChannels', f.channels);
+  setV('fltSampleRate', f.sampleRate);
+  setV('fltBitDepth', f.bitDepth);
+  setV('fltFormat', f.format);
+  setV('fltRating', f.rating);
+  setV('fltUcsCat', f.ucsCat);
+  const cust = $('fltDurCustom');
+  if (cust) cust.classList.toggle('hidden', f.durPreset !== 'custom');
+
+  const n = countActiveAdvFilters(f);
+  const badge = $('filterBadge');
+  const toggleBtn = $('btnFilterToggle');
+  if (badge) { badge.textContent = String(n); badge.classList.toggle('hidden', n === 0); }
+  if (toggleBtn) toggleBtn.classList.toggle('active', state.advFilterOpen || n > 0);
+
+  const aiSyncBar = $('aiFilterSyncBar');
+  const aiSyncTxt = $('aiFilterSyncText');
+  if (aiSyncBar && aiSyncTxt) {
+    const bits = describeAdvFilter(f);
+    aiSyncBar.classList.toggle('hidden', bits.length === 0);
+    if (bits.length) aiSyncTxt.textContent = `已同步技术筛选：${bits.join(' · ')}`;
+  }
+}
+
+function populateFilterUcsCats() {
+  const sel = $('fltUcsCat');
+  if (!sel) return;
+  const entries = searchUcs('', 800) || [];
+  const cats = new Map();
+  for (const e of entries) {
+    if (!e || !e.cat) continue;
+    const key = String(e.cat).toUpperCase();
+    const lp = ucsLocalPair(e);
+    if (!cats.has(key)) cats.set(key, isEn() ? e.cat : (lp.cat && lp.cat !== e.cat ? `${lp.cat} (${e.cat})` : e.cat));
+  }
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">${tr('全部大类')}</option>` + [...cats.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([k, lbl]) => `<option value="${escapeHtml(k)}">${escapeHtml(lbl)}</option>`).join('');
+  if (cur) sel.value = cur;
+}
+
+function openColumnConfigMenu(x, y) {
+  const actions = LIST_COL_DEFS.filter((c) => !c.lock).map((c) => {
+    const visible = !hiddenColsSet.has(c.key);
+    return {
+      label: `${visible ? '✓ ' : '　 '}${tr(c.label)}`,
+      run: () => { toggleColVisibility(c.key); }
+    };
+  });
+  actions.push({ sep: true }, { label: tr('恢复全部默认列与列宽'), run: () => resetColWidths() });
+  showContextMenu(x, y, null, actions);
+}
+
+function setAdvFilter(patch = {}, { open = null } = {}) {
+  state.advFilter = normalizeAdvFilter({ ...state.advFilter, ...patch });
+  if (typeof open === 'boolean') {
+    state.advFilterOpen = open;
+    const bar = $('advFilterBar');
+    if (bar) bar.classList.toggle('hidden', !open);
+  }
+  syncAdvFilterUi();
+  computeView();
+  scheduleRender();
+  if (studioWorkflowCtl) studioWorkflowCtl.refreshSmarts();
+}
+
+function resetAdvFilter() {
+  state.advFilter = { ...DEFAULT_ADV_FILTER };
+  syncAdvFilterUi();
+  computeView();
+  scheduleRender();
+  if (studioWorkflowCtl) studioWorkflowCtl.refreshSmarts();
+}
+
+(function initStudio220() {
+  // 1) 伴生同步开关状态
+  try { state.sidecarSync = localStorage.getItem('sbSidecarSyncV1') === '1'; } catch { state.sidecarSync = false; }
+  const chkSc = $('chkSidecarSync');
+  if (chkSc) {
+    chkSc.checked = state.sidecarSync;
+    chkSc.addEventListener('change', () => {
+      state.sidecarSync = !!chkSc.checked;
+      try { localStorage.setItem('sbSidecarSyncV1', state.sidecarSync ? '1' : '0'); } catch { /* ignore */ }
+      toast(state.sidecarSync ? '已开启目录伴生 .soundbin.meta.json 自动同步' : '已关闭目录伴生自动同步');
+      const cur = state.byPath.get(state.currentPath);
+      if (state.infoOpen && cur) renderInfoPanel(cur);
+    });
+  }
+  const btnScExp = $('btnSidecarExportAll');
+  if (btnScExp) btnScExp.addEventListener('click', async () => {
+    const targets = state.items.filter((it) => !it.missing && ((Number(it.rating) || 0) > 0 || (it.notes && it.notes.trim())));
+    if (!targets.length) { toast('当前库里还没有已评分或带备注的素材'); return; }
+    const r = await sb.invoke('sidecar:export-batch', targets.map((it) => ({ path: it.path, rating: it.rating || 0, notes: it.notes || '' }))).catch(() => null);
+    if (r && r.ok) toast(`已写入 ${r.dirs} 个目录的伴生清单（共 ${r.count} 条评分/备注）`);
+    else toast('写入伴生清单失败：' + (r?.error || '未知错误'));
+  });
+  const btnScImp = $('btnSidecarImportAll');
+  if (btnScImp) btnScImp.addEventListener('click', () => void hydrateSidecarForItems(state.items, { silent: false }));
+
+  // 2) 组合式高级筛选条 + AI 联合检索
+  const btnFlt = $('btnFilterToggle');
+  const fltBar = $('advFilterBar');
+  if (btnFlt && fltBar) {
+    btnFlt.addEventListener('click', () => {
+      state.advFilterOpen = fltBar.classList.toggle('hidden') === false;
+      btnFlt.setAttribute('aria-expanded', state.advFilterOpen ? 'true' : 'false');
+      if (state.advFilterOpen) populateFilterUcsCats();
+      syncAdvFilterUi();
+    });
+  }
+  const bindFlt = (id, key, evt = 'change') => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener(evt, () => setAdvFilter({ [key]: el.value }));
+  };
+  bindFlt('fltDurPreset', 'durPreset');
+  bindFlt('fltDurMin', 'durMin', 'input');
+  bindFlt('fltDurMax', 'durMax', 'input');
+  bindFlt('fltChannels', 'channels');
+  bindFlt('fltSampleRate', 'sampleRate');
+  bindFlt('fltBitDepth', 'bitDepth');
+  bindFlt('fltFormat', 'format');
+  bindFlt('fltRating', 'rating');
+  bindFlt('fltUcsCat', 'ucsCat');
+  const btnFltReset = $('btnFilterReset');
+  if (btnFltReset) btnFltReset.addEventListener('click', () => resetAdvFilter());
+  const btnFltAi = $('btnFilterToAi');
+  if (btnFltAi) btnFltAi.addEventListener('click', () => {
+    const q = dom.search ? dom.search.value.trim() : '';
+    openAiPanel();
+    setAiTab('search');
+    const aiInput = $('aiQuery');
+    if (aiInput && q) aiInput.value = q;
+    syncAdvFilterUi();
+    if (q) void runAiSearch();
+  });
+  const aiSyncClr = $('aiFilterSyncClear');
+  if (aiSyncClr) aiSyncClr.addEventListener('click', () => resetAdvFilter());
+
+  // 3) 缺失素材顶部横幅 + 表头列定制 + 信息栏区块定制
+  const btnBRelink = $('btnBannerRelink');
+  if (btnBRelink) btnBRelink.addEventListener('click', () => void relinkFromFolder());
+  const btnBCheck = $('btnBannerCheck');
+  if (btnBCheck) btnBCheck.addEventListener('click', () => void relinkMissing());
+  const btnColCfg = $('btnColConfig');
+  if (btnColCfg) btnColCfg.addEventListener('click', () => {
+    const rect = btnColCfg.getBoundingClientRect();
+    openColumnConfigMenu(Math.max(8, rect.left - 110), rect.bottom + 4);
+  });
+  if (dom.listHeader) dom.listHeader.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    openColumnConfigMenu(e.clientX, e.clientY);
+  });
+  const btnInfoCust = $('btnInfoCustomize');
+  if (btnInfoCust) btnInfoCust.addEventListener('click', () => {
+    const pop = $('infoCustPopover');
+    if (!pop) return;
+    const show = pop.classList.toggle('hidden') === false;
+    if (show) renderInfoCustomizePopover();
+  });
+
+  // 4) 设置中心 AI 二级切换 + GitHub 仓库入口与手动检查更新
+  const aiSubnav = $('aiSettingsSubtabs');
+  if (aiSubnav) aiSubnav.addEventListener('click', (e) => {
+    const btn = e.target.closest('.ai-subtab');
+    if (btn) setSettingsAiSub(btn.dataset.aiSub);
+  });
+  for (const [id, target] of [['btnGithubRepo', 'repo'], ['btnAboutGitHub', 'repo'], ['btnAboutReleases', 'releases'], ['btnAboutIssues', 'issues']]) {
+    const el = $(id);
+    if (el) el.addEventListener('click', () => sb.invoke('app:open-repo', target).catch(() => {}));
+  }
+  const btnUpd = $('btnCheckUpdate');
+  const updSt = $('updateStatus');
+  if (btnUpd && updSt) btnUpd.addEventListener('click', async () => {
+    btnUpd.disabled = true;
+    updSt.textContent = '正在连接 GitHub Releases 检查最新版本…';
+    try {
+      const r = await sb.invoke('app:check-update').catch(() => null);
+      if (r && r.ok) {
+        updSt.textContent = r.hasUpdate
+          ? `发现新版本 v${r.latest}（当前 v${r.current}）→ 点击「查看发布与版本进度」下载`
+          : `当前已是最新版本 v${r.current}`;
+      } else {
+        updSt.textContent = `检查失败：${r?.error || '网络不可达'}`;
+      }
+    } finally { btnUpd.disabled = false; }
+  });
+
+  // 5) 挂载 2.2.0 自动化测试接口到 window.__sb
+  if (window.__sb) {
+    Object.assign(window.__sb, {
+      setAdvFilter,
+      resetAdvFilter,
+      getAdvFilter: () => ({ ...state.advFilter }),
+      setItemRating,
+      setItemNotes,
+      hydrateSidecarForItems,
+      setSidecarSync: (on) => {
+        state.sidecarSync = !!on;
+        try { localStorage.setItem('sbSidecarSyncV1', state.sidecarSync ? '1' : '0'); } catch { /* ignore */ }
+        if (chkSc) chkSc.checked = state.sidecarSync;
+      },
+      toggleColVisibility,
+      getHiddenCols: () => [...hiddenColsSet],
+      setInfoHiddenSections: (arr) => {
+        infoHiddenSecs = new Set(Array.isArray(arr) ? arr : []);
+        try { localStorage.setItem(INFO_HIDDEN_KEY, JSON.stringify([...infoHiddenSecs])); } catch { /* ignore */ }
+        const cur = state.byPath.get(state.currentPath);
+        if (state.infoOpen && cur) renderInfoPanel(cur);
+      },
+      getInfoHiddenSections: () => [...infoHiddenSecs],
+      setSettingsAiSub,
+      updateTitlebarStatus,
+      updateMissingBanner
+    });
+  }
+  setTimeout(populateFilterUcsCats, 900);
+})();
+
+
+// ===========================================================================
+// 2.3.0 双轨 A/B 实时对比器初始化与入口挂载
+// ===========================================================================
+function openAbCompareFromSelection() {
+  if (!studioAbCtl) return;
+  const picked = [];
+  for (const it of state.view) {
+    if (state.selection.has(it.path) && !it.missing) picked.push(it);
+    if (picked.length >= 6) break;
+  }
+  for (const p of state.selection) {
+    if (picked.length >= 6) break;
+    const it = state.byPath.get(p);
+    if (it && !it.missing && !picked.includes(it)) picked.push(it);
+  }
+  if (picked.length >= 2) {
+    studioAbCtl.openMany(picked, { autoPlay: true });
+    toast(`已开启 ${picked.length} 轨对比（按 Tab 轮切独听）`);
+  } else if (picked.length === 1) {
+    studioAbCtl.openMany([picked[0]], { autoPlay: false });
+    toast(`已固定 A 轨「${picked[0].name}」，请在列表中点击其他素材加入对比（最多 6 轨）`);
+  } else {
+    toast('请先选中 1~6 条音频进行对比');
+  }
+}
+
+(function initStudio230() {
+  if (!dom.wavePanel) return;
+  studioAbCtl = initAbCompare({
+    player,
+    state,
+    wavePanel: dom.wavePanel,
+    audioUrl,
+    ensurePeaks,
+    fmtTC,
+    toast,
+    onModeChange: (active) => {
+      const chip = $('chipCompare');
+      if (chip) chip.classList.toggle('on', active);
+      if (active) {
+        if (state.playing) { player.pause(); state.playing = false; }
+        updateTransport();
+      } else {
+        updateTransport();
+        requestAnimationFrame(() => updateWavePanel());
+      }
+    },
+    onTransportTick: ({ playing, time, total }) => {
+      dom.iconPlay.classList.toggle('hidden', playing);
+      dom.iconPause.classList.toggle('hidden', !playing);
+      dom.btnPlay.title = playing ? '暂停对比 (空格)' : '播放对比 (空格)';
+      dom.tcCurrent.textContent = fmtTC(time || 0);
+      dom.tcTotal.textContent = fmtTC(total || 0);
+    }
+  });
+  const chipCmp = $('chipCompare');
+  if (chipCmp) chipCmp.addEventListener('click', () => {
+    if (studioAbCtl.isActive()) { studioAbCtl.close(); return; }
+    if (state.selection.size >= 2 && state.selection.size <= 6) { openAbCompareFromSelection(); return; }
+    const cur = state.byPath.get(state.currentPath) || (state.selection.size ? state.byPath.get([...state.selection][0]) : null);
+    if (!cur) { toast('先在列表里选中一条音频作为 A 轨'); return; }
+    studioAbCtl.openMany([cur], { autoPlay: false });
+    toast(`已固定 A 轨「${cur.name}」，点击其他素材加入对比（最多 6 轨，Tab 轮切）`);
+  });
+  const selCmp = $('selBarCompare');
+  if (selCmp) selCmp.addEventListener('click', () => openAbCompareFromSelection());
+  const chipFade = $('chipFade');
+  if (chipFade) {
+    chipFade.addEventListener('click', (e) => { e.stopPropagation(); toggleFadePop(); });
+    chipFade.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      const it = state.byPath.get(state.currentPath);
+      if (!it) { toast('先选一条音频'); return; }
+      const batch = state.selection.size > 1 && !!(dom.fadeBatchChk && dom.fadeBatchChk.checked);
+      showContextMenu(e.clientX, e.clientY, it, [
+        { label: '防爆音淡入淡出 (15ms)', run: () => applyFadePreset('declick', { batch }) },
+        { label: '按比例淡入淡出 (5%)', run: () => applyFadePreset('p5', { batch }) },
+        { label: '按比例淡入淡出 (15%)', run: () => applyFadePreset('p15', { batch }) },
+        { label: '按比例淡入淡出 (30%)', run: () => applyFadePreset('p30', { batch }) },
+        { sep: true },
+        { label: '淡入到当前指针 (F)', run: () => fadeInToPlayhead() },
+        { label: '从当前指针淡出 (G)', run: () => fadeOutFromPlayhead() },
+        { sep: true },
+        { label: '清除淡入淡出 (Shift+F)', run: () => clearQuickFade({ batch }) }
+      ]);
+    });
+  }
+  if (dom.fadeTargetSeg) {
+    dom.fadeTargetSeg.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-fade-target]');
+      if (!btn) return;
+      fadePopTarget = btn.dataset.fadeTarget || 'in';
+      syncFadePop();
+    });
+  }
+  if (dom.fadeCurveGrid) {
+    dom.fadeCurveGrid.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-curve]');
+      if (!btn) return;
+      const batch = !!(dom.fadeBatchChk && dom.fadeBatchChk.checked && state.selection.size > 1);
+      setFadeCurveSide(fadePopTarget, btn.dataset.curve, { announce: true, batch });
+    });
+  }
+  if (dom.fadeRatioRow) {
+    dom.fadeRatioRow.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-fade-preset]');
+      if (!btn) return;
+      const batch = !!(dom.fadeBatchChk && dom.fadeBatchChk.checked && state.selection.size > 1);
+      applyFadePreset(btn.dataset.fadePreset, { batch });
+    });
+  }
+  if (dom.fadePopClear) {
+    dom.fadePopClear.addEventListener('click', () => {
+      const batch = !!(dom.fadeBatchChk && dom.fadeBatchChk.checked && state.selection.size > 1);
+      clearQuickFade({ batch });
+    });
+  }
+  document.addEventListener('pointerdown', (e) => {
+    if (!dom.fadePop || dom.fadePop.classList.contains('hidden')) return;
+    if (dom.fadePop.contains(e.target) || (dom.chipFade && dom.chipFade.contains(e.target))) return;
+    toggleFadePop(false);
+  });
+  window.addEventListener('resize', () => {
+    if (dom.fadePop && !dom.fadePop.classList.contains('hidden')) positionFadePop();
+  });
+
+  if (window.__sb) {
+    Object.assign(window.__sb, {
+      ab: () => studioAbCtl,
+      openAbCompareFromSelection,
+      importMgr: () => studioImportMgr,
+      setFade: setCurrentFade,
+      cycleFade: cycleQuickFade,
+      clearFade: clearQuickFade,
+      clearFadeSide: clearQuickFadeSide,
+      fadeInToPlayhead,
+      fadeOutFromPlayhead,
+      setFadeCurveSide,
+      applyFadePreset,
+      toggleFadePop,
+      evalFadeCurve,
+      fadeShapeFromMidGain,
+      fadeSignature,
+      collectDragFiles,
+      applyFadeToBuffer,
+      fadeGainAt
+    });
+  }
+})();
+
+// ===========================================================================
+// 2.6.0 跳过开头静音 / 变调变速推子 / 多声道独听拆轨 / 低配性能设置与缓存工具接入
+// ===========================================================================
+async function clearCacheNow() {
+  const before = await sb.invoke('cache:size').catch(() => 0);
+  await sb.invoke('cache:clear');
+  channelSoloCache.clear();
+  fxDragCache.clear();
+  clipPathCache.clear();
+  for (const it of state.items) {
+    it.peaks = null;
+    it.peaksState = 'idle';
+    it._silencePeaksRef = null;
+    it._silenceOffset = 0;
+    it.playPath = it.path;
+  }
+  const bytes = await sb.invoke('cache:size').catch(() => 0);
+  if (dom.cacheSize) dom.cacheSize.textContent = fmtSize(bytes);
+  const freed = Math.max(0, (Number(before) || 0) - (Number(bytes) || 0));
+  toast(freed > 1024 ? `缓存已清空（释放 ${fmtSize(freed)}）` : '缓存已清空');
+  if (studioImportMgr && typeof studioImportMgr.refreshToolbox === 'function') studioImportMgr.refreshToolbox();
+  scheduleRender();
+  return { ok: true, freed };
+}
+
+function setOrbAlways(on) {
+  state.orbAlways = !!on;
+  try { localStorage.setItem('sbOrbAlwaysV1', state.orbAlways ? '1' : '0'); } catch { /* ignore */ }
+  if (dom.chkOrbAlways) dom.chkOrbAlways.checked = state.orbAlways;
+  if (studioImportMgr && typeof studioImportMgr.setAlwaysVisible === 'function') {
+    studioImportMgr.setAlwaysVisible(state.orbAlways);
+  }
+}
+
+function syncPerfUi() {
+  const p = state.perf || {};
+  if (dom.segLowSpecMode) {
+    for (const b of dom.segLowSpecMode.querySelectorAll('.seg-btn')) {
+      b.classList.toggle('active', b.dataset.v === (p.lowSpecMode || 'auto'));
+    }
+  }
+  if (dom.perfHwInfo) {
+    const hw = `${p.cpus || '?'} 核 · ${p.totalMemGB || '?'} GB RAM`;
+    const activeLabel = p.lowSpec ? tr('低配防卡顿：已启用') : tr('标准性能模式');
+    dom.perfHwInfo.textContent = `${hw} · ${activeLabel}`;
+  }
+  if (dom.chkAutoSpectral) dom.chkAutoSpectral.checked = !!p.autoSpectral;
+  if (dom.chkOrbAlways) dom.chkOrbAlways.checked = !!state.orbAlways;
+  if (studioImportMgr && typeof studioImportMgr.refreshToolbox === 'function') studioImportMgr.refreshToolbox();
+}
+
+async function updatePerfSetting(patch) {
+  const res = await sb.invoke('perf:set', patch || {}).catch(() => null);
+  if (res && res.ok) {
+    Object.assign(state.perf, res);
+    if (!state.perf.autoSpectral && studioSpectralCtl && typeof studioSpectralCtl.cancelIndex === 'function') {
+      studioSpectralCtl.cancelIndex();
+    }
+    syncPerfUi();
+  }
+  return { ...state.perf };
+}
+
+(function initStudio260Controls() {
+  if (dom.chipSkipSilence) {
+    dom.chipSkipSilence.addEventListener('click', () => toggleSkipSilence());
+  }
+  if (dom.chipPitch) {
+    dom.chipPitch.addEventListener('click', (e) => { e.stopPropagation(); togglePitchPop(); });
+    dom.chipPitch.addEventListener('contextmenu', (e) => { e.preventDefault(); setCurrentPitchSt(0, { announce: true }); });
+  }
+  if (dom.pitchSlider) {
+    let pitchBefore = null;
+    dom.pitchSlider.addEventListener('pointerdown', () => {
+      const it = state.byPath.get(state.currentPath);
+      pitchBefore = it ? clampPitchSt(it.pitchSt) : 0;
+    });
+    dom.pitchSlider.addEventListener('input', () => {
+      setCurrentPitchSt(Number(dom.pitchSlider.value), { undo: false, announce: false });
+    });
+    dom.pitchSlider.addEventListener('change', () => {
+      const it = state.byPath.get(state.currentPath);
+      const next = clampPitchSt(Number(dom.pitchSlider.value));
+      if (it && pitchBefore !== null && Math.abs(pitchBefore - next) >= 0.05) {
+        const prev = pitchBefore;
+        pushHistory({
+          kind: 'pitch',
+          label: next === 0 ? '重置变调' : `变调 ${fmtPitchBadge(next)}`,
+          undo: () => { it.pitchSt = prev; if (state.currentPath === it.path) { player.setPitchSt(prev); syncPitchChip(); } scheduleSave(); },
+          redo: () => { it.pitchSt = next; if (state.currentPath === it.path) { player.setPitchSt(next); syncPitchChip(); } scheduleSave(); }
+        });
+      }
+      pitchBefore = null;
+    });
+    dom.pitchSlider.addEventListener('dblclick', () => setCurrentPitchSt(0, { announce: true }));
+  }
+  if (dom.pitchPopReset) {
+    dom.pitchPopReset.addEventListener('click', () => setCurrentPitchSt(0, { announce: true }));
+  }
+  if (dom.pitchPresets) {
+    dom.pitchPresets.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-st]');
+      if (!btn) return;
+      setCurrentPitchSt(Number(btn.dataset.st), { announce: true });
+    });
+  }
+  document.addEventListener('pointerdown', (e) => {
+    if (!dom.pitchPop || dom.pitchPop.classList.contains('hidden')) return;
+    if (dom.pitchPop.contains(e.target) || (dom.chipPitch && dom.chipPitch.contains(e.target))) return;
+    togglePitchPop(false);
+  });
+  window.addEventListener('resize', () => {
+    if (dom.pitchPop && !dom.pitchPop.classList.contains('hidden')) positionPitchPop();
+  });
+
+  if (dom.btnChDragAll) {
+    dom.btnChDragAll.addEventListener('dragstart', (e) => {
+      const it = state.byPath.get(state.currentPath);
+      if (it) void dragAllSplitChannels(it, e);
+    });
+    dom.btnChDragAll.addEventListener('click', () => {
+      toast('按住此按钮直接拖入 DAW，即可一次性导入全部拆轨单声道 WAV');
+    });
+  }
+  if (dom.btnChExportAll) {
+    dom.btnChExportAll.addEventListener('click', () => {
+      const it = state.byPath.get(state.currentPath);
+      if (it) void exportAllSplitChannels(it);
+    });
+  }
+
+  if (dom.segLowSpecMode) {
+    dom.segLowSpecMode.addEventListener('click', async (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn || !btn.dataset.v) return;
+      const p = await updatePerfSetting({ lowSpecMode: btn.dataset.v });
+      toast(p.lowSpec ? '低配防卡顿保护已开启（降低后台并发并减少磁盘占用）' : '已切换为标准性能模式');
+    });
+  }
+  if (dom.chkAutoSpectral) {
+    dom.chkAutoSpectral.addEventListener('change', async () => {
+      const on = !!dom.chkAutoSpectral.checked;
+      await updatePerfSetting({ autoSpectral: on });
+      toast(on ? '后台静默听感学习：开' : '后台静默听感学习：关（已暂停后台扫描）');
+    });
+  }
+  if (dom.chkOrbAlways) {
+    dom.chkOrbAlways.addEventListener('change', () => {
+      const on = !!dom.chkOrbAlways.checked;
+      setOrbAlways(on);
+      toast(on ? '快捷悬浮球已开启常驻显示' : '快捷悬浮球已隐藏（导入时仍会自动出现）');
+    });
+  }
+
+  if (window.__sb) {
+    Object.assign(window.__sb, {
+      toggleSkipSilence,
+      getLeadingSilenceOffset,
+      setPitchSt: setCurrentPitchSt,
+      togglePitchPop,
+      setSoloChannel,
+      channelLayoutForItem,
+      ensureChannelMonoPath,
+      ensureProcessedDragFile,
+      ensureDragFile,
+      updatePerfSetting,
+      clearCacheNow,
+      setOrbAlways,
+      renderVarispeedBuffer,
+      detectLeadingSilenceFromPeaks
+    });
+  }
+})();
+
+// ===========================================================================
+// 2.5.0 五国多语种国际化引擎接入（默认英文 + 实时切换 + AI 联动 + 跨版本偏好）
+// ===========================================================================
+(function initStudio240I18n() {
+  const selLang = $('selLang');
+  const syncLangControl = (lang) => {
+    if (selLang && selLang.value !== lang) selLang.value = lang;
+    const genTrRow = $('genTranslateRow');
+    if (genTrRow) genTrRow.classList.toggle('hidden', lang === 'en-US');
+  };
+  if (selLang) {
+    selLang.addEventListener('change', () => {
+      const next = setLang(selLang.value);
+      syncLangControl(next);
+      const msgs = {
+        'en-US': 'Switched to English',
+        'zh-CN': '已切换为简体中文',
+        'zh-TW': '已切換為繁體中文',
+        'ja-JP': '日本語に切り替えました',
+        'ko-KR': '한국어로 전환되었습니다'
+      };
+      toast(msgs[next] || 'Language updated');
+    });
+  }
+  const refreshListHeaderI18n = () => {
+    if (!dom.listHeader) return;
+    for (const def of LIST_COL_DEFS) {
+      if (def.key === 'idx' || def.key === 'art') continue;
+      const cell = dom.listHeader.querySelector(`[data-col="${def.key}"]`);
+      if (!cell) continue;
+      const textEl = cell.querySelector('.col-text') || cell;
+      textEl.setAttribute('data-i18n-skip', '1');
+      textEl.textContent = tr(def.label);
+    }
+    updateHeaderCounts();
+  };
+  onLangChange((lang) => {
+    syncLangControl(lang);
+    try {
+      refreshListHeaderI18n();
+      updateWavePanelInner();
+      updateTitlebarStatus();
+      updateMissingBanner();
+      syncAdvFilterUi();
+      populateFilterUcsCats();
+      updateTransport();
+      renderSidebar();
+      renderAiPresets(true);
+      if (state.infoOpen) {
+        const cur = state.byPath.get(state.currentPath);
+        if (cur) renderInfoPanel(cur);
+      }
+      if (studioAbCtl?.refreshI18n) studioAbCtl.refreshI18n();
+      if (studioImportMgr?.refreshToolbox) studioImportMgr.refreshToolbox();
+      syncPerfUi();
+      syncSkipSilenceChip();
+      syncPitchChip();
+      const curCh = state.byPath.get(state.currentPath);
+      if (curCh) renderWaveChannelBar(curCh);
+      if (studioWorkflowCtl?.refreshUcs) studioWorkflowCtl.refreshUcs();
+      if (studioWorkflowCtl?.refreshSmarts) studioWorkflowCtl.refreshSmarts();
+      if (typeof xySyncCorners === 'function') xySyncCorners();
+      if (typeof xySyncPresetUI === 'function') xySyncPresetUI();
+      if (typeof xySyncReadout === 'function') xySyncReadout();
+      if (typeof xyRenderUserPresets === 'function') xyRenderUserPresets();
+      if (dom.xyMenu) applyDomI18n(dom.xyMenu);
+    } catch { /* ignore */ }
+    requestAnimationFrame(() => applyDomI18n(document.body));
+  });
+  void initI18n().then((lang) => {
+    syncLangControl(lang);
+    refreshListHeaderI18n();
+    renderAiPresets(true);
+    if (lang !== 'zh-CN') {
+      requestAnimationFrame(() => {
+        applyDomI18n(document.body);
+        if (typeof xySyncCorners === 'function') xySyncCorners();
+        if (typeof xySyncPresetUI === 'function') xySyncPresetUI();
+        if (typeof xySyncReadout === 'function') xySyncReadout();
+      });
+    }
+  });
+  if (window.__sb) {
+    Object.assign(window.__sb, {
+      setLang: (l) => setLang(l),
+      getLang: () => getLang(),
+      localizeErr
+    });
+  }
 })();

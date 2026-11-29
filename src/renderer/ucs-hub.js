@@ -14,8 +14,11 @@ import {
   formatUcsLabel,
   formatUcsExportName,
   suggestUcsForItem,
-  getUcsMeta
+  getUcsMeta,
+  ucsLocalPair
 } from './ucs-engine.js';
+
+import { getLang, tPair } from './i18n.js';
 
 const UCS_HUB_PREF_KEY = 'sbUcsHubPrefV1';
 
@@ -233,7 +236,8 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
       const badge = document.createElement('span');
       badge.className = 'uh-cat-badge' + (res.validCatId ? ' ok' : ' warn');
       badge.textContent = res.catId || 'MISC';
-      badge.title = res.entry ? `${res.entry.catZh || res.entry.cat} / ${res.entry.subZh || res.entry.sub}` : '非标准分类';
+      const lp = res.entry ? ucsLocalPair(res.entry) : null;
+      badge.title = res.entry ? `${lp.cat} / ${lp.sub}` : tPair('非标准分类', 'Non-standard category');
 
       itemEl.append(chk, playBtn, info, badge);
       frag.appendChild(itemEl);
@@ -315,10 +319,18 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
   $p('#ucsHubClose').addEventListener('click', close);
   scrim.addEventListener('click', close);
   for (const b of panel.querySelectorAll('[data-uh-tab]')) b.addEventListener('click', () => setTab(b.dataset.uhTab));
+  const UH_QUICK_BY_LANG = {
+    'en-US': { '所有的开门声和关门声': 'all door open and close sounds', '夜晚无人街道环境铺底': 'quiet night city street ambience bed', '所有城市爆炸与冲击音效': 'urban explosions and heavy impact sounds', '所有汽车引擎与开关车门声': 'car engine and vehicle door sounds' },
+    'zh-TW': { '所有的开门声和关门声': '所有的開門聲和關門聲', '夜晚无人街道环境铺底': '夜晚無人街道環境鋪底', '所有城市爆炸与冲击音效': '所有城市爆炸與衝擊音效', '所有汽车引擎与开关车门声': '所有汽車引擎與開關車門聲' },
+    'ja-JP': { '所有的开门声和关门声': 'すべてのドア開閉音', '夜晚无人街道环境铺底': '夜の静かな街の環境音', '所有城市爆炸与冲击音效': '爆発と衝撃の効果音すべて', '所有汽车引擎与开关车门声': '車のエンジンとドア開閉音すべて' },
+    'ko-KR': { '所有的开门声和关门声': '모든 문 여닫는 소리', '夜晚无人街道环境铺底': '조용한 밤거리 앰비언스', '所有城市爆炸与冲击音效': '모든 폭발 및 충격 효과음', '所有汽车引擎与开关车门声': '자동차 엔진 및 문 여닫는 소리' }
+  };
   $p('#uhQuickPills').addEventListener('click', (e) => {
     const b = e.target.closest('[data-q]');
     if (!b) return;
-    elPrompt.value = b.dataset.q;
+    const raw = b.dataset.q;
+    const locMap = UH_QUICK_BY_LANG[getLang()];
+    elPrompt.value = (locMap && locMap[raw]) || raw;
     void runGather();
   });
   elPrompt.addEventListener('keydown', (e) => {

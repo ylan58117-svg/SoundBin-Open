@@ -390,3 +390,240 @@ export function bufferPeakDb(buffer) {
   }
   return max > 0 ? 20 * Math.log10(max) : -Infinity;
 }
+
+
+// ---------------------------------------------------------------------------
+// 2.5.0 / 2.7.0 非破坏性快捷淡入淡出（独立曲线预设 + 连续弧度弯折，实时与离线共用）
+// ---------------------------------------------------------------------------
+const FADE_CURVE_BASE = 3.5;
+
+export function fadeCurveDefaultShape(curve) {
+  if (curve === 'linear' || curve === 'scurve') return 0;
+  if (curve === 'concave') return -0.6;
+  return 0.5;
+}
+
+function normalizeFadeCurveName(raw, fallback = 'convex') {
+  if (raw === 'linear' || raw === 'convex' || raw === 'concave' || raw === 'scurve' || raw === 'custom') return raw;
+  if (raw === 'smooth') return 'convex';
+  return fallback;
+}
+
+function clampFadeShape(v, curve) {
+  if (curve === 'scurve') return 0;
+  if (curve === 'linear') return 0;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fadeCurveDefaultShape(curve);
+  const clamped = Math.max(-1, Math.min(1, n));
+  return Math.round(clamped * 1000) / 1000;
+}
+
+export function evalFadeCurve(u, curve = 'convex', shape = 0.5) {
+  const x = Math.max(0, Math.min(1, Number(u) || 0));
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  if (curve === 'scurve') return 0.5 - 0.5 * Math.cos(x * Math.PI);
+  const s = curve === 'linear' ? 0 : clampFadeShape(shape, curve);
+  if (Math.abs(s) < 0.001) return x;
+  if (s > 0) return 1 - Math.pow(1 - x, Math.pow(FADE_CURVE_BASE, s));
+  return Math.pow(x, Math.pow(FADE_CURVE_BASE, -s));
+}
+
+/** 根据曲线中点 (u=0.5) 目标增益反算连续 shape ∈ [-1, 1]，用于画布 1:1 贴手拖拽弧度 */
+export function fadeShapeFromMidGain(midGain) {
+  const g = Math.max(0.088, Math.min(0.912, Number(midGain) || 0.5));
+  if (Math.abs(g - 0.5) < 0.025) return 0;
+  if (g > 0.5) {
+    const p = -Math.log2(1 - g);
+    const s = Math.log(Math.max(1, p)) / Math.log(FADE_CURVE_BASE);
+    return Math.round(Math.max(0, Math.min(1, s)) * 1000) / 1000;
+  }
+  const p = -Math.log2(g);
+  const s = -Math.log(Math.max(1, p)) / Math.log(FADE_CURVE_BASE);
+  return Math.round(Math.max(-1, Math.min(0, s)) * 1000) / 1000;
+}
+
+export function normalizeFade(fade) {
+  if (!fade || typeof fade !== 'object') return null;
+  const inSec = Math.max(0, Number(fade.inSec) || 0);
+  const outSec = Math.max(0, Number(fade.outSec) || 0);
+  if (inSec < 0.0005 && outSec < 0.0005) return null;
+  const legacyCurve = normalizeFadeCurveName(fade.curve, 'convex');
+  const inCurve = normalizeFadeCurveName(fade.inCurve, legacyCurve);
+  const outCurve = normalizeFadeCurveName(fade.outCurve, legacyCurve);
+  const inShape = clampFadeShape(fade.inShape != null ? fade.inShape : fade.shape, inCurve);
+  const outShape = clampFadeShape(fade.outShape != null ? fade.outShape : fade.shape, outCurve);
+  return {
+    inSec: Math.round(inSec * 10000) / 10000,
+    outSec: Math.round(outSec * 10000) / 10000,
+    inCurve,
+    outCurve,
+    inShape,
+    outShape,
+    curve: inCurve === 'linear' && outCurve === 'linear' ? 'linear' : 'smooth'
+  };
+}
+
+export function fadeSignature(fade) {
+  const f = normalizeFade(fade);
+  if (!f) return '';
+  return `${f.inSec},${f.outSec},${f.inCurve},${f.inShape},${f.outCurve},${f.outShape}`;
+}
+
+export function hasFade(fade) {
+  return !!(fade && ((Number(fade.inSec) || 0) >= 0.0005 || (Number(fade.outSec) || 0) >= 0.0005));
+}
+
+export function clampFadeToSpan(fade, spanSec) {
+  const f = normalizeFade(fade);
+  if (!f || !(spanSec > 0.001)) {
+    return { inSec: 0, outSec: 0, inCurve: 'convex', outCurve: 'convex', inShape: 0.5, outShape: 0.5, curve: 'smooth' };
+  }
+  let fi = Math.min(f.inSec, spanSec);
+  let fo = Math.min(f.outSec, spanSec);
+  const sum = fi + fo;
+  if (sum > spanSec) {
+    const k = spanSec / sum;
+    fi *= k;
+    fo *= k;
+  }
+  return {
+    inSec: fi,
+    outSec: fo,
+    inCurve: f.inCurve,
+    outCurve: f.outCurve,
+    inShape: f.inShape,
+    outShape: f.outShape,
+    curve: f.curve
+  };
+}
+
+export function fadeGainAt(t, winStart, winEnd, fade) {
+  if (!hasFade(fade) || !(winEnd > winStart + 0.001)) return 1;
+  const span = winEnd - winStart;
+  const f = clampFadeToSpan(fade, span);
+  const pos = t - winStart;
+  let g = 1;
+  if (f.inSec > 0 && pos < f.inSec) {
+    const u = Math.max(0, Math.min(1, pos / f.inSec));
+    g = Math.min(g, evalFadeCurve(u, f.inCurve, f.inShape));
+  }
+  const rem = winEnd - t;
+  if (f.outSec > 0 && rem < f.outSec) {
+    const u = Math.max(0, Math.min(1, rem / f.outSec));
+    g = Math.min(g, evalFadeCurve(u, f.outCurve, f.outShape));
+  }
+  return g;
+}
+
+export function sliceAudioBuffer(buffer, startSec, endSec) {
+  const sr = buffer.sampleRate;
+  const ch = Math.max(1, buffer.numberOfChannels);
+  const s0 = Math.max(0, Math.min(buffer.length, Math.floor(startSec * sr)));
+  const s1 = Math.max(s0 + 1, Math.min(buffer.length, Math.ceil(endSec * sr)));
+  const len = s1 - s0;
+  const out = new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: sr });
+  for (let c = 0; c < ch; c++) {
+    out.getChannelData(c).set(buffer.getChannelData(c).subarray(s0, s1));
+  }
+  return out;
+}
+
+export function applyFadeToBuffer(buffer, fade) {
+  if (!buffer || !hasFade(fade)) return buffer;
+  const sr = buffer.sampleRate;
+  const len = buffer.length;
+  const ch = buffer.numberOfChannels;
+  const f = clampFadeToSpan(fade, len / sr);
+  const inFrames = Math.min(len, Math.round(f.inSec * sr));
+  const outFrames = Math.min(len, Math.round(f.outSec * sr));
+  const out = new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: sr });
+  for (let c = 0; c < ch; c++) {
+    const dst = out.getChannelData(c);
+    dst.set(buffer.getChannelData(c));
+    if (inFrames > 1) {
+      for (let i = 0; i < inFrames; i++) {
+        dst[i] *= evalFadeCurve(i / inFrames, f.inCurve, f.inShape);
+      }
+    }
+    if (outFrames > 1) {
+      const start = len - outFrames;
+      for (let i = 0; i < outFrames; i++) {
+        dst[start + i] *= evalFadeCurve((outFrames - 1 - i) / outFrames, f.outCurve, f.outShape);
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 2.6.0 变调/变速 (Varispeed) + 跳过开头静音 + 多声道单轨提取内核
+// ---------------------------------------------------------------------------
+export function clampPitchSt(st) {
+  const n = Number(st);
+  if (!Number.isFinite(n)) return 0;
+  const r = Math.round(Math.max(-12, Math.min(12, n)) * 10) / 10;
+  return Math.abs(r) < 0.05 ? 0 : r;
+}
+
+export function hasPitch(st) {
+  return Math.abs(clampPitchSt(st)) >= 0.05;
+}
+
+export function varispeedRate(st) {
+  const s = clampPitchSt(st);
+  return s === 0 ? 1 : Math.pow(2, s / 12);
+}
+
+/** 用 OfflineAudioContext 原生高阶重采样器烘焙磁带式变调/变速（保留全部声道）。 */
+export async function renderVarispeedBuffer(buffer, pitchSt) {
+  const rate = varispeedRate(pitchSt);
+  if (!buffer || Math.abs(rate - 1) < 1e-4) return buffer;
+  const ch = Math.max(1, buffer.numberOfChannels);
+  const sr = buffer.sampleRate;
+  const outLen = Math.max(1, Math.min(sr * 600, Math.round(buffer.length / rate)));
+  const off = new OfflineAudioContext(ch, outLen, sr);
+  const src = off.createBufferSource();
+  src.buffer = buffer;
+  src.playbackRate.value = rate;
+  src.connect(off.destination);
+  src.start(0);
+  return await off.startRendering();
+}
+
+/** 从解码后的多声道 AudioBuffer 提取单声道（用于 FLAC/OGG/M4A 等非 PCM 兜底拆轨）。 */
+export function extractChannelFromBuffer(buffer, chIndex) {
+  if (!buffer) return null;
+  const idx = Math.floor(Number(chIndex));
+  if (idx < 0 || idx >= buffer.numberOfChannels) return null;
+  const out = new AudioBuffer({ numberOfChannels: 1, length: buffer.length, sampleRate: buffer.sampleRate });
+  out.getChannelData(0).set(buffer.getChannelData(idx));
+  return out;
+}
+
+/** 基于已有波形峰值包络秒算开头静音时长（约 -48 dBFS，留 6ms 前置保护避免削掉起音）。 */
+export function detectLeadingSilenceFromPeaks(peaks, duration, thresholdAmp = 0.004) {
+  if (!peaks || !peaks.data || !peaks.bins) return 0;
+  const ch = Math.max(1, peaks.channels || 1);
+  const bps = peaks.binsPerSecond || 320;
+  const data = peaks.data;
+  const bins = peaks.bins;
+  const thr = Math.max(1, Math.round(thresholdAmp * 32767));
+  let hit = -1;
+  for (let b = 0; b < bins; b++) {
+    const base = b * ch * 2;
+    let peak = 0;
+    for (let c = 0; c < ch; c++) {
+      const lo = Math.abs(data[base + c * 2] || 0);
+      const hi = Math.abs(data[base + c * 2 + 1] || 0);
+      if (lo > peak) peak = lo;
+      if (hi > peak) peak = hi;
+    }
+    if (peak >= thr) { hit = b; break; }
+  }
+  if (hit <= 0) return 0;
+  const sec = Math.max(0, (hit / bps) - 0.006);
+  const dur = Number(duration) || (bins / bps);
+  if (sec < 0.025 || (dur > 0 && sec >= dur - 0.05)) return 0;
+  return Math.round(sec * 1000) / 1000;
+}

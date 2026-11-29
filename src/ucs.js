@@ -8,6 +8,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { mTr, mainErr } = require('./locales/main-i18n');
 
 const BUILTIN_PATH = path.join(__dirname, 'assets', 'ucs-v8.2.1.json');
 
@@ -50,7 +51,16 @@ function normalizeEntries(arr) {
       syn: String(r.syn || r.Synonyms || r['Synonyms - Comma Separated'] || '').trim(),
       catZh: String(r.catZh || r.Category_zh || '').trim(),
       subZh: String(r.subZh || r.SubCategory_zh || '').trim(),
-      synZh: String(r.synZh || r.Synonyms_zh || '').trim()
+      synZh: String(r.synZh || r.Synonyms_zh || '').trim(),
+      catTw: String(r.catTw || r.Category_tw || '').trim(),
+      subTw: String(r.subTw || r.SubCategory_tw || '').trim(),
+      synTw: String(r.synTw || r.Synonyms_tw || '').trim(),
+      catJa: String(r.catJa || r.Category_ja || '').trim(),
+      subJa: String(r.subJa || r.SubCategory_ja || '').trim(),
+      synJa: String(r.synJa || r.Synonyms_ja || '').trim(),
+      catKo: String(r.catKo || r.Category_kr || '').trim(),
+      subKo: String(r.subKo || r.SubCategory_kr || '').trim(),
+      synKo: String(r.synKo || r.Synonyms_kr || '').trim()
     });
   }
   return out;
@@ -65,7 +75,7 @@ function loadTable(userDataDir) {
       const entries = normalizeEntries(raw.entries || raw);
       if (entries.length) {
         cachedCustomPath = customFile;
-        cachedTable = { version: raw.version || 'custom', source: raw.source || '自定义 UCS 表', custom: true, count: entries.length, entries };
+        cachedTable = { version: raw.version || 'custom', source: raw.source || mTr('ucs.customSource'), custom: true, count: entries.length, entries };
         return cachedTable;
       }
     } catch { /* fallback to builtin */ }
@@ -73,7 +83,7 @@ function loadTable(userDataDir) {
   const raw = JSON.parse(fs.readFileSync(BUILTIN_PATH, 'utf8'));
   const entries = normalizeEntries(raw.entries);
   cachedCustomPath = customFile;
-  cachedTable = { version: raw.version || '8.2.1', source: raw.source || 'UCS v8.2.1 官方中英双语表', custom: false, count: entries.length, entries };
+  cachedTable = { version: raw.version || '8.2.1', source: raw.source || mTr('ucs.officialSource'), custom: false, count: entries.length, entries };
   return cachedTable;
 }
 
@@ -98,9 +108,9 @@ function importCustomTable(srcFile, userDataDir) {
     }
     entries = normalizeEntries(rows);
   } else {
-    return { ok: false, error: '仅支持导入 .json 或 .csv 格式的 UCS 分类表' };
+    return mainErr('ERR_UCS_EXT');
   }
-  if (!entries.length) return { ok: false, error: '未解析到有效的 CatID 条目' };
+  if (!entries.length) return mainErr('ERR_UCS_EMPTY');
   const dest = path.join(userDataDir, 'ucs-custom.json');
   const doc = { version: 'custom', source: path.basename(srcFile), count: entries.length, entries };
   fs.mkdirSync(userDataDir, { recursive: true });

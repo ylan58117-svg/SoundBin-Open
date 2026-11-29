@@ -4,6 +4,8 @@
    ucs-engine.js — Official UCS v8.2.1 Bilingual Lookup, Validator & Naming Engine
    ========================================================================== */
 
+import { getLang } from './i18n.js';
+
 let ucsMeta = { version: '8.2.1', source: 'UCS v8.2.1', custom: false, count: 0 };
 let ucsEntries = [];
 const byId = new Map();
@@ -34,7 +36,7 @@ export function loadUcsData(table) {
     }
     const idLo = e.id.toLowerCase();
     const catLo = `${e.cat} ${e.sub} ${e.short}`.toLowerCase();
-    const zhLo = `${e.catZh} ${e.subZh} ${e.synZh}`.toLowerCase();
+    const zhLo = `${e.catZh || ''} ${e.subZh || ''} ${e.synZh || ''} ${e.catTw || ''} ${e.subTw || ''} ${e.synTw || ''} ${e.catJa || ''} ${e.subJa || ''} ${e.synJa || ''} ${e.catKo || ''} ${e.subKo || ''} ${e.synKo || ''}`.toLowerCase();
     const synLo = `${e.syn} ${e.exp}`.toLowerCase();
     searchIndex.push({ e, idLo, catLo, zhLo, synLo, full: `${idLo} ${catLo} ${zhLo} ${synLo}` });
   }
@@ -58,11 +60,23 @@ export function getUcsEntry(catId) {
 }
 export function isValidCatId(catId) { return !!getUcsEntry(catId); }
 
+export function ucsLocalPair(e, lang = getLang()) {
+  if (!e) return { cat: '', sub: '' };
+  if (lang === 'zh-CN') return { cat: e.catZh || e.cat, sub: e.subZh || e.sub };
+  if (lang === 'zh-TW') return { cat: e.catTw || e.catZh || e.cat, sub: e.subTw || e.subZh || e.sub };
+  if (lang === 'ja-JP') return { cat: e.catJa || e.cat, sub: e.subJa || e.sub };
+  if (lang === 'ko-KR') return { cat: e.catKo || e.cat, sub: e.subKo || e.sub };
+  return { cat: e.cat, sub: e.sub };
+}
+
 export function formatUcsLabel(e) {
   if (!e) return '';
-  const zh = [e.catZh, e.subZh].filter(Boolean).join('/');
+  const lang = getLang();
   const en = [e.cat, e.sub].filter(Boolean).join(' · ');
-  return zh ? `${e.id} · ${zh} (${en})` : `${e.id} · ${en}`;
+  if (lang === 'en-US') return `${e.id} · ${en}`;
+  const lp = ucsLocalPair(e, lang);
+  const loc = [lp.cat, lp.sub].filter(Boolean).join('/');
+  return loc && loc !== `${e.cat}/${e.sub}` ? `${e.id} · ${loc} (${en})` : `${e.id} · ${en}`;
 }
 
 export function searchUcs(query, limit = 24) {

@@ -1,54 +1,115 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en-US">
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: snd:;" />
 <style>
-  html, body {
-    margin: 0; padding: 0; width: 100%; height: 100%;
-    overflow: hidden; background: transparent; user-select: none;
-    font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; user-select: none; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
   .bar {
-    box-sizing: border-box;
-    width: 100%; height: 100%;
-    display: flex; align-items: center; justify-content: center; gap: 8px;
+    box-sizing: border-box; width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center; gap: 7px;
     border: 1px solid rgba(78, 163, 255, 0.58);
-    border-top: 0;
-    border-radius: 0 0 12px 12px;
     background: linear-gradient(180deg, rgba(16, 22, 34, 0.96), rgba(11, 16, 26, 0.98));
-    color: #e6eef8;
-    font-size: 12px; font-weight: 600; letter-spacing: 0.25px;
-    cursor: pointer;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48);
-    transition: background .14s, border-color .14s;
+    color: #e6eef8; font-size: 12px; font-weight: 600; letter-spacing: 0.2px;
+    cursor: grab; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48); transition: background .14s, border-color .14s;
   }
-  .bar:hover {
-    background: linear-gradient(180deg, rgba(28, 42, 68, 0.98), rgba(16, 25, 42, 0.99));
-    border-color: #60b8ff;
-  }
-  .ico { width: 18px; height: 18px; border-radius: 5px; display: block; flex: 0 0 auto; }
-  .dot { width: 6px; height: 6px; border-radius: 50%; background: #34d399; box-shadow: 0 0 8px rgba(52, 211, 153, 0.85); }
-  .hint { color: #67b6ff; font-size: 11px; font-weight: 600; }
+  .bar.dragging { cursor: grabbing; border-color: #34d399; background: linear-gradient(180deg, rgba(20, 44, 62, 0.98), rgba(12, 24, 38, 0.99)); }
+  .bar:hover { background: linear-gradient(180deg, rgba(28, 42, 68, 0.98), rgba(16, 25, 42, 0.99)); border-color: #60b8ff; }
+  .bar.edge-top { border-top: 0; border-radius: 0 0 12px 12px; }
+  .bar.edge-bottom { border-bottom: 0; border-radius: 12px 12px 0 0; }
+  .bar.edge-left { flex-direction: column; border-left: 0; border-radius: 0 12px 12px 0; padding: 6px 0; gap: 6px; }
+  .bar.edge-right { flex-direction: column; border-right: 0; border-radius: 12px 0 0 12px; padding: 6px 0; gap: 6px; }
+  .bar.edge-left .brand, .bar.edge-right .brand { writing-mode: vertical-rl; text-orientation: mixed; font-size: 11px; letter-spacing: 0.6px; }
+  .bar.edge-left .hint, .bar.edge-right .hint { font-size: 12px; line-height: 1; }
+  .ico { width: 17px; height: 17px; border-radius: 5px; display: block; flex: 0 0 auto; pointer-events: none; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: #34d399; box-shadow: 0 0 8px rgba(52, 211, 153, 0.85); pointer-events: none; }
+  .hint { color: #67b6ff; font-size: 11px; font-weight: 600; pointer-events: none; }
+  .brand { pointer-events: none; }
 </style>
 </head>
 <body>
-  <button type="button" class="bar" id="pullBtn" title="点击拉下 SoundBin 悬浮窗 (Ctrl+Alt+C)">
+  <button type="button" class="bar edge-top" id="pullBtn">
     <img class="ico" id="barIco" src="../assets/icons/tech-blue--standard.png" alt="" />
     <span class="dot"></span>
-    <span>SoundBin</span>
-    <span class="hint">▾ 展开</span>
+    <span class="brand">SoundBin</span>
+    <span class="hint" id="barHint">▾ Expand</span>
   </button>
   <script>
     const btn = document.getElementById('pullBtn');
     const ico = document.getElementById('barIco');
-    btn.addEventListener('click', () => {
-      if (window.sb) window.sb.invoke('window:curtain-toggle').catch(() => {});
+    const hint = document.getElementById('barHint');
+    const I18N = {
+      'en-US': { expand: 'Expand', tip: 'Drag to snap to any screen edge · Click to expand (Ctrl+Alt+C)' },
+      'zh-CN': { expand: '展开', tip: '拖动可吸附至屏幕上下左右边缘 · 点击展开 (Ctrl+Alt+C)' },
+      'zh-TW': { expand: '展開', tip: '拖曳可吸附至螢幕上下左右邊緣 · 點擊展開 (Ctrl+Alt+C)' },
+      'ja-JP': { expand: '展開', tip: 'ドラッグで画面の上下左右にスナップ · クリックで展開 (Ctrl+Alt+C)' },
+      'ko-KR': { expand: '펼치기', tip: '드래그하여 화면 상하좌우 가장자리에 스냅 · 클릭하여 펼치기 (Ctrl+Alt+C)' }
+    };
+    const ARROWS = { top: '▾', bottom: '▴', left: '▸', right: '◂' };
+    let curLang = 'en-US';
+    let curEdge = 'top';
+    function renderBar() {
+      const pack = I18N[curLang] || I18N['en-US'];
+      document.documentElement.lang = curLang;
+      btn.classList.remove('edge-top', 'edge-bottom', 'edge-left', 'edge-right');
+      btn.classList.add('edge-' + curEdge);
+      btn.title = pack.tip;
+      const arrow = ARROWS[curEdge] || '▾';
+      hint.textContent = (curEdge === 'left' || curEdge === 'right') ? arrow : (arrow + ' ' + pack.expand);
+    }
+    function applyLang(lang) {
+      const s = String(lang || 'en-US');
+      curLang = I18N[s] ? s : (s.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en-US');
+      renderBar();
+    }
+    function applyEdge(edge) {
+      if (ARROWS[edge]) { curEdge = edge; renderBar(); }
+    }
+    let down = false, dragging = false, sx = 0, sy = 0, raf = 0;
+    btn.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !window.sb) return;
+      down = true; dragging = false; sx = e.screenX; sy = e.screenY;
+      try { btn.setPointerCapture(e.pointerId); } catch {}
+      window.sb.invoke('window:curtain-bar-drag-start').catch(() => {});
     });
+    btn.addEventListener('pointermove', (e) => {
+      if (!down || !window.sb) return;
+      if (!dragging && Math.hypot(e.screenX - sx, e.screenY - sy) >= 5) {
+        dragging = true;
+        btn.classList.add('dragging');
+      }
+      if (dragging && !raf) {
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          if (down && dragging) window.sb.invoke('window:curtain-bar-drag-move').catch(() => {});
+        });
+      }
+    });
+    const finish = (e) => {
+      if (!down) return;
+      down = false;
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      try { if (e && e.pointerId != null) btn.releasePointerCapture(e.pointerId); } catch {}
+      btn.classList.remove('dragging');
+      if (!window.sb) return;
+      if (dragging) {
+        dragging = false;
+        window.sb.invoke('window:curtain-bar-drag-end').then((r) => {
+          if (r && r.edge) applyEdge(r.edge);
+        }).catch(() => {});
+      } else {
+        window.sb.invoke('window:curtain-toggle').catch(() => {});
+      }
+    };
+    btn.addEventListener('pointerup', finish);
+    btn.addEventListener('pointercancel', finish);
+    renderBar();
     if (window.sb) {
-      window.sb.invoke('window:get-icon').then((r) => {
-        if (r && r.skin) ico.src = `../assets/icons/${r.skin}.png`;
-      }).catch(() => {});
+      window.sb.invoke('window:get-icon').then((r) => { if (r && r.skin) ico.src = `../assets/icons/${r.skin}.png`; }).catch(() => {});
+      window.sb.invoke('app:get-lang').then((r) => { if (r && r.lang) applyLang(r.lang); }).catch(() => {});
+      window.sb.invoke('window:curtain-state').then((r) => { if (r && r.edge) applyEdge(r.edge); }).catch(() => {});
+      window.sb.on('app:lang-changed', (p) => applyLang(typeof p === 'string' ? p : p?.lang));
+      window.sb.on('curtain:mode', (m) => { if (m && m.edge) applyEdge(m.edge); });
     }
   </script>
 </body>

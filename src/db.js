@@ -500,6 +500,40 @@ function createLibraryDb(getUserDataDir) {
     return out;
   }
 
+  function relinkSpectralPaths(pairs) {
+    if (!Array.isArray(pairs) || !pairs.length) return 0;
+    const d = open();
+    const sel = d.prepare('SELECT algo_ver, mtime, duration, vec, centroid, rolloff, flatness, transient, updated_at FROM spectral_features WHERE path = ?');
+    const ins = d.prepare(`
+      INSERT INTO spectral_features (path, algo_ver, mtime, duration, vec, centroid, rolloff, flatness, transient, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(path) DO UPDATE SET
+        algo_ver=excluded.algo_ver, mtime=excluded.mtime, duration=excluded.duration,
+        vec=excluded.vec, centroid=excluded.centroid, rolloff=excluded.rolloff,
+        flatness=excluded.flatness, transient=excluded.transient, updated_at=excluded.updated_at
+    `);
+    const del = d.prepare('DELETE FROM spectral_features WHERE path = ?');
+    let moved = 0;
+    d.exec('BEGIN');
+    try {
+      for (const pair of pairs) {
+        const oldP = pair && pair.oldPath ? String(pair.oldPath) : '';
+        const newP = pair && pair.newPath ? String(pair.newPath) : '';
+        if (!oldP || !newP || oldP === newP) continue;
+        const row = sel.get(oldP);
+        if (!row) continue;
+        ins.run(newP, row.algo_ver, row.mtime, row.duration, row.vec, row.centroid, row.rolloff, row.flatness, row.transient, Date.now());
+        del.run(oldP);
+        moved++;
+      }
+      d.exec('COMMIT');
+    } catch (e) {
+      d.exec('ROLLBACK');
+      throw e;
+    }
+    return moved;
+  }
+
   function close() {
     if (db) {
       try { db.exec('PRAGMA wal_checkpoint(PASSIVE);'); db.close(); } catch { /* ignore */ }
@@ -511,7 +545,7 @@ function createLibraryDb(getUserDataDir) {
     open, migrateFromLegacyJsonIfNeeded, loadRawJson, saveDelta, saveFullFromJson,
     ftsSearch, stats, vacuum, exportJsonBackup, close,
     saveSpectralBatch, getSpectral, getSpectralPathSet, spectralStats,
-    searchSpectralSimilar, matchSpectralProfile
+    searchSpectralSimilar, matchSpectralProfile, relinkSpectralPaths
   };
 }
 

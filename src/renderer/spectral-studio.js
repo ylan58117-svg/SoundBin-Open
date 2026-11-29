@@ -142,7 +142,7 @@ function miniSpecBarsHtml(bands, maxH = 18) {
   return `<svg class="spec-mini-bars" viewBox="0 0 64 ${maxH}" width="64" height="${maxH}" aria-hidden="true">${bars}</svg>`;
 }
 
-export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, openAiWithSpectral, fmtDur, fmtTC, toast }) {
+export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, openAiWithSpectral, fmtDur, fmtTC, toast, canAutoIndex, getBatchLimit }) {
   let mode = 'spectral';
   let targetPath = null;
   let indexing = false;
@@ -186,15 +186,22 @@ export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, op
   }
 
   let idleTimer = 0;
-  function scheduleIdleIndex(paths, delayMs = 2200) {
+  function cancelIndex() {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; }
+    indexing = false;
+    try { sb.invoke('spectral:index-cancel'); } catch { /* ignore */ }
+  }
+  function scheduleIdleIndex(paths, delayMs = 4500) {
     if (idleTimer) clearTimeout(idleTimer);
+    if (typeof canAutoIndex === 'function' && !canAutoIndex()) return;
     idleTimer = setTimeout(() => {
       idleTimer = 0;
       if (indexing) return;
+      if (typeof canAutoIndex === 'function' && !canAutoIndex()) return;
       const list = Array.isArray(paths) && paths.length ? paths : state.items.map((x) => x.path);
       if (!list.length) return;
-      // 每次静默分析最多 600 条，避免影响超大库试听体验
-      void startIndex(list.slice(0, 600), '后台静默', { silent: true });
+      const lim = typeof getBatchLimit === 'function' ? Math.max(50, Number(getBatchLimit()) || 600) : 600;
+      void startIndex(list.slice(0, lim), '后台静默', { silent: true });
     }, delayMs);
   }
 
@@ -316,5 +323,5 @@ export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, op
     body.appendChild(wrap);
   }
 
-  return { render, startIndex, scheduleIdleIndex, ensureBrowserSpectral, clearTarget: () => { targetPath = null; } };
+  return { render, startIndex, scheduleIdleIndex, cancelIndex, isIndexing: () => indexing, ensureBrowserSpectral, clearTarget: () => { targetPath = null; } };
 }

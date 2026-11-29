@@ -262,10 +262,17 @@ export function invalidateDoc(it) {
 // 查询解析
 // ---------------------------------------------------------------------------
 // 2.1.10 修复中文否定词跨分句误判（如「夜晚无人街道所能铺底的环境」把「无」错挂到「环境氛围」上）
-const NEG_STRONG = ['不要', '不能', '没有', '不用', '无需', '避免', '去掉', '减去', '别带', '别要', '不含', '不要带'];
-const NEG_FIXED_COMPOUNDS = /无人|无声|无杂音|无线|无缝|无限|无损|不错|不少|不小/g;
+import { getLang, LANG_META } from './i18n.js';
+
+function aiLangName(lang) {
+  const code = lang || getLang();
+  return (LANG_META[code] && LANG_META[code].llmName) || 'English';
+}
+
+const NEG_STRONG = ['不要', '不能', '没有', '沒有', '不用', '无需', '無需', '避免', '去掉', '减去', '别带', '別帶', '别要', '不含', '不要带', 'なし', '無し', '除く', '抜き', '없이', '제외', '빼고', '없는'];
+const NEG_FIXED_COMPOUNDS = /无人|無人|无声|無聲|无杂音|无线|无缝|无限|无损|不错|不少|不小/g;
 function isNegated(q, at) {
-  const from = Math.max(0, at - 6);
+  const from = Math.max(0, at - 14);
   let before = q.slice(from, at);
   // 遇到分句/修饰边界立刻截断，不跨句传染
   const cut = Math.max(
@@ -276,15 +283,16 @@ function isNegated(q, at) {
   );
   if (cut >= 0) before = before.slice(cut + 1);
   if (!before.trim()) return false;
-  // 若「无/不」处于紧邻 1 字内（如「无人」里的「人」），正常识别否定；
-  // 若已隔开固定词组（如「无人街道」里的「街道」），剥离固定词组里的「无/不」避免误伤
   const tail2 = before.slice(-2);
-  if (/^(不要|不能|没有|不用|无需|避免|去掉|减去|不含)$/.test(tail2) || /(别|无|不)$/.test(before)) {
+  if (/^(不要|不能|没有|沒有|不用|无需|無需|避免|去掉|减去|不含)$/.test(tail2) || /(别|別|无|無|不)$/.test(before)) {
     return true;
   }
   const cleaned = before.replace(NEG_FIXED_COMPOUNDS, '');
   if (NEG_STRONG.some((n) => cleaned.includes(n))) return true;
-  if (cleaned.length <= 3 && /(?:^|[^a-z])(no|without|not)\s*$/i.test(cleaned)) return true;
+  if (/(?:^|[^a-z])(no|without|avoid|exclude|excluding|not|minus)\s*$/i.test(cleaned)) return true;
+  // Japanese/Korean post-position negation right after the keyword (e.g. "音楽なし" / "음악 없이")
+  const after = q.slice(at, Math.min(q.length, at + 16));
+  if (/^[^\s,，。;；]{1,10}\s*(?:なし|無し|抜き|不要|除く|없이|제외|빼고|없는)/.test(after)) return true;
   return false;
 }
 
@@ -513,14 +521,16 @@ export function candidateRows(results, max = 60, spectralMap = null) {
 export function buildAgentMessages(query, rows, opts = {}) {
   const target = opts.target ? `\n当前选中的素材：${opts.target}` : '';
   const ucsHint = Array.isArray(opts.ucsCatIds) && opts.ucsCatIds.length ? `\n匹配到的官方 UCS v8.2.1 分类：${opts.ucsCatIds.join(', ')}` : '';
+  const outLang = aiLangName(opts.lang);
   const system = [
-    '你是影视/游戏声音设计的素材检索助手。',
-    '用户给出一段中文需求，和一个候选素材数组。你只能从候选里挑，不许编造候选之外的条目。',
-    '判断时要综合考虑：声音主体、材质、动作方式、UCS 官方分类、频谱声学特征（明暗/瞬态/噪声质感）、空间混响与情绪。',
-    '如果用户明确说"不要/避免"某个特征，就不要推带这个特征的素材。',
-    '只输出 JSON，不要解释、不要代码块，格式：',
-    '{"picks":[{"id":"候选里第 0 个字段的完整路径","score":0-100,"reason":"一句中文理由"}],"note":"可选，一句话总结"}',
-    '按符合度从高到低排序，最多 12 条；没有合适的就返回空数组。'
+    'You are a film/game sound design SFX library search assistant.',
+    'The user provides a query in any language and an array of candidate assets. Pick ONLY from candidates; never invent items.',
+    'Evaluate subject, material, action, official UCS category, spectral timbre/envelope, space/reverb, and mood.',
+    'Strictly exclude candidates matching anything the user asked to avoid/exclude.',
+    `Write every "reason" and "note" concisely in ${outLang}.`,
+    'Output strict JSON only (no markdown fences, no commentary):',
+    `{"picks":[{"id":"exact full path from index 0","score":0-100,"reason":"concise reason in ${outLang}"}],"note":"optional one-sentence summary in ${outLang}"}`,
+    'Sort descending by relevance, max 12 picks; return {"picks":[]} if none match.'
   ].join('\n');
 
   const legend = '字段顺序：[id, 名称, UCS分类, 描述, 时长秒, 采样率, 声道, 命中依据与FFT声学特征]';
@@ -605,18 +615,19 @@ export function buildExpandMessages(query, ucsHints = [], libCatalog = []) {
     ? '\n用户当前素材库真实目录清单（请判断最可能藏着目标声音的目录，填入 targetLibs，写原始目录名）：\n' +
       libCatalog.slice(0, 60).map((c) => `- ${c.name} (${c.count}条)`).join('\n')
     : '';
+  const outLang = aiLangName();
   const system = [
-    '你是专业声音素材库的智能检索路由与拆词专家（支持 UCS v8.2.1 标准、真实目录选库与声学频谱画像）。',
-    '用户用中文描述他要的声音，你要：',
-    '1) targetLibs：从「用户当前素材库真实目录清单」里选出最可能包含目标声音的 1~8 个目录名（必须原样照抄目录名；若没有提供清单或都不相关可留空）。',
-    '2) terms：按声音主体/材质/动作/空间/时间拆出能直接命中中英文文件名的**单个词或短词**（例：door、open、creak、latch、handle、门、开门、night、street、city、ambience、roomtone、夜晚、街道、环境）。',
-    '3) keywords：最核心的 6~16 个强相关单词（英文单词优先，兼顾中文核心词如 门、夜、街、环境，绝不写「声音」「音效」等空词）。',
-    '4) where：可能出现的大类范围词（如 ambience、city、exterior、interior、household、door、vehicle）。',
-    '5) avoid：用户明确要求排除的特征词。',
-    '6) ucsCatIds：最多 6 个最匹配的官方 UCS v8.2.1 CatID（如 AMBUrbn、AMBNght、DOORWood、DOORMetl）。',
-    '7) acoustic：{brightness:"dark|mid|bright|any", texture:"noisy|tonal|any", envelope:"transient|sustained|any"}。',
-    '只输出 JSON，不要解释、不要代码块：',
-    '{"targetLibs":["..."],"terms":["..."],"avoid":["..."],"where":["..."],"keywords":["..."],"ucsCatIds":["..."],"acoustic":{"brightness":"any","texture":"any","envelope":"any"},"note":"一句话说明去哪些库找什么声音"}'
+    'You are an expert SFX library routing and query-expansion assistant (UCS v8.2.1 + folder routing + acoustic profile).',
+    'The user describes a desired sound in any language. Return:',
+    '1) targetLibs: 1-8 exact folder names from the provided catalog most likely to contain the sound (copy verbatim; empty if none).',
+    '2) terms: single/short search tokens matching English/UCS AND user-language filenames (English SFX terms first, plus native equivalents).',
+    '3) keywords: 6-16 high-signal core words (English prioritized, no filler words like "sound"/"sfx").',
+    '4) where: broad category terms (ambience, city, exterior, interior, door, vehicle, etc.).',
+    '5) avoid: excluded traits/keywords.',
+    '6) ucsCatIds: up to 6 matching official UCS v8.2.1 CatIDs (e.g., AMBUrbn, AMBNght, DOORWood).',
+    '7) acoustic: {brightness:"dark|mid|bright|any", texture:"noisy|tonal|any", envelope:"transient|sustained|any"}.',
+    `Write "note" concisely in ${outLang}. Output strict JSON only:`,
+    `{"targetLibs":["..."],"terms":["..."],"avoid":["..."],"where":["..."],"keywords":["..."],"ucsCatIds":["..."],"acoustic":{"brightness":"any","texture":"any","envelope":"any"},"note":"one-line summary in ${outLang}"}`
   ].join('\n');
   return [
     { role: 'system', content: system },
@@ -691,17 +702,14 @@ export function parseUcsClassifyReply(text) {
  * 要求模型先说清画面里会出现什么声音，再给能在英文命名素材库里匹配的词。
  */
 export function buildImageMessages(query, dataUrl) {
+  const outLang = aiLangName();
   const system = [
-    '你是影视/游戏的声音设计助手。用户给你一张参考图（可能还附带一句要求），你要判断这个画面里会出现什么声音。',
-    '分三层想：① 环境层（空间、天气、远近、混响感、房间大小）；② 实体层（画面里能看到的物体、材质、动作，会发出什么拟音）；③ 细节层（画面看不到但该场景里很可能有的小声音，比如远处车流、钟表、风扇、窗帘）。',
-    '然后把这些声音换成能在这类素材库里匹配的检索词。素材库以英文命名为主（例：AMB_Forest Birds Loop）、也混有中文分类。',
-    '要求：',
-    '1) sounds 写 4~8 条「可能会出现的声音」，每条 6~14 个汉字，具体到材质/动作/距离，不要写「环境音」这种空话。',
-    '2) terms 写 12~30 个检索词，每条 1~3 个单词，中英都要（英文优先），覆盖上面的三层。',
-    '3) 如果用户文字里说了「不要/避免」，那类词放进 avoid。',
-    '4) 画面明显很安静（室内、清晨、自然）时，note 里写明偏安静，并避免爆炸/枪声/尖叫这类。',
-    '只输出 JSON，不要解释、不要代码块：',
-    '{"scene":"一句话说清这是什么场景","sounds":["..."],"terms":["..."],"avoid":["..."],"note":"一句话说明要找什么"}'
+    'You are a film/game sound design assistant analyzing a reference image (plus optional user request) to determine matching sound effects.',
+    'Think in 3 layers: (1) Ambience/space/weather; (2) Visible objects/materials/actions/foley; (3) Plausible off-screen subtle details.',
+    `Write "scene", "sounds" (4-8 concrete sound items), and "note" in ${outLang}.`,
+    'Write "terms" (12-30 search tokens) prioritizing English SFX/UCS words plus user-language equivalents.',
+    'Put any excluded traits into "avoid". Output strict JSON only:',
+    `{"scene":"one-line scene description in ${outLang}","sounds":["..."],"terms":["..."],"avoid":["..."],"note":"one-line search plan in ${outLang}"}`
   ].join('\n');
   const ask = String(query || '').trim();
   const user = [
@@ -763,15 +771,14 @@ export function buildScanMessages(query, items, opts = {}) {
   const pool = Array.isArray(items) ? items : [];
   const slice = pool.slice(start, start + count);
   const rows = slice.map((it, i) => scanRow(it, i));
+  const outLang = aiLangName(opts.lang);
   const system = [
-    '你是影视/游戏声音设计的素材检索助手。',
-    '用户给出一段需求，和素材库里连续的一段素材名单。你只能从这段名单里挑，不许编造。',
-    '判断要考虑：声音主体、材质、动作方式、空间与混响、录音距离、情绪。',
-    '名单只有名字和分类，没有试听；名字里带的信息（如 Hardshoe / Tile / Corridor / Slow）就是主要依据。',
-    '用户说「不要/避免」的特征，就不要推带这个特征的素材。',
-    '只输出 JSON，不要解释、不要代码块：',
-    '{"picks":[{"i":段内序号,"s":0-100,"r":"一句中文理由"}],"note":"可选，一句话"}',
-    '最多 20 条，按符合度从高到低；一条都不合适就返回 {"picks":[]}。'
+    'You are a film/game sound design SFX library search assistant.',
+    'The user gives a request and a slice of library filenames. Pick ONLY from the provided list; never invent entries.',
+    'Exclude anything matching user exclusions.',
+    `Write each "r" (short reason) and optional "note" in ${outLang}. Output strict JSON only:`,
+    `{"picks":[{"i":sliceIndex,"s":0-100,"r":"short reason in ${outLang}"}],"note":"optional summary in ${outLang}"}`,
+    'Max 20 picks sorted descending by relevance; return {"picks":[]} if none match.'
   ].join('\n');
   const user = [
     '需求：' + String(query || ''),
@@ -1060,17 +1067,34 @@ export function planPrune(items, intent, opts = {}) {
 // ---------------------------------------------------------------------------
 // 快捷示例
 // ---------------------------------------------------------------------------
-export const PRESETS = [
-  {
-    label: '恐怖氛围',
-    text: '恐怖氛围：像水琴一样的诡异金属共鸣，加上诡异的敲门声、阴沉的物品掉落和玻璃摔碎'
-  },
-  {
-    label: '硬底鞋·瓷砖走廊',
-    text: '一个人穿硬底鞋，在铺了瓷砖的狭窄走廊里缓慢行走；要有明显的早期反射，但不要有太长的混响尾音'
-  },
-  {
-    label: '金属撞击',
-    text: '沉重的金属撞击，带一点尾音，不要电子音'
-  }
-];
+const PRESETS_BY_LANG = {
+  'en-US': [
+    { label: 'Horror Ambience', text: 'Eerie horror ambience with bowed metal resonance, unsettling door knocks, heavy drops, and shattering glass' },
+    { label: 'Hard Shoes · Tile Hallway', text: 'Person in hard-soled shoes walking slowly down a narrow tiled hallway with clear early reflections, no long reverb tail' },
+    { label: 'Metal Impact', text: 'Heavy metallic impact with subtle natural ring tail, without electronic synth' }
+  ],
+  'zh-CN': [
+    { label: '恐怖氛围', text: '恐怖氛围：像水琴一样的诡异金属共鸣，加上诡异的敲门声、阴沉的物品掉落和玻璃摔碎' },
+    { label: '硬底鞋·瓷砖走廊', text: '一个人穿硬底鞋，在铺了瓷砖的狭窄走廊里缓慢行走；要有明显的早期反射，但不要有太长的混响尾音' },
+    { label: '金属撞击', text: '沉重的金属撞击，带一点尾音，不要电子音' }
+  ],
+  'zh-TW': [
+    { label: '恐怖氛圍', text: '恐怖氛圍：像水琴一樣的詭異金屬共鳴，加上詭異敲門聲、低沉物品掉落與玻璃碎裂' },
+    { label: '硬底鞋·磁磚走廊', text: '穿硬底鞋在磁磚窄廊緩慢行走；要有明顯早期反射，但不要過長殘響尾音' },
+    { label: '金屬撞擊', text: '沉重的金屬撞擊，帶一點尾音，不要電子音' }
+  ],
+  'ja-JP': [
+    { label: 'ホラー環境音', text: 'ウォーターフォンのような不気味な金属共鳴、不穏なノック音、重い落下音とガラス割れ' },
+    { label: '革靴・タイル廊下', text: '革靴で狭いタイル廊下をゆっくり歩く足音、初期反射あり、長い残響なし' },
+    { label: '金属インパクト', text: '重厚な金属の衝突音、わずかな余韻あり、シンセ音なし' }
+  ],
+  'ko-KR': [
+    { label: '공포 앰비언스', text: '기괴한 금속 공명, 섬뜩한 노크 소리, 무거운 물체 낙하 및 유리 깨지는 공포 분위기' },
+    { label: '구두 · 타일 복도', text: '구두를 신고 좁은 타일 복도를 천천히 걷는 발소리, 초기 반사음 뚜렷하게, 긴 리버브 제외' },
+    { label: '금속 충돌', text: '묵직한 금속 충돌음, 약간의 자연스러운 잔향, 전자음 없이' }
+  ]
+};
+export const PRESETS = PRESETS_BY_LANG['zh-CN'];
+export function getAiPresets(lang = getLang()) {
+  return PRESETS_BY_LANG[lang] || PRESETS_BY_LANG['en-US'];
+}

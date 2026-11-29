@@ -1,283 +1,257 @@
 # SoundBin
 
-> **面向声音设计师的开源音效资产检索、实时试听调制、UCS 规范整理与 DAW 无缝交接工作台。**
-> 把散落在各块硬盘里的海量音效放进来，秒级检索、实时听感塑形、规范命名，选中后直接拖进 DAW。
-> **导入绝不复制文件，编辑绝不改写原文件**——SoundBin 始终保护你的原始素材库。
+<p align="center">
+  <b>English</b> |
+  <a href="docs/README.zh-CN.md">简体中文</a> |
+  <a href="docs/README.zh-TW.md">繁體中文</a> |
+  <a href="docs/README.ja-JP.md">日本語</a> |
+  <a href="docs/README.ko-KR.md">한국어</a>
+</p>
 
-[![Version](https://img.shields.io/badge/version-2.1.11-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#安装与启动)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Standard](https://img.shields.io/badge/UCS-v8.2.1%20Bilingual-f59e0b)](#ucs-智能整理导出)
+> **An open-source SFX asset manager, real-time sound-shaping workbench, UCS v8.2.1 organizer, and seamless DAW handoff tool built for sound designers.**
+> Bring scattered audio libraries from any drive into one fast workspace—search in milliseconds, audition & shape non-destructively, organize by UCS, and drag straight onto your DAW timeline.
+> **Zero-copy import. Zero modification to original files.** SoundBin always protects your master library.
 
----
-
-## 目录
-
-- [v2.1 全新特性总览](#v21-全新特性总览)
-- [安装与启动](#安装与启动)
-- [五分钟上手](#五分钟上手)
-- [AI 语义检索、频谱相似与音效生成](#ai-语义检索频谱相似与音效生成)
-- [UCS 智能整理导出](#ucs-智能整理导出)
-- [多选一键拖入 DAW 与声音收集篮](#多选一键拖入-daw-与声音收集篮)
-- [效果器、自由悬浮 XY Control、VST3 与采样器](#效果器自由悬浮-xy-controlvst3-与采样器)
-- [快捷键与通用撤回](#快捷键与通用撤回)
-- [支持的格式与多声道波形](#支持的格式与多声道波形)
-- [数据、跨版本继承与隐私](#数据跨版本继承与隐私)
-- [从源码运行、打包与项目结构](#从源码运行打包与项目结构)
-- [常见问题](#常见问题)
-- [License 与第三方声明](#license-与第三方声明)
+[![Version](https://img.shields.io/badge/version-2.7.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#installation--quick-start)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+[![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#ucs-v821-organizer--safe-export)
+[![i18n](https://img.shields.io/badge/i18n-EN%20%7C%20简中%20%7C%20繁中%20%7C%20日本語%20%7C%20한국어-6366f1)](#interface-themes--5-language-i18n)
+[![Dependencies](https://img.shields.io/badge/npm%20deps-0-10b981)](#running-from-source--project-structure)
 
 ---
 
-## v2.1 全新特性总览
+## Table of Contents
 
-相比早期 2.0 版本，**SoundBin 2.1（当前 `2.1.11`）** 围绕声音设计师的真实工作流进行了全面重构与功能跃迁：
-
-- **🎨 Studio Pro 全新视觉与个性化系统**
-  - 内置 **7 套专业声学主题**（Studio Pro / 现代极简 / 赛博声学 / 明亮工作室 / 极光合成 / 暖调调音台等）、**7 组强调色**、**5 种背景氛围质感**与机架分块 / 磨砂玻璃双材质切换。
-  - **16 款可组合品牌图标**（实时同步窗口、任务栏与 `.exe` 图标）；支持跨版本自动继承外观与加密 AI 密钥，并支持一键导入 / 导出个性配置 JSON（自动剔除密钥与清单）。
-- **🪟 三态窗口工作流（窗口 / 拉帘 / 贴边）**
-  - **普通窗口**：完整三栏布局，顶栏一键直达 **「信息」检查器开关（`Ctrl+I`）**，右侧元数据栏可拖拽自由调宽。
-  - **顶部拉帘悬浮窗（`Ctrl+Alt+C`）**：常驻 DAW 上方，单行精简顶栏，点一下收起成屏幕顶边细条、随拉随用。
-  - **侧边自动隐藏贴边栏（`Ctrl+Alt+S`）**：鼠标靠边滑出、移开自动收起。
-- **⚡ 万级大库引擎（SQLite WAL + FTS5 + 8 倍速极速导入）**
-  - 底层引入内置 SQLite WAL 与 FTS5 全文索引，背压流式批量探测大幅提升大库导入速度，并按源目录自动构建嵌套分类树。
-  - 导入进度采用**可自由拖动的悬浮圆环进度球**，边导边听不阻塞操作；修复内嵌封面提取与多实例退出释放问题。
-- **🧠 AI 智能库路由检索 + 36 维离线 FFT 频谱相似双引擎**
-  - 接入 DeepSeek / OpenAI / Ollama / 任意 OpenAI 兼容接口后，支持自然语言场景描述与精准中文否定理解（如「夜晚无人街道铺底环境，不要音乐」），自动路由目标资料库并精选最贴合的素材。
-  - 支持 **零打字「✦ AI 找同款 / 变体」**（携带当前音频参考胶囊 + 8 个一键听感微调标签）、顶部搜索框 `Shift+Enter` / `✦ AI` 一键直达，以及**导入剧照/参考图找声音**。
-  - 内置 **36 维离线 FFT 声学频谱相似引擎（`Ctrl+Shift+F`）**，后台静默建索引，纯本地按音色与冲击特征找相似，提供 `智能检索 | 深度翻库 | 纯本地离线` 三档切换。
-- **🗂️ 独立「UCS 智能整理导出」中心（`Ctrl+U`）**
-  - 内置官方 **UCS v8.2.1 完整中英双语规范表（753 个 CatID + 同义词）**，并支持导入自定义 CSV/JSON 规范表。
-  - 说一句需求（如「所有的开门声」）或从主列表 / AI 检索结果一键送入，自动归类并预览规范文件名，**安全复制重命名导出**到指定文件夹并附带 CSV 交接清单，绝不改动原文件。
-- **🖱️ 主列表多选直接一键拖入 DAW**
-  - 主界面用 `Shift` / `Ctrl` / `Ctrl+A` / `Shift+↑↓` 批量选中后，**直接按住任意选中行（或底部浮出的 `⠿ 拖入 DAW` 胶囊）即可按当前列表顺序一次性批量拖入 DAW**，无需再绕道收集篮。
-  - 逐条独立效果器与修剪隔离：只有真正开启效果器或打了修剪区间的单条音频才会离线渲染 24-bit WAV，其余未修改音频秒传原文件路径，互不串味。
-- **🎛️ 自由悬浮 XY Control + 实时频谱仪 + 输出电平表**
-  - XY Control 支持**全窗口任意位置自由拖动**（再也不挡波形），修复下拉菜单层级遮挡；波形条新增**实时对数频谱仪（20 Hz – 20 kHz）**，底栏新增**总输出峰值保持电平表**。
-- **↩️ 50 步通用撤回 / 重做栈 & 大众化快捷键**
-  - 全站支持 **`Ctrl+Z` 撤回 / `Ctrl+Y`（`Ctrl+Shift+Z`）重做**，覆盖 XY Control 调节、效果器参数、修剪选区、`Delete`/`Backspace` 列表移除、分类与资料库变动。
-  - 全面对齐主流桌面/DAW 快捷键习惯：`Ctrl+A` 全选、`Ctrl+F` 搜索、`Ctrl+C` 复制路径、`Ctrl+U` UCS 整理、`Ctrl+Shift+F` 找相似、`Esc` 逐层关闭。
-
----
-## 安装与启动
-
-### 便携版（推荐）
-
-1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-2.1.11-Windows-x64.zip`（如需离线本地 AI 生成音效，可额外搭配 [Mirli / SoundBox](https://github.com/HamSanders/soundbox)）。
-2. **解压到纯英文（ASCII）路径**，例如 `D:\SoundBin` 或 `E:\Tools\SoundBin`（路径含中文可能导致 Electron 启动崩溃 `0xc0000005`）。
-3. 双击 `SoundBin.exe` 即可使用。
-
-> 便携版自带 Electron 运行时与可选 VST3 用的 Python 环境，无需安装 Node.js 或任何系统依赖。清单与缓存保存在 `SoundBin.exe` 同级 `data\` 中；升级新版便携包时，已保存的外观主题与加密 AI 密钥会自动继承，无需重新配置。
-
-### 系统要求
-
-- 64 位 Windows 10 / 11，建议 8 GB 以上内存（处理超大库与长音频离线渲染更稳）。
-- 本地 SoundBox 生成需要另行运行 Mirli，推荐 6 GB 以上显存的 NVIDIA GPU。
+- [Why SoundBin?](#why-soundbin)
+- [1. Library Engine, Streaming Import & Low-Spec Protection](#1-library-engine-streaming-import--low-spec-protection)
+- [2. Instant Search, Compound Filters, Spectral Match & AI](#2-instant-search-compound-filters-spectral-match--ai)
+- [3. Waveform Audition, Non-Destructive Shaping & Multi-Channel Split](#3-waveform-audition-non-destructive-shaping--multi-channel-split)
+- [4. 6-Track Multi-Compare, Curtain Window & DAW Handoff](#4-6-track-multi-compare-curtain-window--daw-handoff)
+- [5. UCS v8.2.1 Organizer & Safe Export](#5-ucs-v821-organizer--safe-export)
+- [6. Interface, Themes & 5-Language i18n](#6-interface-themes--5-language-i18n)
+- [Installation & Quick Start](#installation--quick-start)
+- [Keyboard Shortcuts & 50-Step Global Undo](#keyboard-shortcuts--50-step-global-undo)
+- [Supported Formats & Metadata](#supported-formats--metadata)
+- [Data Storage, Inheritance & Privacy](#data-storage-inheritance--privacy)
+- [Running from Source & Project Structure](#running-from-source--project-structure)
+- [FAQ](#faq)
+- [License & Third-Party Notices](#license--third-party-notices)
 
 ---
 
-## 五分钟上手
+## Why SoundBin?
 
-1. **极速导入**：把音效文件夹直接拖进窗口，或点顶栏 `导入 ▾ → 导入文件夹…`；大库扫描期间可拖动右上角圆环进度球，并随时试听已入库素材。
-2. **试听与看信息**：单击某行立即播放，`↑ / ↓` 切条，`Space` 暂停；点顶栏 **「信息」** 或按 `Ctrl+I` 展开右侧检查器（含 BWF/iXML/ID3 元数据、封面与静态频谱）。
-3. **快速找声音**：`Ctrl+F` 搜关键词，`Shift+Enter` 或 `Ctrl+K` 直达 AI 语义检索；对着任意一条素材点 `找听感相似`（`Ctrl+Shift+F`）或右键 `✦ AI 找同款 / 变体`。
-4. **修剪与塑形**：波形上 `Shift+拖` 或 `I` / `O` 框选保留段；点波形条 `效果器 ▾` 或 `XY Control` 实时调制，调错了随时按 `Ctrl+Z` 撤回。
-5. **一键进 DAW**：单选或用 `Shift` / `Ctrl` / `Ctrl+A` 批量选中后，直接按住任意选中行拖到 Pro Tools / Reaper / Cubase / Ableton 时间线。
+- **Zero npm dependencies**: Built on Electron 44 + Node 24 native `node:sqlite` (WAL + FTS5) and custom PCM/WAV/AIFF/FFT parsers—no ffmpeg required for waveform analysis or lossless trimming/channel splitting.
+- **100% Non-Destructive**: Importing indexes files in place without copying; trims, fades, Varispeed pitch, FX, and channel splits are auditioned live and baked on the fly into 24-bit WAV cache files only when dragged into your DAW or exported.
+- **Built for Real DAW Sessions**: Free-floating 4-edge magnetic curtain bar, 6-track A–F waveform/spectrum compare, playhead `F`/`G` fades with bendable curves, multi-select batch DAW drag, and 50-step global Undo/Redo.
 
 ---
 
-## AI 语义检索、频谱相似与音效生成
+## 1. Library Engine, Streaming Import & Low-Spec Protection
 
-### 智能语义检索（`Ctrl+K`）
-
-- 支持 **DeepSeek / OpenAI / Ollama / 任意 OpenAI 兼容接口**（在 `设置 → AI 与插件` 中配置多套 Profile 并随时切换，密钥采用系统 `safeStorage` 加密存储）。
-- **三档模式**：
-  - `智能检索`：模型先解析场景描述、声学要求与否定条件，自动路由最相关的资料库并结合官方 UCS v8.2.1 概念与声学特征精选结果；候选偏少时自动补充定向扫描。
-  - `深度翻库`：对目标资料库进行更大范围深度重排，适合命名凌乱或全英文生僻命名的素材包。
-  - `纯本地离线`：不向任何外部接口发送数据，纯本地概念 + 声学特征匹配。
-- **零打字「✦ AI 找同款 / 变体」**：右键任意素材或在相似面板一键带入参考音频胶囊，直接点选 `更低沉` / `更清亮` / `冲击更猛` / `更克制` / `空间更大` / `更干贴近` / `更短促` / `更长铺底` 等听感微调标签发起检索。
-- **看图找声音**：支持导入剧照或场景照片，由视觉模型分析画面可能出现的声音并回库检索。
-- **无缝交接**：检索结果顶部提供 `→ 送入 UCS 整理导出` 与 `＋ 全部加入收集篮`，每行末尾也可一键加入收集篮或直接拖入 DAW。
-
-### 36 维离线 FFT 频谱相似（`Ctrl+Shift+F`）
-
-- 后台静默提取每条音频的 36 维对数频带能量、质心、滚降、过零率与包络冲击特征，存入 SQLite。
-- 完全离线、毫秒级余弦相似度检索，不依赖文件名也能找到音色相近的拟音与质感素材。
-
-### AI 音效生成
-
-`AI 工具 → 生成` 分为两个独立板块，生成结果自动保存到 `data\generated\`、入库并选中试听：
-
-- **本地 · SoundBox（离线免费）**：对接本机 [Mirli（原 SoundBox）](https://github.com/HamSanders/soundbox)（`127.0.0.1:17494`），自动检测运行状态、显存与已下载模型，支持一键安装运行时与下载模型。
-- **云端 · API**：支持 **Stability AI**、**ElevenLabs** 与自定义 OpenAI 兼容接口，可选中文提示词自动转英文。
+- **High-Speed SQLite WAL + FTS5 Engine**: Handles tens of thousands of assets effortlessly with backpressure streaming scan, 8× batch metadata probing, and automatic nested folder-tree category building.
+- **Persistent Draggable Floating Orb & Quick Toolbox**:
+  - Always accessible and freely draggable with saved position.
+  - Shows a live circular progress ring during imports with true scan-stage pause and **crash/interrupted-exit auto-recovery** (relaunching after an unexpected exit highlights an amber `!` badge to resume remaining files with one click).
+  - When idle, click to open the **Quick Studio Toolbox**: instant FX preset switcher/bypass, Skip Silence / Fade / Pitch toggles, one-click library backup, cache cleaner with live size readout, background spectral toggle, and Low-Spec Guard switch.
+- **Low-Spec Anti-Freeze Protection**: Automatically detects systems with `≤8 GB RAM` or `≤4 CPU cores` (also manually selectable in Settings: Auto / On / Off), dynamically throttling probe & peak workers, using viewport lazy probing on startup instead of full-library storms, adding 5.5 s bad-sector/sleeping-drive timeout breakers, and pausing background spectral indexing during imports.
+- **1–5★ Ratings, Notes & Optional Sidecar Sync**: Click stars inline or edit notes in the Inspector (with `Ctrl+Z` undo). Optionally enable `.soundbin.meta.json` folder sidecars to sync ratings and notes across machines without ever touching audio files.
+- **Smart Prefix Relink**: When a drive letter changes or a library folder moves, relink missing assets across entire libraries via relative subpath/prefix matching—automatically migrating SQLite spectral indexes, derivation history, and Sound Basket entries.
+- **Customizable Columns & Inspector**: Right-click table headers to show/hide any of the 12 columns; click `⚙` in the Inspector to toggle metadata sections and drag its left splitter to resize.
 
 ---
 
-## UCS 智能整理导出
+## 2. Instant Search, Compound Filters, Spectral Match & AI
 
-点击顶栏 **「UCS 整理」** 或按 `Ctrl+U` 打开独立整理中心（与 AI 检索界面分离，互不干扰）：
-
-- 内置官方 **UCS v8.2.1 完整中英双语分类表（753 个标准 CatID、分类与同义词）**，并在设置中支持导入自定义 CSV / JSON 规范表或一键恢复官方默认表。
-- **一句话需求批量整理**：输入需求（例如「所有的开门声」「城市环境底噪」），由 AI 与规则联合筛出匹配音频并自动匹配标准 `CatID`。
-- **手动选中整理**：也可从主列表右键、多选悬浮条或 AI 检索结果一键送入。
-- **安全复制导出**：支持逐条试听、勾选、覆写 CatID 与自定义创建者/项目代号，按标准 UCS 规则**复制重命名**到用户指定目录（可选按分类建子文件夹），同时生成交接用 CSV 清单；**源素材文件一个字节都不改**。
-
----
-
-## 多选一键拖入 DAW 与声音收集篮
-
-- **主界面直接批量拖入 DAW**：
-  - 用 `Shift+单击`、`Ctrl+单击`、`Ctrl+A`（全选当前列表）或 `Shift+↑/↓` 选中多条音频后，**直接按住其中任意一条已选中行**即可一次性拖入 Pro Tools / Reaper / Cubase / Ableton / 资源管理器（多选时列表底部也会浮出 `已选 N 条 · ⠿ 拖入 DAW` 快捷拖手）。
-  - 拖出文件严格保持当前列表的视觉顺序，并支持逐条独立效果器/修剪隔离：只有开启了效果器或打了修剪区间的单条音频会离线渲染 24-bit WAV / 裁剪副本，未修改素材零耗时直传原路径。
-- **Sound Basket 声音收集篮（`B` 键）**：适合跨多个不同资料库/分类/搜索结果零散挑选、暂存清单、复制路径或批量拖入 DAW。
-
----
-## 效果器、自由悬浮 XY Control、VST3 与采样器
-
-### 内置效果链与自由悬浮 XY Control
-
-波形工具栏左侧 `效果器 ▾` 可一键开启/旁通效果器，或直达内置效果链、采样器与 VST3 插件：
-
-- **内置 7 段实时效果链**：低切、高切、中频 peaking EQ、压缩、卷积混响、并联反馈延时、软削波质感饱和；内置 5 套实用预设（远距离对白 / 电话听筒 / 室内空间 / 老旧磁带 / 空旷大厅）并支持自定义保存。
-- **自由悬浮 XY Control**：按住顶栏或边缘即可拖到窗口任意位置，彻底不遮挡波形；提供 8 套正交双轴映射（混响 / 低高通滤波 / 中频 EQ / 压缩 / 延时 / 距离空间 / 质感饱和 / 声像音量）+ 4 套空间场景预设（房间 / 走廊 / 大厅 / 教堂）+ 自定义预设保存，20 ms 平滑无爆音。
-- **按素材独立记忆 + 离线 24-bit 渲染**：每条素材记住自己的效果参数，切歌不串味；离线导出与拖入 DAW 自动以原采样率输出 24-bit PCM WAV。
-- **实时对数频谱仪与输出电平表**：波形栏可开启 20 Hz – 20 kHz 实时频谱叠加（暂停自动冻结），底栏实时显示带峰值保持的总输出电平。
-
-### VST3 插件与内置采样器
-
-- **VST3 效果器**：支持扫描本机 64 位 `.vst3`（含 Waves 外壳子插件列举）、读参数、隔离旁路进程渲染试听与一键还原原始素材（通过可选 `pyrt\` Python + pedalboard 旁路执行，插件异常不影响主程序）。
-- **采样器**：起止点、循环、±12 半音变调与 ±100 音分微调、ADSR、滤波、声像，支持键盘 `A W S E D F T G Y H U J K` 13 键试听并渲染为新素材。
+- **Compound Technical Filter Bar**: Filter in milliseconds by duration range, channel count, sample rate, bit depth, file format, star rating, and UCS top category. Filters sync seamlessly with Smart Collections and AI Search (which also parses natural-language tech constraints).
+- **36-Dim Offline FFT Spectral Similarity (`Ctrl+Shift+F`)**: Silently extracts 36-dim log-band energy, centroid, rolloff, zero-crossing rate, and transient attack features into SQLite. Purely local, millisecond cosine-similarity search finds sonically matching assets even when filenames are messy.
+- **Multilingual AI Semantic Search (`Ctrl+K`)**:
+  - Connects to **DeepSeek / OpenAI / Ollama / any OpenAI-compatible endpoint** with multi-profile switching and OS `safeStorage` key encryption.
+  - **Three Modes**: `Smart` (LLM parses scene, acoustics, negations in all 5 languages, routes to the right libraries, and ranks with UCS + FFT features), `Deep` (broad re-ranking for obscure filenames), and `Offline` (100% local, zero network requests).
+  - **Zero-Typing "✦ AI Find Similar / Variants"**: Right-click any sound to attach it as a reference capsule and click one-tap acoustic tweak chips (*Deeper, Brighter, Punchier, Subtler, More Space, Drier, Shorter, Longer*).
+  - **Image-to-SFX Search**: Drop a film still or reference photo to let a vision model infer matching sounds and search your library.
+- **AI SFX Generation (`AI Tools → Generate`)**:
+  - **Local · SoundBox (Free & Offline)**: Bridges to local [Mirli / SoundBox](https://github.com/HamSanders/soundbox) (`127.0.0.1:17494`) with automatic GPU/model detection.
+  - **Cloud · API**: Supports **Stability AI**, **ElevenLabs**, and custom OpenAI-compatible APIs (with automatic non-English prompt translation to English when UI is not in English).
 
 ---
 
-## 快捷键与通用撤回
+## 3. Waveform Audition, Non-Destructive Shaping & Multi-Channel Split
 
-内置 **50 步通用撤回 / 重做栈**（`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`），支持撤回 XY Control 调节、效果器开关与滑杆、修剪选区、列表移除音频、分类与资料库移动/删除。
+- **Clean Two-Tier Deck Layout**: Waveform header focuses on view & analysis (`Zoom`, `Wave Auto`, `Live Spectrum`, `Export Selection`, `Find Similar`, `XY Control`, `Multi-Compare`), while the centered bottom transport strip holds playback & shaping controls (`Loop`, `Mono`, `Skip Silence`, `Fade`, `Pitch`), cleanly wrapping into 2 compact rows in 460 px narrow/docked mode.
+- **Auto-Skip Leading Silence (`Skip Sil`)**: Sub-millisecond peak-envelope attack detector with 6 ms pre-roll protection and translucent amber skip zone—jumps straight to the transient on play/loop and automatically yields to manual trim selections.
+- **Playhead `F / G` Fades, 4 Independent Curves & Direct Bend**:
+  - Click waveform to position playhead → press **`F`** to fade-in from start (or selection start) to playhead; press **`G`** to fade-out from playhead to end (auto-compressing the opposite fade if they cross); **`Shift+F` / `Shift+G`** clear fade-in / fade-out individually.
+  - Top-corner square handles drag fade duration freely; when a fade is ≥ 20 px wide, a midpoint control dot appears—**drag vertically for 1:1 continuous curvature bending**, double-click to reset, or right-click the fade region to pick a preset.
+  - **4 Independent Curve Presets** for Fade-In and Fade-Out separately: **Convex (Equal-Power)**, **Linear**, **Concave (Exponential Tail)**, and **S-Curve** (plus Link Both toggle).
+  - **Adaptive Proportional Presets & Multi-Select Batch Apply**: Click the `Fade` chip to open `#fadePop` with `De-click (15ms)`, `5%`, `15%`, and `30%` showing live durations for the active clip. With multiple rows selected, tick **Apply to all N selected** to apply proportional fades across every selected clip (with single-step `Ctrl+Z` undo) and drag them all into your DAW simultaneously—backed by silent background pre-baking.
+- **Tape-Linked Varispeed (`Pitch`)**: Real-time `-12 st .. +12 st` (`0.50× .. 2.00×`) audition slider with semitone presets and right-click reset. Automatically bakes via `OfflineAudioContext` into 24-bit WAV on DAW drag or selection export (applying fade *before* Varispeed so baked timing matches live audition 100%).
+- **Multi-Channel (Quad / 5.1 / 7.1) Single-Channel Solo & Lossless Split**:
+  - Multi-channel WAVs render per-channel lanes using `dwChannelMask` (`L/R/C/LFE/Ls/Rs/Lb/Rb`) and reveal a dedicated channel bar.
+  - **Click** any channel pill to solo it centered in stereo (highlighting its lane); **drag** any pill straight into your DAW as a lossless mono WAV; or use **Drag All Split** / **Export Split…** to extract every channel losslessly.
+- **7-Stage FX Rack, Free-Floating XY Control, VST3 & 13-Key Sampler**:
+  - Built-in 7-stage real-time DSP chain (HPF, LPF, Mid EQ, Compressor, Convolution Reverb, Feedback Delay, Soft-Clip Saturation) with 5 studio presets + custom presets, remembered per item.
+  - **Free-Floating XY Control**: Drag anywhere in the window without blocking the waveform; 8 orthogonal axis mappings + 4 room scenes + custom presets.
+  - **64-bit VST3 Support**: Scans local `.vst3` effects (including Waves shells) and renders via an isolated Python/pedalboard sidecar so plugin crashes never take down SoundBin.
+  - **13-Key Sampler**: Pitch/fine-tune, loop, ADSR, filter, pan, playable on keyboard (`A W S E D F T G Y H U J K`) and bounceable as a new asset.
+  - **Live 20 Hz – 20 kHz Log Spectrum** overlay + **Peak-Hold OUT Meter**.
 
-| 快捷键 | 功能 | 快捷键 | 功能 |
+---
+
+## 4. 6-Track Multi-Compare, Curtain Window & DAW Handoff
+
+- **6-Track Real-Time Multi-Compare (A–F)**: Select 2–6 sounds (or add dynamically up to 6 tracks) to compare in split-lane or color-overlaid waveform mode. Includes per-track `Solo` / `Mute` / Gain / `-2s..+2s` transient offset, **`Tab`** to cycle Solo, Play All Stacked, one-click Peak Loudness Match, and 6-color live FFT overlay.
+- **Three-State Window Workflow**:
+  - **Normal Window**: Full 3-column workstation with resizable Inspector (`Ctrl+I`).
+  - **4-Edge Magnetic Curtain Bar (`Ctrl+Alt+C`)**: Stays above your DAW; collapses to a minimal pill that drags freely and snaps to the nearest **Top / Bottom / Left / Right** screen edge (switching to a vertical capsule on left/right edges) and expands back from that exact edge.
+  - **Auto-Hide Side Dock (`Ctrl+Alt+S`)**: Slides out on screen-edge hover and tucks away cleanly in 2-row compact transport layout.
+- **Direct Multi-Select Drag to DAW & Sound Basket (`B`)**:
+  - Multi-select rows (`Shift` / `Ctrl` / `Ctrl+A` / `Shift+↑↓`) and drag any highlighted row (or the bottom floating `⠿ Drag to DAW` pill) straight into Pro Tools, Reaper, Cubase, Nuendo, Ableton Live, or Explorer in exact list order.
+  - Per-item isolation: untouched files pass their original path instantly; items with trims, fades, Varispeed, FX, or channel solo automatically bake into independent hashed 24-bit WAVs (same filenames from different folders never collide).
+  - **Sound Basket (`B`)**: Stage picks across multiple libraries/searches and batch-drag or copy paths together.
+
+---
+
+## 5. UCS v8.2.1 Organizer & Safe Export
+
+Open via top-bar **UCS Organize** or `Ctrl+U`:
+- Ships with the official **UCS v8.2.1 5-Language Table (753 CatIDs + synonyms)** in EN / zh-CN / zh-TW / ja-JP / ko-KR, plus custom CSV/JSON table import.
+- Organize by natural-language query or send items directly from the list / AI search results; audition, override CatID / creator / source IDs, and **copy-rename safely** to a destination folder (optionally grouped by category) with a handoff CSV—original files are never touched.
+
+---
+
+## 6. Interface, Themes & 5-Language i18n
+
+- **5 Languages, Live Restart-Free Switching**: Defaults to **English (`en-US`)** on fresh installs; switch anytime in `Settings → General → Interface Language` between **English / 简体中文 / 繁體中文 / 日本語 / 한국어**. User filenames, paths, custom libraries/categories, and notes remain 100% untouched.
+- **Studio Pro Personalization**: 7 acoustic themes, 7 accent colors, 5 background textures, Rack / Glass surfaces, 16 brand icons (synced to taskbar and `.exe`), and JSON preference import/export (auto-strips keys and library paths).
+
+---
+
+## Installation & Quick Start
+
+### Portable Build (Recommended)
+1. Download [SoundBin-2.7.0-Windows-x64.zip](https://github.com/ylan58117-svg/SoundBin-Open/releases/download/v2.7.0/SoundBin-2.7.0-Windows-x64.zip).
+2. **Extract to a pure ASCII path** such as `D:\SoundBin` (non-ASCII characters in the executable path can cause Electron startup error `0xc0000005`).
+3. Double-click `SoundBin.exe`. No Node.js or external runtime installation is needed.
+
+### System Requirements
+- **OS**: 64-bit Windows 10 / 11.
+- **RAM**: 8 GB+ recommended (4 GB / 4-core systems are supported automatically via **Low-Spec Anti-Freeze Mode**).
+- **Optional Local SoundBox**: NVIDIA GPU with 6 GB+ VRAM if running Mirli locally.
+
+### 5-Minute Workflow
+1. **Import**: Drag any SFX folder into the window (or click `Import ▾ → Import Folder…`). Audition immediately while the floating orb scans in the background.
+2. **Search & Filter**: Press `Ctrl+F` for instant search, use the compound filter bar, `Ctrl+Shift+F` for offline FFT spectral match, or `Ctrl+K` for AI semantic search.
+3. **Shape Non-Destructively**: Toggle `Skip Sil`, press `F` / `G` at the playhead for fades (drag curve midpoint to bend), adjust `Pitch`, solo a 5.1 channel, or dial `XY Control` / `FX`. Undo anything with `Ctrl+Z`.
+4. **Handoff to DAW**: Multi-select your picks and drag straight onto your DAW timeline.
+
+---
+
+## Keyboard Shortcuts & 50-Step Global Undo
+
+SoundBin includes a **50-step global Undo/Redo stack** (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`) covering fades, curves, Varispeed pitch, trims, FX, XY Control, ratings/notes, list removals, and library/category moves.
+
+| Shortcut | Action | Shortcut | Action |
 | --- | --- | --- | --- |
-| `空格` / `K` | 播放 / 暂停 | `Ctrl+Z` | 撤回上一步 |
-| `↑` / `↓` | 上一条 / 下一条 | `Ctrl+Y` / `Ctrl+Shift+Z` | 重做 |
-| `Shift+↑` / `↓` | 键盘连选多条 | `Ctrl+A` | 全选当前列表 |
-| `Ctrl+F` / `/` | 聚焦搜索框 | `Ctrl+C` | 复制选中路径（支持多选） |
-| `Ctrl+I` | 显示 / 隐藏右侧音频信息 | `Ctrl+K` | AI 语义检索 / 生成工作台 |
-| `Ctrl+U` | UCS 智能整理导出 | `Ctrl+Shift+F` | 找听感相似（36 维 FFT） |
-| `Ctrl+Shift+E` | 内置效果器面板 | `Ctrl+Shift+B` | 旁通 / 启用效果器 |
-| `T` / `R` | 波形放大 / 缩小 | `I` / `O` / `Ctrl+E` | 修剪起终点 / 导出选区 WAV |
-| `L` / `M` / `S` | 循环 / 静音 / 单声道 | `Delete` / `Backspace` | 移除所选（可 `Ctrl+Z` 撤回） |
-| `Ctrl+Alt+C` | 顶部拉帘悬浮窗开关 | `Ctrl+Alt+S` | 侧边贴边隐藏开关 |
-| `B` | 加入声音收集篮 | `Esc` | 逐层关闭面板 / 多选 / 停止 |
+| `Space` / `K` | Play / Pause | `Ctrl+Z` | Undo last action |
+| `↑` / `↓` | Previous / Next item | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
+| `Shift+↑` / `↓` | Extend selection | `Ctrl+A` | Select all in view |
+| `Ctrl+F` / `/` | Focus search (`Shift+Enter` → AI) | `Ctrl+C` | Copy selected file path(s) |
+| `Ctrl+I` | Toggle Inspector panel | `Ctrl+K` | AI Search & Generator |
+| `Ctrl+U` | UCS v8.2.1 Organizer | `Ctrl+Shift+F` | 36-Dim FFT Spectral Match |
+| `Ctrl+Shift+E` | Built-in FX Rack | `Ctrl+Shift+B` | Bypass / Enable FX |
+| `T` / `R` | Zoom waveform ×2 / ÷2 | `I` / `O` / `Ctrl+E` | Set trim In/Out / Export WAV |
+| `F` / `G` | Fade-In to / Fade-Out from playhead | `Shift+F` / `Shift+G` | Clear Fade-In / Fade-Out |
+| `L` / `M` / `S` | Loop / Mute / Mono | `Tab` | Cycle Solo in Multi-Compare |
+| `B` | Add to Sound Basket | `Delete` / `Backspace` | Remove from list (undoable) |
+| `Ctrl+Alt+C` | Toggle 4-Edge Curtain Bar | `Ctrl+Alt+S` | Toggle Auto-Hide Side Dock |
+| `Esc` | Close popovers/drawers/selection → Stop | `Home` / `End` | Jump to first / last row |
 
-完整键位、鼠标与 macOS 对应操作详见 [快捷键.md](快捷键.md)。
+> On macOS, `Ctrl` shortcuts map to `Cmd`. Full mouse & shortcut reference: [快捷键.md](快捷键.md).
 
 ---
 
-## 支持的格式与多声道波形
+## Supported Formats & Metadata
 
-| 格式 | 波形解析 | 试听与处理 |
+| Format | Waveform Engine | Audition & Processing |
 | --- | --- | --- |
-| WAV / BWF / RF64 / W64（8/16/24/32-bit PCM、32/64-bit Float、A-law、μ-law） | 原生手写解析（不依赖 ffmpeg） | 原生播放、修剪、离线效果渲染 |
-| AIFF / AIFC（含 80-bit extended 采样率） | 原生手写解析 | 自动转临时 WAV 试听与处理 |
-| MP3 / FLAC / OGG / Opus / M4A / AAC | 浏览器解码 | 直接试听与频谱相似 |
-| 5.1 / 7.1 多声道 WAV | 按 `dwChannelMask` 分泳道绘制（L/R/C/LFE/Ls/Rs…） | 试听与内置效果链立体声降混 |
+| WAV / BWF / RF64 / W64 (8/16/24/32-bit PCM, 32/64-bit Float, A-law, μ-law) | Native zero-dependency parser | Live audition, trim, fade, Varispeed, FX, lossless channel split |
+| AIFF / AIFC (including 80-bit extended sample rates) | Native parser | Auto temp-WAV transcode for playback & processing |
+| MP3 / FLAC / OGG / Opus / M4A / AAC | Browser Web Audio decode | Live audition, spectral match, fade/Varispeed/FX baking |
+| Quad / 5.1 / 7.1 Multi-Channel WAV | Per-channel lanes via `dwChannelMask` | Single-channel centered mono solo + lossless split drag/export |
 
-完整读取 BWF `bext`、iXML、LIST-INFO、ID3、Vorbis/FLAC、MP4 标签与内嵌/同目录封面（只读不写）。
+Reads BWF `bext`, iXML, LIST-INFO, ID3, Vorbis/FLAC, MP4 tags, and embedded/folder cover art strictly read-only.
+
+---
+
+## Data Storage, Inheritance & Privacy
+
+- **Portable `data\` Folder**: Stores `soundbin.db` (SQLite WAL + FTS5 + 36-dim spectral features), `library.json`, encrypted `agent.json` / `gen-profiles.json`, `perf-prefs.json`, `import-session.json`, `generated\`, and disposable `cache\` (clearing cache never harms original files).
+- **Cross-Version Auto-Inheritance**: Upgrading to a newer portable release automatically inherits themes, language, and encrypted AI profiles from `%APPDATA%\SoundBin\shared\` (skipped when launching with `--user-data-dir` for sandboxed testing).
+- **Privacy First**: Local FFT spectral search, local SoundBox generation, and Offline AI mode send zero data over the network. API keys are encrypted via OS `safeStorage`.
 
 ---
 
-## 数据、跨版本继承与隐私
+## Running from Source & Project Structure
 
-- **便携数据目录（`data\`）**：
-  - `data\soundbin.db`（SQLite WAL + FTS5 全文与频谱索引）与 `data\library.json`（清单、资料库、分类、列宽与设置）
-  - `data\agent.json` / `data\gen-profiles.json`（AI 检索与云端生成配置，密钥经系统 `safeStorage` 加密）
-  - `data\generated\`（AI 生成音频）与 `data\cache\`（波形峰值 / 封面 / 裁剪 / 效果 / VST / 采样器缓存，删缓存不影响原文件）
-- **跨版本自动继承**：升级新版便携包时，主题外观与加密 AI 配置会自动从 `%APPDATA%\SoundBin\shared\` 继承，免去重复填写（使用 `--user-data-dir` 启动隔离测试时自动跳过）。
-- **隐私可控**：支持一键切换 **纯本地离线** 模式；本地 SoundBox 与 36 维频谱相似全程在本地完成，不上传任何数据。
-
----
-## 从源码运行、打包与项目结构
-
-### 开发运行
-
-仓库源码零第三方 npm 依赖，只需准备 Windows 64 位 Electron 运行时（放到根目录 `runtime\`，支持 Node 22+ 内置 `node:sqlite`）：
+Zero third-party npm packages are required. Place a Windows x64 Electron runtime (Node 22+ with built-in `node:sqlite`) in `runtime\`:
 
 ```powershell
-# 在项目根目录运行（使用临时数据目录，不污染正式清单）
+# Run in development with an isolated user-data directory
 Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 runtime\electron.exe . --user-data-dir=$env:TEMP\soundbin-dev
-```
 
-### 打包便携版
-
-```powershell
+# Build portable Windows distribution (outputs dist\SoundBin\SoundBin.exe)
 powershell -ExecutionPolicy Bypass -File .\build_dist.ps1
 ```
 
-产物输出到 `dist\SoundBin\SoundBin.exe`（自动执行 `set_exe_icon.ps1` 写入多分辨率 PE 图标，并原地保留已有 `data\`）。
-
-> 提示：`build_dist.ps1` 请保持 **UTF-8 BOM** 编码；项目与解压路径保持纯 ASCII 字符；打包前先退出正在运行的 SoundBin 实例。跨平台构建说明见 [打包与跨平台说明.md](打包与跨平台说明.md)。
-
-### 项目结构
+> Keep `build_dist.ps1` saved as **UTF-8 BOM** and exit any running SoundBin instance before packaging. Cross-platform notes: [打包与跨平台说明.md](打包与跨平台说明.md).
 
 ```text
 SoundBin/
   src/
-    main.js                     Electron 主进程、IPC、极速批量扫描、跨版本配置继承、拉帘/贴边窗口
-    preload.js                  contextBridge 安全白名单
-    db.js                       SQLite WAL + FTS5 全文检索与 36 维频谱特征表
-    ucs.js                      官方 UCS v8.2.1 双语分类表解析与自定义表支持
-    peaks-worker.js             后台波形峰值与 36 维 FFT 频谱分析 Worker
-    soundbox.js                 Mirli / SoundBox 本地 HTTP 桥接
-    records.js                  派生血缘与生成台账
-    audio/audio.js              原生 WAV/BWF/AIFF 解析、封面提取与 FFT 声学特征计算
-    vst/vst_render.py           可选 VST3 离线渲染旁路脚本
-    assets/
-      ucs-v8.2.1.json           内置 UCS v8.2.1 官方中英双语分类数据（753 CatID）
-      icons/                    16 款可组合矢量与位图品牌图标
-      app.ico / app.png         应用主图标
+    main.js                     Main process, IPC, batch scan, low-spec guard, curtain/dock window, channel split
+    preload.js                  Strict contextBridge IPC allowlist
+    db.js                       SQLite WAL + FTS5 + 36-dim spectral feature store
+    ucs.js                      UCS v8.2.1 5-language parser & custom table support
+    peaks-worker.js             Background waveform peaks & 36-dim FFT worker
+    soundbox.js / records.js    Local Mirli/SoundBox bridge & derivation ledger
+    audio/audio.js              Native WAV/BWF/AIFF parser, lossless channel extractor, cover art & FFT
+    vst/vst_render.py           Optional isolated VST3 offline renderer (Python + pedalboard)
+    locales/                    5-language dictionaries, patterns & unified main-process ERR_* table
+    assets/                     UCS v8.2.1 5-lang JSON (753 CatIDs), 16 brand icons, app.ico
     renderer/
-      index.html                主界面与各功能抽屉
-      curtain-bar.html          顶部拉帘悬浮拉条无框窗口
-      style.css                 基础样式
-      studio-theme.css          Studio Pro 7 主题 / 7 强调色 / 5 质感 / 响应式布局
-      app.js                    渲染层主控（虚拟列表、波形、XY Control、通用撤回栈、多选拖出、快捷键）
-      ai.js                     AI 语义解析、智能库路由、中英文否定边界与听感微调
-      spectral-studio.js        36 维 FFT 离线频谱相似与静默后台索引
-      ucs-engine.js             UCS 规则匹配与标准命名引擎
-      ucs-hub.js                独立「UCS 智能整理导出」中心
-      workflow-studio.js        Sound Basket 声音收集篮与智能集合
-      import-manager.js         背压流式大库导入与可拖动圆环进度球
-      ui-studio.js              主题 / 强调色 / 图标 / 三态窗口 / 实时频谱仪与输出电平表
-      xy-config.js              XY Control 正交映射与场景配置
-      fx.js / sampler.js / synth.js   Web Audio 实时与离线 DSP 引擎
-  build_dist.ps1                Windows 便携版打包脚本
-  set_exe_icon.ps1              Win32 PE 多分辨率可执行图标写入脚本
-  package.json
-  README.md
-  LICENSE
-  THIRD_PARTY_NOTICES.md
-  快捷键.md
-  打包与跨平台说明.md
+      index.html                Main workbench & drawers
+      curtain-bar.html          4-edge magnetic draggable curtain bar window
+      style.css / studio-theme.css  Base styles, 7 themes, 5 surfaces, responsive & 460px docked layout
+      app.js                    Virtual list, waveform, playhead F/G fades, curve bending, Varispeed, undo, multi-drag
+      fx.js / sampler.js / synth.js  Real-time & offline Web Audio DSP (curves, Varispeed, 7-stage FX, sampler)
+      i18n.js                   Zero-dependency 5-language live DOM & runtime translator
+      ai.js                     Multilingual semantic search, library routing, negation & visual search
+      spectral-studio.js        36-dim FFT spectral similarity & throttled background indexer
+      ucs-engine.js / ucs-hub.js  UCS matcher & safe copy-rename organizer
+      ab-compare.js / ab-render.js  6-track A–F multi-compare & 6-color live FFT
+      import-manager.js         Backpressure streaming import, persistent orb, quick toolbox & crash resume
+      workflow-studio.js        Sound Basket & Smart Collections
+      studio-enhancements.js    Compound filters, custom columns/inspector, ratings/notes & smart relink
+      ui-studio.js / xy-config.js  Themes, icons, 3-state window, live spectrum, OUT meter & XY Control
+  docs/                         Localized READMEs (zh-CN, zh-TW, ja-JP, ko-KR)
+  build_dist.ps1 / set_exe_icon.ps1
 ```
 
 ---
 
-## 常见问题
+## FAQ
 
-- **双击无反应或启动瞬间闪退（`0xc0000005`）**：解压路径里包含中文或非 ASCII 字符，移到 `D:\SoundBin` 等纯英文路径即可。
-- **主列表多选拖进 DAW 没反应或顺序不对**：请按住**任意一条已高亮选中的行**直接拖拽（不要拖动未选中的行），也可拖动列表底部的 `⠿ 拖入 DAW` 胶囊；拖出顺序严格与当前列表顺序一致。
-- **AI 检索提示未配置密钥**：在 `设置 → AI 与插件`（或 AI 面板顶部「管理…」）填入 DeepSeek / OpenAI / Ollama 接口与密钥即可；只想离线使用时，直接在 AI 面板切换到「纯本地离线」。
-- **素材显示「文件缺失」**：文件被移动或外置盘未挂载。挂载回原盘符后 SoundBin 会自动找回，也可右键单条点击「重新检查这个文件」。
-- **VST3 扫描不到或渲染失败**：仅支持 64 位 VST3 效果器（不含纯乐器），Waves 外壳首次扫描耗时较长，请耐心等待状态提示。
-
----
-
-## License 与第三方声明
-
-- SoundBin 源代码采用 **[MIT License](LICENSE)** 开源。
-- 内置的官方 **UCS v8.2.1** 规范表、Electron、SQLite、可选本地生成器 **Mirli / SoundBox** 与可选 VST3 旁路组件 **pedalboard** 等第三方版权与授权边界，详见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。
+- **App fails to start (`0xc0000005`)**: Move the folder to a pure ASCII path (e.g., `D:\SoundBin`).
+- **Multi-select drag only drags one file**: Drag from any *highlighted* selected row (or the bottom `⠿ Drag to DAW` pill). Order strictly matches the current list.
+- **No AI API key configured**: Add DeepSeek / OpenAI / Ollama credentials under `Settings → AI & Plugins`, or switch AI Search to **Offline** mode.
+- **Missing files banner**: Reconnect the external drive or use **Smart Relink** (banner or library right-click) to remap moved folders automatically.
+- **VST3 scan / render issues**: Only 64-bit VST3 *effects* are supported; initial Waves shell scans may take a moment.
 
 ---
 
-**SoundBin 2.1.11** · 用声音设计师的直觉重构音效工作流。
+## License & Third-Party Notices
+
+Licensed under the **GNU General Public License v3.0 ([LICENSE](LICENSE))**. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party licenses and acknowledgments.
