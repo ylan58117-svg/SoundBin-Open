@@ -263,6 +263,78 @@ export const STUDIO_THEMES = [
       specFillBot: 'rgba(251, 146, 60, 0.03)',
       specPeak: 'rgba(52, 211, 153, 0.82)'
     }
+  },
+  {
+    id: 'apple-light',
+    name: 'macOS 浅色',
+    tag: '3.0 苹果风 · Finder 浅色',
+    desc: '通透磨砂浅灰侧栏、纯白清单与苹果蓝胶囊控件，致敬 macOS / Logic Pro 极简美学',
+    swatches: ['#f5f5f7', '#ffffff', '#007aff', '#34c759'],
+    overlay: { color: '#f5f5f7', symbolColor: '#1d1d1f', height: 42 },
+    wave: {
+      bg: '#f7f8fa',
+      rulerBg: '#eef0f4',
+      rulerLine: 'rgba(60, 60, 67, 0.11)',
+      rulerText: 'rgba(60, 60, 67, 0.56)',
+      grid: 'rgba(60, 60, 67, 0.06)',
+      zeroLine: 'rgba(60, 60, 67, 0.09)',
+      tintL: '0, 122, 255',
+      tintR: '88, 86, 214',
+      strokeL: 'rgba(0, 112, 240, 0.86)',
+      strokeR: 'rgba(88, 86, 214, 0.70)',
+      laneBadgeBg: 'rgba(255, 255, 255, 0.88)',
+      laneBadgeTx: 'rgba(29, 29, 31, 0.84)',
+      playedFill: 'rgba(52, 199, 89, 0.11)',
+      playedGlow: 'rgba(52, 199, 89, 0.24)',
+      hoverLine: 'rgba(60, 60, 67, 0.24)',
+      head: '#ff3b30',
+      headBubble: 'rgba(255, 59, 48, 0.95)',
+      headText: '#ffffff',
+      selDim: 'rgba(29, 29, 31, 0.16)',
+      selStroke: '#ff9500',
+      selPillBg: 'rgba(255, 149, 0, 0.16)',
+      selPillTx: '#b25e00',
+      specLine: '#007aff',
+      specFillTop: 'rgba(0, 122, 255, 0.24)',
+      specFillBot: 'rgba(88, 86, 214, 0.02)',
+      specPeak: 'rgba(52, 199, 89, 0.78)'
+    }
+  },
+  {
+    id: 'apple-dark',
+    name: 'macOS 深色',
+    tag: '3.0 苹果风 · Logic 深色',
+    desc: '深炭磨砂侧栏、1px 极细描边与 Apple Dark 蓝绿配色，柔和耐看的苹果暗黑工作台',
+    swatches: ['#1c1c1e', '#2c2c2e', '#0a84ff', '#30d158'],
+    overlay: { color: '#1c1c1e', symbolColor: '#e5e5ea', height: 42 },
+    wave: {
+      bg: '#141416',
+      rulerBg: '#1c1c1e',
+      rulerLine: 'rgba(235, 235, 245, 0.10)',
+      rulerText: 'rgba(235, 235, 245, 0.48)',
+      grid: 'rgba(235, 235, 245, 0.055)',
+      zeroLine: 'rgba(235, 235, 245, 0.08)',
+      tintL: '10, 132, 255',
+      tintR: '100, 210, 255',
+      strokeL: 'rgba(64, 156, 255, 0.88)',
+      strokeR: 'rgba(100, 210, 255, 0.72)',
+      laneBadgeBg: 'rgba(28, 28, 30, 0.86)',
+      laneBadgeTx: 'rgba(235, 235, 245, 0.86)',
+      playedFill: 'rgba(48, 209, 88, 0.10)',
+      playedGlow: 'rgba(48, 209, 88, 0.25)',
+      hoverLine: 'rgba(235, 235, 245, 0.26)',
+      head: '#ff453a',
+      headBubble: 'rgba(255, 69, 58, 0.95)',
+      headText: '#ffffff',
+      selDim: 'rgba(0, 0, 0, 0.50)',
+      selStroke: '#ff9f0a',
+      selPillBg: 'rgba(255, 159, 10, 0.18)',
+      selPillTx: '#ffd166',
+      specLine: '#0a84ff',
+      specFillTop: 'rgba(10, 132, 255, 0.30)',
+      specFillBot: 'rgba(100, 210, 255, 0.03)',
+      specPeak: 'rgba(48, 209, 88, 0.82)'
+    }
   }
 ];
 
@@ -287,7 +359,7 @@ export function getActiveTheme() {
 
 export function getWavePalette() {
   const base = getActiveTheme().wave;
-  if (currentThemeId !== 'light-studio' && appearanceState.accentSync && ACCENT_WAVE_OVERRIDES[appearanceState.accentPalette]) {
+  if (currentThemeId !== 'light-studio' && currentThemeId !== 'apple-light' && currentThemeId !== 'apple-dark' && appearanceState.accentSync && ACCENT_WAVE_OVERRIDES[appearanceState.accentPalette]) {
     return { ...base, ...ACCENT_WAVE_OVERRIDES[appearanceState.accentPalette], waveStyle: appearanceState.waveStyle };
   }
   return { ...base, waveStyle: appearanceState.waveStyle };

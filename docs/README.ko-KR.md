@@ -12,7 +12,7 @@
 > 여러 드라이브에 흩어진 방대한 효과음을 하나의 고속 작업 공간에 모아 밀리초 단위로 검색하고, 비파괴로 실시간 가공하며, UCS 규칙으로 정리한 뒤 DAW 타임라인으로 바로 드래그하세요.
 > **파일 복사 없는 가져오기, 원본 오디오 0바이트 수정** — SoundBin은 마스터 라이브러리를 안전하게 보호합니다.
 
-[![Version](https://img.shields.io/badge/version-2.7.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.0.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#설치-및-빠른-시작)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-5개-언어-정리-및-안전-내보내기)
@@ -43,13 +43,24 @@
 
 ## 스크린샷
 
-| 라이브러리와 파형 | XY Control |
-|---|---|
-| ![SoundBin 라이브러리, 파형, 정보 패널](../assets/screenshots/01-library.png) | ![XY Control EQ와 게인 매핑](../assets/screenshots/02-xy-control.png) |
-
-| 멀티 비교 | AI Studio |
-|---|---|
-| ![4트랙 멀티 비교 화면](../assets/screenshots/03-multi-compare.png) | ![AI Studio 의미 기반 검색](../assets/screenshots/04-ai-studio.png) |
+<table>
+  <tr>
+    <td align="center"><b>라이브러리 및 UCS 필터</b></td>
+    <td align="center"><b>XY Control</b></td>
+  </tr>
+  <tr>
+    <td><img src="../assets/screenshots/01-library.png" alt="SoundBin 3.0 라이브러리 및 UCS 필터"></td>
+    <td><img src="../assets/screenshots/02-xy-control.png" alt="SoundBin 3.0 XY Control 리버브 조절"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>5트랙 비교</b></td>
+    <td align="center"><b>AI Studio</b></td>
+  </tr>
+  <tr>
+    <td><img src="../assets/screenshots/03-multi-compare.png" alt="SoundBin 3.0 5트랙 비교"></td>
+    <td><img src="../assets/screenshots/04-ai-studio.png" alt="SoundBin 3.0 AI Studio"></td>
+  </tr>
+</table>
 
 ---
 
@@ -130,16 +141,22 @@
 ## 6. 테마 맞춤 설정 및 5개 언어 실시간 전환
 
 - **5개 언어 재시작 없는 즉시 전환**: 신규 설치 기본값은 **English (`en-US`)**이며 `설정 → 일반 → 언어`에서 **English / 简体中文 / 繁體中文 / 日本語 / 한국어**를 언제든 전환 가능(사용자 파일명·경로·메모 100% 보존).
-- **Studio Pro 디자인**: 7개 테마, 7개 강조색, 5종 배경 질감, 랙/글래스 전환, 16종 브랜드 아이콘, 설정 JSON 가져오기/내보내기.
+- **Studio Pro & macOS 디자인**: **macOS 라이트 / 다크** 포함 9개 테마, 7개 강조색, 5종 배경 질감, 랙/글래스 전환, 16종 브랜드 아이콘, 설정 JSON 가져오기/내보내기.
 
 ---
 
 ## 설치 및 빠른 시작
 
-1. [SoundBin-2.7.0-Windows-x64.zip](https://github.com/ylan58117-svg/SoundBin-Open/releases/download/v2.7.0/SoundBin-2.7.0-Windows-x64.zip) 다운로드.
+### Windows x64 포터블
+1. [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases)에서 `SoundBin-3.0.0-Windows-x64.zip` 다운로드.
 2. **`D:\SoundBin`처럼 순수 영문(ASCII) 경로에 압축 해제**(경로에 한글 등 비-ASCII 문자가 있으면 Electron 시작 오류 `0xc0000005`가 발생할 수 있습니다).
 3. `SoundBin.exe` 더블클릭으로 즉시 실행(Node.js 등 별도 설치 불필요).
-- **권장 사양**: 64-bit Windows 10 / 11, RAM 8 GB 이상 권장(4 GB / 4코어 이하는 저사양 보호 자동 활성화).
+
+### macOS (Apple Silicon `arm64` / Intel `x64`)
+- **Homebrew Cask**: `brew install --cask ./packaging/homebrew/soundbin.rb` (자동 격리 해제)
+- **직접 다운로드**: `SoundBin-3.0.0-macOS-arm64.zip`(또는 `x64`)을 `/Applications`로 이동한 뒤 터미널에서 최초 1회 `xattr -cr /Applications/SoundBin.app` 실행 후 실행.
+
+- **권장 사양**: 64-bit Windows 10 / 11 또는 macOS 12+(Apple Silicon / Intel), RAM 8 GB 이상 권장(4 GB / 4코어 이하는 저사양 보호, 25만 건 / 멀티 TB 라이브러리는 SQLite 가상 페이징 자동 활성화).
 
 ---
 

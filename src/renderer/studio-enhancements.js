@@ -100,8 +100,14 @@ export function matchAdvFilter(it, f, extOfFn) {
     if (f.rating === '0' && r > 0) return false;
   }
   if (f.ucsCat) {
-    const u = String(it.ucs?.category || it.ucs?.catShort || it.ucsCatId || '').toUpperCase();
-    if (!u || !u.startsWith(f.ucsCat)) return false;
+    const want = String(f.ucsCat).toUpperCase();
+    const tags = Array.isArray(it.ucsTags) ? it.ucsTags : null;
+    if (tags && tags.includes(want)) {
+      /* 命中三层离线预打标索引 */
+    } else {
+      const u = String(it.ucs?.category || it.ucs?.catShort || it.ucsCatId || '').toUpperCase();
+      if (!u || !u.startsWith(want)) return false;
+    }
   }
   return true;
 }
@@ -168,8 +174,8 @@ export const LIST_COL_DEFS = [
   { key: 'art', label: '封面', min: 24, def: '28px', lock: true },
   { key: 'name', label: '名称', min: 80, def: 'minmax(112px, 2.3fr)', lock: true },
   { key: 'desc', label: '描述', min: 40, def: 'minmax(44px, 0.9fr)' },
-  { key: 'rating', label: '评分', min: 60, def: '64px' },
-  { key: 'dur', label: '时长', min: 44, def: '54px' },
+  { key: 'rating', label: '评分', min: 68, def: '78px' },
+  { key: 'dur', label: '时长', min: 58, def: '70px' },
   { key: 'fmt', label: '格式', min: 34, def: '38px' },
   { key: 'sr', label: '采样率', min: 40, def: '44px' },
   { key: 'bd', label: '位深', min: 28, def: '32px' },
@@ -199,25 +205,32 @@ function normPath(p) {
  * 1) 优先按相对子路径后缀（保留原始子目录结构，避免同名文件错配）与最长公共根前缀映射；
  * 2) 若文件夹扁平化或重组，再退回“同名 + 同大小”与“唯一同名”兜底。
  */
-export function planSmartRelink(missingList, scannedFiles, newRoot) {
-  const normRoot = normPath(newRoot);
-  const rootLow = normRoot.toLowerCase();
-  const byRel = new Map();   // lowercase relative path from newRoot -> { path, size }
+export function planSmartRelink(missingList, scannedFiles, newRoots) {
+  const roots = (Array.isArray(newRoots) ? newRoots : [newRoots])
+    .filter((r) => typeof r === 'string' && r)
+    .map((r) => normPath(r).toLowerCase())
+    .sort((a, b) => b.length - a.length);
+  const byRel = new Map();   // lowercase relative path from any selected root -> { path, size }
   const byName = new Map();  // lowercase filename -> [{ path, size, normLow }]
 
   for (const f of (scannedFiles || [])) {
     if (!f || !f.path) continue;
     const np = normPath(f.path);
     const low = np.toLowerCase();
-    const rel = low.startsWith(rootLow + '/') ? low.slice(rootLow.length + 1) : '';
-    if (rel) byRel.set(rel, { path: f.path, size: Number(f.size) || 0 });
+    for (const rootLow of roots) {
+      if (low.startsWith(rootLow + '/')) {
+        const rel = low.slice(rootLow.length + 1);
+        if (rel && !byRel.has(rel)) byRel.set(rel, { path: f.path, size: Number(f.size) || 0 });
+        break;
+      }
+    }
     const nm = String(f.name || np.split('/').pop() || '').toLowerCase();
     if (!nm) continue;
     if (!byName.has(nm)) byName.set(nm, []);
     byName.get(nm).push({ path: f.path, size: Number(f.size) || 0, normLow: low });
   }
 
-  // 第一遍：找出每个缺失项相对路径后缀匹配，并反推最常见的 oldPrefix -> newRoot
+  // 第一遍：按完整相对路径后缀从最深到最浅逐级匹配（解除 5 层目录深度硬上限）
   const prefixVotes = new Map();
   const pairs = [];
   const matchedSet = new Set();
@@ -227,8 +240,7 @@ export function planSmartRelink(missingList, scannedFiles, newRoot) {
   for (const it of (missingList || [])) {
     const oldLow = normPath(it.path).toLowerCase();
     const parts = oldLow.split('/');
-    // 从最深相对路径往上试（最多尝试 5 层子目录后缀）
-    for (let k = Math.max(1, parts.length - 6); k < parts.length; k++) {
+    for (let k = 1; k < parts.length; k++) {
       const suffix = parts.slice(k).join('/');
       const hit = byRel.get(suffix);
       if (hit && (!it.size || hit.size === it.size || byRel.size > 0)) {

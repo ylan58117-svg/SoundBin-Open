@@ -1,0 +1,97 @@
+name: Build & Release SoundBin (Windows + macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x64
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax check
+        run: find src -name "*.js" -print0 | xargs -0 -n1 node --check
+      - name: Build macOS (${{ matrix.arch }})
+        run: bash scripts/build_mac.sh ${{ matrix.arch }}
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: soundbin-macos-${{ matrix.arch }}
+          path: |
+            dist/mac-${{ matrix.arch }}/SoundBin-*-macOS-${{ matrix.arch }}.zip
+            dist/mac-${{ matrix.arch }}/SoundBin-*-macOS-${{ matrix.arch }}.dmg
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax check
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path src -Recurse -Filter *.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+      - name: Download Electron Windows x64 runtime
+        shell: pwsh
+        run: |
+          $ver = "44.9.1"
+          $zip = "$env:TEMP\electron-v$ver-win32-x64.zip"
+          Invoke-WebRequest -Uri "https://github.com/electron/electron/releases/download/v$ver/electron-v$ver-win32-x64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "runtime" -Force
+      - name: Build Windows portable zip
+        shell: pwsh
+        run: |
+          $appVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $stage = "dist\SoundBin"
+          New-Item -ItemType Directory -Path "$stage\resources\app" -Force | Out-Null
+          robocopy "runtime" $stage /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          Copy-Item package.json, LICENSE, README.md "$stage\resources\app\" -Force
+          robocopy "src" "$stage\resources\app\src" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          Remove-Item "$stage\resources\default_app.asar" -Force -ErrorAction SilentlyContinue
+          Rename-Item "$stage\electron.exe" "SoundBin.exe" -Force
+          if (Test-Path "set_exe_icon.ps1") { powershell -ExecutionPolicy Bypass -File .\set_exe_icon.ps1 -ExePath "$stage\SoundBin.exe" }
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\SoundBin-$appVer-Windows-x64.zip" -Force
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soundbin-windows-x64
+          path: dist/SoundBin-*-Windows-x64.zip
+
+  publish-release:
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

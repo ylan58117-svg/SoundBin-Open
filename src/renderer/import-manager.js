@@ -9,7 +9,7 @@
    ========================================================================== */
 
 const RING_CIRC = 2 * Math.PI * 17; // r=17 -> 106.814
-const POS_KEY = 'sbImportFloatPosV2';
+const POS_KEY = 'sbImportFloatPosV3';
 
 export function createImportManager({ sb, state, addFilesChunk, probeItem, probeBatch, flushView, flushDbChunk, isPlaybackBusy, onProgressUi, onImportStateChange, toolbox, toast }) {
   const root = ensureDom();
@@ -171,26 +171,18 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
 
   function placeAtSidebarDefault() {
     if (root.classList.contains('custom-pos')) { syncTipSide(); return; }
-    const catEl = document.getElementById('catTitle') || document.getElementById('categoryList');
-    const catSec = catEl && catEl.closest ? catEl.closest('.side-section') : null;
-    const sideEl = document.querySelector('.sidebar');
-    let left = 16;
-    let top = 360;
-    if (sideEl) {
-      const sr = sideEl.getBoundingClientRect();
-      if (sr.width > 60) left = Math.max(12, Math.round(sr.right - 54));
-    }
-    if (catSec) {
-      const box = catSec.getBoundingClientRect();
-      // 固定放在左侧「分类」区块内部的右下角留白处，严格位于「格式 / WAV」上方且不挡左侧文字
-      if (box.height > 70) {
-        top = Math.round(box.bottom - 48);
-      } else if (box.top > 40) {
-        top = Math.round(box.top + 30);
+    // 3.0.0 默认停靠在主列表左下角（紧贴左侧「分类」栏右边缘、严格位于波形台上方，既第一时间可见又绝不遮挡侧栏计数与格式）
+    const listEl = document.querySelector('.list-body') || document.querySelector('.content');
+    const waveEl = document.getElementById('wavePanel');
+    const waveTop = waveEl ? waveEl.getBoundingClientRect().top : (window.innerHeight - 280);
+    let left = 240;
+    let top = Math.max(54, Math.round(waveTop - 56));
+    if (listEl) {
+      const lr = listEl.getBoundingClientRect();
+      if (lr.width > 120 && lr.height > 70) {
+        left = Math.round(lr.left + 12);
+        top = Math.round(Math.min(lr.bottom, waveTop) - 54);
       }
-    } else if (catEl) {
-      const cr = catEl.getBoundingClientRect();
-      if (cr.top > 40) top = Math.round(cr.top + 88);
     }
     const p = clampPos(left, top);
     root.style.left = p.left + 'px';
@@ -213,7 +205,14 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
 
   try {
     const savedPos = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
-    if (savedPos) applyCustomPos(savedPos);
+    const sideEl = document.querySelector('.sidebar');
+    const sideRight = sideEl ? sideEl.getBoundingClientRect().right : 230;
+    // 2.9.0 若旧版缓存的悬浮球坐标压在左侧栏底部统计区上，自动迁回列表右下角默认位
+    if (savedPos && Number.isFinite(savedPos.left) && savedPos.left < sideRight + 6 && savedPos.top > window.innerHeight * 0.45) {
+      try { localStorage.removeItem(POS_KEY); } catch { /* ignore */ }
+    } else if (savedPos) {
+      applyCustomPos(savedPos);
+    }
   } catch { /* ignore */ }
 
   function bindDrag(handle, onClickNoDrag) {
@@ -298,14 +297,22 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     if (active && !active.done) return;
     setExpanded(false);
   });
-  window.addEventListener('resize', () => {
+  const repositionIfDefault = () => {
     if (root.classList.contains('custom-pos')) {
       const r = root.getBoundingClientRect();
       applyCustomPos({ left: r.left, top: r.top });
     } else if (!root.classList.contains('hidden')) {
       placeAtSidebarDefault();
     }
-  });
+  };
+  window.addEventListener('resize', repositionIfDefault);
+  if (typeof ResizeObserver === 'function') {
+    const listTarget = document.querySelector('.list-body') || document.querySelector('.content');
+    if (listTarget) {
+      const ro = new ResizeObserver(() => repositionIfDefault());
+      ro.observe(listTarget);
+    }
+  }
 
   function scheduleDockRender(immediate = false) {
     if (immediate) {
@@ -683,10 +690,23 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     root.classList.remove('hidden');
     setExpanded(false);
     placeAtSidebarDefault();
+    triggerImportAttention();
     scheduleDockRender(true);
     await new Promise((r) => requestAnimationFrame(r));
     await sb.invoke('import:scan-start', { jobId: id, targets });
     return active;
+  }
+
+  let attentionTimer = 0;
+  function triggerImportAttention() {
+    if (attentionTimer) { clearTimeout(attentionTimer); attentionTimer = 0; }
+    root.classList.remove('imp-attention');
+    void root.offsetWidth;
+    root.classList.add('imp-attention');
+    attentionTimer = setTimeout(() => {
+      attentionTimer = 0;
+      root.classList.remove('imp-attention');
+    }, 3200);
   }
 
   function refreshToolbox() {

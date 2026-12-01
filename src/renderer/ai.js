@@ -547,27 +547,36 @@ export function buildAgentMessages(query, rows, opts = {}) {
   ];
 }
 
-/** 从模型的回包里抠出 picks，容忍 ```json 代码块、前后废话。 */
+/** 从模型的回包里抠出 picks，容忍 <think>、```json 代码块、前后废话与常见字段变体。 */
 export function parseAgentReply(text) {
-  const raw = String(text || '');
-  const start = raw.indexOf('{');
-  const end = raw.lastIndexOf('}');
+  const raw = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const body = fenced ? fenced[1] : raw;
+  const start = body.indexOf('{');
+  const end = body.lastIndexOf('}');
   if (start < 0 || end <= start) return { picks: [], note: '', error: '模型没有返回 JSON' };
   let obj;
   try {
-    obj = JSON.parse(raw.slice(start, end + 1));
+    obj = JSON.parse(body.slice(start, end + 1));
   } catch {
     return { picks: [], note: '', error: 'JSON 解析失败' };
   }
-  const picks = Array.isArray(obj.picks) ? obj.picks : (Array.isArray(obj.results) ? obj.results : []);
+  const picks = Array.isArray(obj.picks) ? obj.picks
+    : Array.isArray(obj.results) ? obj.results
+    : Array.isArray(obj.items) ? obj.items
+    : Array.isArray(obj.matches) ? obj.matches : [];
   const clean = [];
   for (const p of picks) {
     if (!p) continue;
-    const id = p.id || p.path || p.name;
-    if (typeof id !== 'string' || !id) continue;
+    if (typeof p === 'string') {
+      clean.push({ id: p.trim(), score: 70, reason: '' });
+      continue;
+    }
+    const id = p.id || p.path || p.file || p.name;
+    if (typeof id !== 'string' || !id.trim()) continue;
     const score = Number(p.score);
     clean.push({
-      id,
+      id: id.trim(),
       score: Number.isFinite(score) ? Math.max(0, Math.min(100, score)) : 50,
       reason: typeof p.reason === 'string' ? p.reason : ''
     });
@@ -575,18 +584,31 @@ export function parseAgentReply(text) {
   return { picks: clean, note: typeof obj.note === 'string' ? obj.note : '', error: '' };
 }
 
-/** 把 Agent 的 picks 映射回条目（允许模型返回相对宽松的 id）。 */
+/** 把 Agent 的 picks 映射回条目（支持反斜杠、大小写与纯文件名宽松匹配）。 */
 export function resolvePicks(picks, items) {
   const byPath = new Map();
+  const byPathLow = new Map();
   const byName = new Map();
+  const byNameLow = new Map();
   for (const it of items) {
+    const fwd = it.path.replace(/\\/g, '/');
     byPath.set(it.path, it);
-    byPath.set(it.path.replace(/\\/g, '/'), it);
+    byPath.set(fwd, it);
+    byPathLow.set(fwd.toLowerCase(), it);
     byName.set(it.name, it);
+    byNameLow.set(it.name.toLowerCase(), it);
   }
   const out = [];
   for (const p of picks) {
-    const it = byPath.get(p.id) || byPath.get(p.id.replace(/\//g, '\\')) || byName.get(p.id) || byName.get(baseName(p.id));
+    const pid = String(p.id || '').trim().replace(/^["']+|["']+$/g, '');
+    const fwd = pid.replace(/\\/g, '/');
+    const bn = baseName(pid);
+    const it = byPath.get(pid)
+      || byPath.get(pid.replace(/\//g, '\\'))
+      || byPathLow.get(fwd.toLowerCase())
+      || byName.get(pid)
+      || byName.get(bn)
+      || byNameLow.get(bn.toLowerCase());
     if (!it) continue;
     if (out.some((o) => o.item === it)) continue;
     out.push({ item: it, score: p.score / 100, pct: Math.round(p.score), reason: p.reason, agent: true });

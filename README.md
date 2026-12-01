@@ -12,8 +12,8 @@
 > Bring scattered audio libraries from any drive into one fast workspace—search in milliseconds, audition & shape non-destructively, organize by UCS, and drag straight onto your DAW timeline.
 > **Zero-copy import. Zero modification to original files.** SoundBin always protects your master library.
 
-[![Version](https://img.shields.io/badge/version-2.7.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#installation--quick-start)
+[![Version](https://img.shields.io/badge/version-3.0.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#installation--quick-start)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#ucs-v821-organizer--safe-export)
 [![i18n](https://img.shields.io/badge/i18n-EN%20%7C%20简中%20%7C%20繁中%20%7C%20日本語%20%7C%20한국어-6366f1)](#interface-themes--5-language-i18n)
@@ -43,13 +43,24 @@
 
 ## Screenshots
 
-| Library & waveform | XY Control |
-|---|---|
-| ![SoundBin library with waveform and inspector](assets/screenshots/01-library.png) | ![XY Control EQ and gain mapping](assets/screenshots/02-xy-control.png) |
-
-| Multi-Compare | AI Studio |
-|---|---|
-| ![Four-track multi-compare view](assets/screenshots/03-multi-compare.png) | ![AI Studio semantic search](assets/screenshots/04-ai-studio.png) |
+<table>
+  <tr>
+    <td align="center"><b>Library &amp; UCS Filter</b></td>
+    <td align="center"><b>XY Control</b></td>
+  </tr>
+  <tr>
+    <td><img src="assets/screenshots/01-library.png" alt="SoundBin 3.0 library with UCS filter"></td>
+    <td><img src="assets/screenshots/02-xy-control.png" alt="SoundBin 3.0 XY Control reverb shaping"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>5-Track Multi-Compare</b></td>
+    <td align="center"><b>AI Studio</b></td>
+  </tr>
+  <tr>
+    <td><img src="assets/screenshots/03-multi-compare.png" alt="SoundBin 3.0 five-track multi-compare"></td>
+    <td><img src="assets/screenshots/04-ai-studio.png" alt="SoundBin 3.0 AI Studio"></td>
+  </tr>
+</table>
 
 ---
 
@@ -63,10 +74,10 @@
 
 ## 1. Library Engine, Streaming Import & Low-Spec Protection
 
-- **High-Speed SQLite WAL + FTS5 Engine**: Handles tens of thousands of assets effortlessly with backpressure streaming scan, 8× batch metadata probing, and automatic nested folder-tree category building.
-- **Persistent Draggable Floating Orb & Quick Toolbox**:
-  - Always accessible and freely draggable with saved position.
-  - Shows a live circular progress ring during imports with true scan-stage pause and **crash/interrupted-exit auto-recovery** (relaunching after an unexpected exit highlights an amber `!` badge to resume remaining files with one click).
+- **Multi-TB SQLite WAL + FTS5 Virtual-Paging Engine**: Built for professional multi-TB / 250,000+ asset libraries with chunked streaming load (bypassing the 512 MB V8 JSON limit), automatic SQLite virtual paging (`≥ 150k` items), 256-bucket sharded 2 ms waveform peak cache, Top-K streaming spectral search, and backpressure directory scanning.
+- **Sidebar-Docked Floating Orb & Quick Toolbox**:
+  - Docks right next to the **Categories** sidebar edge by default (freely draggable with saved position).
+  - Pulses 3 times with an auto-popping progress tip when import begins, showing a live circular progress ring, scan-stage pause, and **crash/interrupted-exit auto-recovery** (amber `!` badge to resume remaining files with one click).
   - When idle, click to open the **Quick Studio Toolbox**: instant FX preset switcher/bypass, Skip Silence / Fade / Pitch toggles, one-click library backup, cache cleaner with live size readout, background spectral toggle, and Low-Spec Guard switch.
 - **Low-Spec Anti-Freeze Protection**: Automatically detects systems with `≤8 GB RAM` or `≤4 CPU cores` (also manually selectable in Settings: Auto / On / Off), dynamically throttling probe & peak workers, using viewport lazy probing on startup instead of full-library storms, adding 5.5 s bad-sector/sleeping-drive timeout breakers, and pausing background spectral indexing during imports.
 - **1–5★ Ratings, Notes & Optional Sidecar Sync**: Click stars inline or edit notes in the Inspector (with `Ctrl+Z` undo). Optionally enable `.soundbin.meta.json` folder sidecars to sync ratings and notes across machines without ever touching audio files.
@@ -92,7 +103,7 @@
 
 ## 3. Waveform Audition, Non-Destructive Shaping & Multi-Channel Split
 
-- **Clean Two-Tier Deck Layout**: Waveform header focuses on view & analysis (`Zoom`, `Wave Auto`, `Live Spectrum`, `Export Selection`, `Find Similar`, `XY Control`, `Multi-Compare`), while the centered bottom transport strip holds playback & shaping controls (`Loop`, `Mono`, `Skip Silence`, `Fade`, `Pitch`), cleanly wrapping into 2 compact rows in 460 px narrow/docked mode.
+- **Clean Two-Tier Deck Layout & Full-Bright Waveform Above Drawers**: Waveform header focuses on view, analysis & direct DAW handoff (`⠿ Drag to DAW`, `Zoom`, `Wave Auto`, `Live Spectrum`, `Export Selection`, `Find Similar`, `XY Control`, `Multi-Compare`), while the bottom transport strip holds playback & shaping controls (`Loop`, `Mono`, `Skip Silence`, `Fade`, `Pitch`). Even when AI Search, Find Similar, or Sound Basket drawers are open, the waveform deck stays **100% full-bright and interactive** above the drawer scrim.
 - **Auto-Skip Leading Silence (`Skip Sil`)**: Sub-millisecond peak-envelope attack detector with 6 ms pre-roll protection and translucent amber skip zone—jumps straight to the transient on play/loop and automatically yields to manual trim selections.
 - **Playhead `F / G` Fades, 4 Independent Curves & Direct Bend**:
   - Click waveform to position playhead → press **`F`** to fade-in from start (or selection start) to playhead; press **`G`** to fade-out from playhead to end (auto-compressing the opposite fade if they cross); **`Shift+F` / `Shift+G`** clear fade-in / fade-out individually.
@@ -137,20 +148,36 @@ Open via top-bar **UCS Organize** or `Ctrl+U`:
 ## 6. Interface, Themes & 5-Language i18n
 
 - **5 Languages, Live Restart-Free Switching**: Defaults to **English (`en-US`)** on fresh installs; switch anytime in `Settings → General → Interface Language` between **English / 简体中文 / 繁體中文 / 日本語 / 한국어**. User filenames, paths, custom libraries/categories, and notes remain 100% untouched.
-- **Studio Pro Personalization**: 7 acoustic themes, 7 accent colors, 5 background textures, Rack / Glass surfaces, 16 brand icons (synced to taskbar and `.exe`), and JSON preference import/export (auto-strips keys and library paths).
+- **Studio Pro & Apple macOS Personalization**: **9 acoustic & Apple themes**—including **macOS Light** (Finder Vibrancy frosted sidebar, pure white list, Apple Blue `#007AFF` pills) and **macOS Dark** (Logic-inspired charcoal vibrancy & `#0A84FF` accents)—plus 7 accent colors, 5 background textures, Rack / Glass surfaces, 16 brand icons, and JSON preference import/export (auto-strips keys and library paths).
 
 ---
 
 ## Installation & Quick Start
 
-### Portable Build (Recommended)
-1. Download [SoundBin-2.7.0-Windows-x64.zip](https://github.com/ylan58117-svg/SoundBin-Open/releases/download/v2.7.0/SoundBin-2.7.0-Windows-x64.zip).
+### Windows x64 Portable (Recommended)
+1. Download `SoundBin-3.0.0-Windows-x64.zip` from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
 2. **Extract to a pure ASCII path** such as `D:\SoundBin` (non-ASCII characters in the executable path can cause Electron startup error `0xc0000005`).
 3. Double-click `SoundBin.exe`. No Node.js or external runtime installation is needed.
 
+### macOS (Apple Silicon `arm64` & Intel `x64`)
+SoundBin for macOS is built cleanly via GitHub Actions with free open-source Ad-hoc signing (no \$99/yr Apple Developer paywall):
+
+- **Option A — Homebrew Cask (One-Command, Auto-Unquarantine)**:
+  ```bash
+  brew install --cask ./packaging/homebrew/soundbin.rb
+  ```
+- **Option B — Direct Download (`.zip` / `.dmg` from Releases)**:
+  1. Download `SoundBin-3.0.0-macOS-arm64.zip` (M1/M2/M3/M4) or `SoundBin-3.0.0-macOS-x64.zip` (Intel) from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
+  2. Unzip and move `SoundBin.app` into `/Applications`.
+  3. On first launch, clear the macOS Gatekeeper quarantine flag in Terminal (required once for unsigned open-source apps):
+     ```bash
+     xattr -cr /Applications/SoundBin.app
+     ```
+  4. Double-click `SoundBin.app` to launch.
+
 ### System Requirements
-- **OS**: 64-bit Windows 10 / 11.
-- **RAM**: 8 GB+ recommended (4 GB / 4-core systems are supported automatically via **Low-Spec Anti-Freeze Mode**).
+- **OS**: 64-bit Windows 10 / 11, or macOS 12+ (Apple Silicon & Intel).
+- **RAM**: 8 GB+ recommended (4 GB / 4-core systems are supported automatically via **Low-Spec Anti-Freeze Mode**; tested up to 250,000+ / multi-TB libraries via SQLite virtual paging).
 - **Optional Local SoundBox**: NVIDIA GPU with 6 GB+ VRAM if running Mirli locally.
 
 ### 5-Minute Workflow
@@ -201,8 +228,8 @@ Reads BWF `bext`, iXML, LIST-INFO, ID3, Vorbis/FLAC, MP4 tags, and embedded/fold
 ## Data Storage, Inheritance & Privacy
 
 - **Portable `data\` Folder**: Stores `soundbin.db` (SQLite WAL + FTS5 + 36-dim spectral features), `library.json`, encrypted `agent.json` / `gen-profiles.json`, `perf-prefs.json`, `import-session.json`, `generated\`, and disposable `cache\` (clearing cache never harms original files).
-- **Cross-Version Auto-Inheritance**: Upgrading to a newer portable release automatically inherits themes, language, and encrypted AI profiles from `%APPDATA%\SoundBin\shared\` (skipped when launching with `--user-data-dir` for sandboxed testing).
-- **Privacy First**: Local FFT spectral search, local SoundBox generation, and Offline AI mode send zero data over the network. API keys are encrypted via OS `safeStorage`.
+- **Cross-Version Auto-Inheritance & Encrypted Key Vault (`src/vault.js`)**: Upgrading to a newer release automatically inherits themes, language, and encrypted AI profiles from `%APPDATA%\SoundBin\shared\` (macOS: `~/Library/Application Support/SoundBin/shared/`), protected by **Windows DPAPI / macOS Keychain + AES-256-GCM** so keys survive every upgrade without re-entering.
+- **Privacy First**: Local FFT spectral search, local SoundBox generation, and Offline AI mode send zero data over the network.
 
 ---
 

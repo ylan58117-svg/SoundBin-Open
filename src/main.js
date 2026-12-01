@@ -1,5 +1,10 @@
 'use strict';
 
+// 2.9.0 扩容 libuv 磁盘线程池（默认仅 4 线程，大库后台巡检易堵死波形/封面交互 I/O）
+if (!process.env.UV_THREADPOOL_SIZE || Number(process.env.UV_THREADPOOL_SIZE) < 12) {
+  process.env.UV_THREADPOOL_SIZE = '12';
+}
+
 const { app, BrowserWindow, ipcMain, protocol, dialog, shell, Menu, screen, globalShortcut, safeStorage, nativeImage } = require('electron');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -14,7 +19,11 @@ const { createLibraryDb } = require('./db');
 const ucs = require('./ucs');
 const records = require('./records');
 const soundbox = require('./soundbox');
+const vault = require('./vault');
 const { getLang, setLang, normalizeLang, mTr, mainErr } = require('./locales/main-i18n');
+
+// 2.8.0 桌面音效工作台允许悬停直接试听，避免首次点击前被 Chromium 自动播放策略静音
+try { app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required'); } catch { /* ignore */ }
 
 // ---------------------------------------------------------------------------
 // Portable data directory
@@ -276,11 +285,26 @@ async function serveFile(filePath, rangeHeader) {
 // invalidates every cached file, which is cheaper than tracking a schema.
 const PEAK_MAGIC = 'SBP4';
 
+function peakCachePath(key) {
+  const bucket = String(key || '00').slice(0, 2);
+  return path.join(peakCacheDir(), bucket, key + '.bin');
+}
+
+function legacyPeakCachePath(key) {
+  return path.join(peakCacheDir(), key + '.bin');
+}
+
 async function loadPeakCache(key) {
-  const file = path.join(peakCacheDir(), key + '.bin');
+  let file = peakCachePath(key);
+  let buf = null;
   try {
-    const buf = await fsp.readFile(file);
-    if (buf.length < 20) return null;
+    buf = await fsp.readFile(file);
+  } catch {
+    file = legacyPeakCachePath(key);
+    try { buf = await fsp.readFile(file); } catch { return null; }
+  }
+  try {
+    if (!buf || buf.length < 20) return null;
     if (buf.toString('latin1', 0, 4) !== PEAK_MAGIC) return null;
     const binsPerSecond = buf.readUInt32LE(4);
     const channels = buf.readUInt32LE(8);
@@ -288,16 +312,62 @@ async function loadPeakCache(key) {
     const zcrCount = buf.readUInt32LE(16);
     const expected = bins * channels * 2 * 2;
     if (buf.length - 20 < expected) return null;
-    const data = new Int16Array(buf.buffer, buf.byteOffset + 20, bins * channels * 2);
+    const dataBuf = Buffer.from(buf.subarray(20, 20 + expected));
+    const data = new Int16Array(dataBuf.buffer, dataBuf.byteOffset, bins * channels * 2);
     let zcr = null;
     const zcrOff = 20 + expected;
     if (zcrCount > 0 && zcrCount <= 4096 && buf.length - zcrOff >= zcrCount * 4) {
-      const f = new Float32Array(buf.buffer, buf.byteOffset + zcrOff, zcrCount);
-      zcr = Array.from(f);
+      const zBuf = Buffer.from(buf.subarray(zcrOff, zcrOff + zcrCount * 4));
+      zcr = Array.from(new Float32Array(zBuf.buffer, zBuf.byteOffset, zcrCount));
     }
     return { binsPerSecond, channels, bins, data, zcr };
   } catch {
     return null;
+  }
+}
+
+let peakWritesSincePrune = 0;
+let cachePruneRunning = false;
+
+async function pruneCacheLru(maxMB = 2048) {
+  if (cachePruneRunning) return { ok: false, busy: true };
+  const limitBytes = Math.max(128, Number(maxMB) || 2048) * 1024 * 1024;
+  cachePruneRunning = true;
+  try {
+    const files = [];
+    let total = 0;
+    const scanDirs = [peakCacheDir(), wavCacheDir(), clipCacheDir(), channelCacheDir(), path.join(cacheDir(), 'fx'), path.join(cacheDir(), 'sampler')];
+    const walk = async (dir) => {
+      let ents;
+      try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+      for (const e of ents) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) await walk(full);
+        else {
+          try {
+            const st = await fsp.stat(full);
+            total += st.size;
+            files.push({ full, size: st.size, mtimeMs: st.mtimeMs });
+          } catch { /* ignore */ }
+        }
+      }
+    };
+    for (const d of scanDirs) await walk(d);
+    if (total <= limitBytes) return { ok: true, total, removed: 0 };
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const target = Math.floor(limitBytes * 0.82);
+    let removed = 0;
+    for (const f of files) {
+      if (total <= target) break;
+      try {
+        await fsp.unlink(f.full);
+        total -= f.size;
+        removed++;
+      } catch { /* ignore */ }
+    }
+    return { ok: true, total, removed };
+  } finally {
+    cachePruneRunning = false;
   }
 }
 
@@ -313,7 +383,14 @@ async function savePeakCache(key, peaks) {
     const body = Buffer.from(peaks.data.buffer, peaks.data.byteOffset, peaks.data.byteLength);
     const parts = [head, body];
     if (zcr && zcr.length) parts.push(Buffer.from(Float32Array.from(zcr).buffer));
-    await fsp.writeFile(path.join(peakCacheDir(), key + '.bin'), Buffer.concat(parts));
+    const dest = peakCachePath(key);
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    await fsp.writeFile(dest, Buffer.concat(parts));
+    if (++peakWritesSincePrune >= 200) {
+      peakWritesSincePrune = 0;
+      const cap = (loadPerfPrefs().cacheMaxMB) || 2048;
+      setTimeout(() => { void pruneCacheLru(cap); }, 3000);
+    }
   } catch {
     /* cache is best-effort */
   }
@@ -343,7 +420,11 @@ function loadPerfPrefs() {
     ? saved.lowSpecMode : 'auto';
   const lowSpec = mode === 'on' ? true : (mode === 'off' ? false : AUTO_LOW_SPEC);
   const autoSpectral = (saved && typeof saved.autoSpectral === 'boolean') ? saved.autoSpectral : !lowSpec;
-  perfPrefsCache = { lowSpecMode: mode, autoSpectral };
+  const cacheMaxMB = (saved && Number.isFinite(Number(saved.cacheMaxMB)))
+    ? Math.max(256, Math.min(32768, Math.round(Number(saved.cacheMaxMB)))) : 2048;
+  const megaMode = (saved && (saved.megaMode === 'auto' || saved.megaMode === 'on' || saved.megaMode === 'off'))
+    ? saved.megaMode : 'auto';
+  perfPrefsCache = { lowSpecMode: mode, autoSpectral, cacheMaxMB, megaMode };
   return perfPrefsCache;
 }
 function isLowSpec() {
@@ -358,6 +439,8 @@ function getPerfSnapshot() {
     lowSpecMode: p.lowSpecMode,
     autoLowSpec: AUTO_LOW_SPEC,
     autoSpectral: !!p.autoSpectral,
+    cacheMaxMB: p.cacheMaxMB || 2048,
+    megaMode: p.megaMode || 'auto',
     cpus: CPU_COUNT,
     totalMemGB: TOTAL_MEM_GB
   };
@@ -369,6 +452,12 @@ function savePerfPrefs(patch) {
     next.lowSpecMode = patch.lowSpecMode;
   }
   if (patch && typeof patch.autoSpectral === 'boolean') next.autoSpectral = patch.autoSpectral;
+  if (patch && Number.isFinite(Number(patch.cacheMaxMB))) {
+    next.cacheMaxMB = Math.max(256, Math.min(32768, Math.round(Number(patch.cacheMaxMB))));
+  }
+  if (patch && (patch.megaMode === 'auto' || patch.megaMode === 'on' || patch.megaMode === 'off')) {
+    next.megaMode = patch.megaMode;
+  }
   perfPrefsCache = next;
   try {
     fs.mkdirSync(path.dirname(perfPrefsPath()), { recursive: true });
@@ -415,23 +504,35 @@ const withProbeLimit = makeLimiter(() => (isLowSpec() ? 4 : 16));
 const withPeaksLimit = makeLimiter(() => (isLowSpec() ? 2 : 4));
 const withReadLimit = makeLimiter(() => (isLowSpec() ? 2 : 4));
 
-// 峰值计算的线程池。低配机固定 1 线程，常规机留一个核给界面，最多 4 个。
+// 2.9.0 优先级线程池：交互波形（peaks/deep）优先插队，多核时始终给交互波形预留 1 条通道，绝不被后台频谱任务堵死
 function maxPeakWorkers() {
   return isLowSpec() ? 1 : Math.max(1, Math.min(4, CPU_COUNT - 1));
 }
 const peakWorkers = [];
-const peakQueue = [];
+const peakHighQueue = [];
+const peakLowQueue = [];
 let peakSeq = 0;
 
+function activeLowWorkerCount() {
+  let n = 0;
+  for (const w of peakWorkers) if (w.busy && w.priority === 'low') n++;
+  return n;
+}
+
 function pumpPeakQueue() {
-  while (peakQueue.length) {
+  const cap = maxPeakWorkers();
+  const lowCap = cap >= 2 ? cap - 1 : 1;
+  while (peakHighQueue.length || peakLowQueue.length) {
+    let pickHigh = peakHighQueue.length > 0;
+    if (!pickHigh && activeLowWorkerCount() >= lowCap) return;
     let w = peakWorkers.find((x) => !x.busy);
     if (!w) {
-      if (peakWorkers.length >= maxPeakWorkers()) return;
+      if (peakWorkers.length >= cap) return;
       w = spawnPeakWorker();
     }
-    const job = peakQueue.shift();
+    const job = pickHigh ? peakHighQueue.shift() : peakLowQueue.shift();
     w.busy = true;
+    w.priority = pickHigh ? 'high' : 'low';
     w.job = job.resolve;
     w.postMessage({ id: ++peakSeq, pcm: job.pcm, mode: job.mode });
   }
@@ -440,6 +541,7 @@ function pumpPeakQueue() {
 function spawnPeakWorker() {
   const w = new Worker(path.join(__dirname, 'peaks-worker.js'));
   w.busy = false;
+  w.priority = 'high';
   w.job = null;
   const settle = (msg) => {
     const job = w.job;
@@ -470,12 +572,15 @@ function terminatePeakWorkers() {
     const w = peakWorkers.pop();
     try { w.terminate(); } catch { /* ignore */ }
   }
-  peakQueue.length = 0;
+  peakHighQueue.length = 0;
+  peakLowQueue.length = 0;
 }
 
-function peaksInWorker(pcm, mode = 'peaks') {
+function peaksInWorker(pcm, mode = 'peaks', priority = null) {
+  const prio = priority || (mode === 'spectral' ? 'low' : 'high');
   return new Promise((resolve) => {
-    peakQueue.push({ pcm, mode, resolve });
+    if (prio === 'high') peakHighQueue.push({ pcm, mode, resolve });
+    else peakLowQueue.push({ pcm, mode, resolve });
     pumpPeakQueue();
   });
 }
@@ -494,17 +599,34 @@ async function analyze(filePath, opts = {}) {
     }
     if (!stat.isFile()) return { ok: false, reason: 'not-a-file', path: filePath };
 
-    const info = await audio.inspect(filePath);
     const key = audio.cacheKey(filePath, stat.size, stat.mtimeMs);
+    const needTags = opts.includeTags === true || !wantPeaks;
+    // 2.9.0 波形缓存秒开直通：命中磁盘峰值缓存后直接返回，完全跳过 inspect 与 2~4MB 标签重读
+    if (wantPeaks && !needTags) {
+      const fastPeaks = await loadPeakCache(key);
+      if (fastPeaks) {
+        const isAiff = /\.(aif|aiff|aifc)$/i.test(filePath);
+        if (!isAiff) {
+          return { ok: true, kind: 'pcm', path: filePath, playPath: filePath, peaks: fastPeaks };
+        }
+        const wavFile = path.join(wavCacheDir(), key + '.wav');
+        try {
+          const st = await fsp.stat(wavFile);
+          if (st.size > 44) return { ok: true, kind: 'pcm', path: filePath, playPath: wavFile, peaks: fastPeaks };
+        } catch { /* need transcode below */ }
+      }
+    }
+
+    const info = await audio.inspect(filePath);
     // 2.1.6 批量探测提速：90% 的 WAV 在 data 块之后没有尾部元数据，跳过二次开文件扫描速度提升 3 倍！
     const wavHasNoTrailer = !wantPeaks && info.ok && info.pcm && info.pcm.container === 'WAV' &&
       Number.isFinite(info.pcm.dataOffset) && Number.isFinite(info.pcm.dataBytes) &&
       (info.pcm.dataOffset + info.pcm.dataBytes >= stat.size - 8);
-    const tags = await audio.readTags(filePath, wavHasNoTrailer ? (64 * 1024) : tagBytes, {
+    const tags = needTags ? await audio.readTags(filePath, wavHasNoTrailer ? (64 * 1024) : tagBytes, {
       skipPicture: !wantPeaks,
       skipTrailingChunks: wavHasNoTrailer,
       maxChunkBytes: wantPeaks ? (4 << 20) : (256 * 1024)
-    }).catch(() => null);
+    }).catch(() => null) : null;
 
     if (!info.ok) {
       return {
@@ -517,8 +639,8 @@ async function analyze(filePath, opts = {}) {
     }
 
     if (info.kind === 'browser') {
-      // Chromium decodes it; the renderer derives peaks from the decoded buffer,
-      // but only for the素材 actually being played (see app.js ensurePeaks).
+      // 2.8.0 非 PCM（MP3/FLAC/OGG/M4A）优先直读上次落盘的波形峰值缓存，重启秒出波形不再重复解码
+      const cachedPeaks = wantPeaks ? await loadPeakCache(key) : null;
       return {
         ok: true,
         kind: 'browser',
@@ -536,7 +658,7 @@ async function analyze(filePath, opts = {}) {
             ? { mime: tags.picture.mime || 'image/jpeg', bytes: tags.picture.bytes || 0, source: 'embedded' }
             : null
         },
-        peaks: null
+        peaks: cachedPeaks || null
       };
     }
 
@@ -1147,6 +1269,51 @@ ipcMain.handle('app:relaunch', () => {
 });
 
 ipcMain.handle('library:load', () => loadLibrary());
+ipcMain.handle('library:load-meta', () => {
+  try {
+    const meta = libDb.loadMeta();
+    libraryLoadedCount = meta.itemCount;
+    return { ok: true, ...meta };
+  } catch (err) {
+    saveLog(`load-meta failed: ${err?.message || err}`);
+    return { ok: false, error: String(err) };
+  }
+});
+ipcMain.handle('library:load-chunk', (_e, opts) => {
+  try {
+    return { ok: true, ...libDb.loadChunk(opts?.offset || 0, opts?.limit || 5000) };
+  } catch (err) {
+    return { ok: false, items: [], error: String(err) };
+  }
+});
+ipcMain.handle('library:query-page', (_e, opts) => {
+  try {
+    return { ok: true, ...libDb.queryPage(opts || {}) };
+  } catch (err) {
+    return { ok: false, total: 0, rows: [], error: String(err) };
+  }
+});
+ipcMain.handle('library:sidebar-stats', (_e, opts) => {
+  try {
+    return { ok: true, ...libDb.getSidebarStats(opts?.aiCatIds || []) };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+ipcMain.handle('library:get-by-paths', (_e, paths) => {
+  try {
+    return { ok: true, items: libDb.getByPaths(paths) };
+  } catch (err) {
+    return { ok: false, items: [], error: String(err) };
+  }
+});
+ipcMain.handle('library:item-detail', (_e, p) => {
+  try {
+    return { ok: true, raw: libDb.getItemDetail(p) };
+  } catch (err) {
+    return { ok: false, raw: null, error: String(err) };
+  }
+});
 ipcMain.handle('library:save', (_e, data) => saveLibrary(data));
 ipcMain.handle('library:save-delta', (_e, payload) => {
   try {
@@ -1872,6 +2039,33 @@ ipcMain.handle('audio:peaks', (_e, filePath) => {
   return analyze(filePath, { peaks: true });
 });
 
+// 2.8.0 非 PCM（MP3/FLAC/OGG/M4A）首次浏览器解码后回写波形峰值到磁盘缓存
+ipcMain.handle('audio:peaks-put', async (_e, payload) => {
+  try {
+    const filePath = payload && payload.path;
+    const peaks = payload && payload.peaks;
+    if (typeof filePath !== 'string' || !filePath || !peaks || !peaks.data) return { ok: false };
+    const stat = await fsp.stat(filePath);
+    if (!stat.isFile()) return { ok: false };
+    const key = audio.cacheKey(filePath, stat.size, stat.mtimeMs);
+    const data = peaks.data instanceof Int16Array ? peaks.data
+      : ArrayBuffer.isView(peaks.data) ? new Int16Array(peaks.data.buffer, peaks.data.byteOffset, Math.floor(peaks.data.byteLength / 2))
+      : null;
+    if (!data || !data.length) return { ok: false };
+    await savePeakCache(key, {
+      binsPerSecond: Number(peaks.binsPerSecond) || 320,
+      channels: Number(peaks.channels) || 1,
+      bins: Number(peaks.bins) || 1,
+      zcr: peaks.zcr || null,
+      layout: peaks.layout || null,
+      data
+    });
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+});
+
 // 响度（EBU R128 近似）/ 峰值 / 频谱图：都在工作线程里算，不依赖 ffmpeg。
 ipcMain.handle('audio:deep', async (_e, filePath) => {
   if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
@@ -2448,6 +2642,11 @@ ipcMain.handle('cache:clear', async () => {
   }
 });
 
+ipcMain.handle('cache:prune', async (_e, maxMB) => {
+  const cap = Number.isFinite(Number(maxMB)) ? Number(maxMB) : (loadPerfPrefs().cacheMaxMB || 2048);
+  return pruneCacheLru(cap);
+});
+
 // ---------------------------------------------------------------------------
 // 数据位置 / 备份
 //
@@ -2515,7 +2714,9 @@ ipcMain.handle('storage:info', async () => {
   let size = 0;
   try { size = await dirSizeBytes(cur); } catch { /* ignore */ }
   let libBytes = 0;
-  try { libBytes = (await fsp.stat(libraryPath())).size; } catch { /* ignore */ }
+  try { libBytes = (await fsp.stat(path.join(cur, 'library.db'))).size; } catch {
+    try { libBytes = (await fsp.stat(libraryPath())).size; } catch { /* ignore */ }
+  }
   return {
     ok: true,
     current: cur,
@@ -3394,8 +3595,31 @@ function curtainToggle() {
     return { ok: false, enabled: curtainState.enabled, collapsed: curtainState.collapsed, edge: curtainState.edge };
   }
   if (!curtainState.collapsed) {
-    try { curtainState.expandedBounds = mainWindow.getBounds(); } catch { /* ignore */ }
+    let curBounds = null;
+    try { curBounds = mainWindow.getBounds(); curtainState.expandedBounds = curBounds; } catch { /* ignore */ }
     const wa = curtainWorkArea(mainWindow);
+    // 2.8.0 若用户在展开状态下移动了主窗口位置，收起时自动贴靠离当前窗口最近的屏幕边缘与对应比例
+    if (curBounds && wa && wa.width > 0 && wa.height > 0) {
+      const cx = curBounds.x + curBounds.width / 2;
+      const cy = curBounds.y + curBounds.height / 2;
+      const dTop = Math.max(0, curBounds.y - wa.y);
+      const dBot = Math.max(0, (wa.y + wa.height) - (curBounds.y + curBounds.height));
+      const dLeft = Math.max(0, curBounds.x - wa.x);
+      const dRight = Math.max(0, (wa.x + wa.width) - (curBounds.x + curBounds.width));
+      const edges = [
+        { edge: 'top', d: dTop },
+        { edge: 'bottom', d: dBot },
+        { edge: 'left', d: dLeft },
+        { edge: 'right', d: dRight }
+      ].sort((a, b) => a.d - b.d);
+      const best = edges[0].edge;
+      const ratio = (best === 'left' || best === 'right')
+        ? (cy - wa.y) / wa.height
+        : (cx - wa.x) / wa.width;
+      curtainState.edge = best;
+      curtainState.offsetRatio = Math.max(0.08, Math.min(0.92, ratio));
+      saveCurtainPrefs();
+    }
     const barRect = curtainBarRect(curtainState.edge, curtainState.offsetRatio, wa);
     curtainState.collapsed = true;
     try {
@@ -3680,6 +3904,35 @@ function writeSharedJson(fileName, obj) {
   } catch { /* 共享目录写失败不影响当前便携目录保存 */ }
 }
 
+function vaultDir() {
+  return IS_ISOLATED_DATA_DIR ? userDataDir() : sharedConfigDir();
+}
+function encryptKeyInto(rec, plain) {
+  const k = String(plain || '').trim();
+  if (!k) return;
+  const v = vault.encryptSecret(k, vaultDir());
+  if (v) {
+    rec.keyVault = v;
+    delete rec.keyEnc;
+    delete rec.keyPlain;
+    return;
+  }
+  if (safeStorage.isEncryptionAvailable()) {
+    try {
+      rec.keyEnc = safeStorage.encryptString(k).toString('base64');
+      delete rec.keyPlain;
+      delete rec.keyVault;
+      return;
+    } catch { /* fallback */ }
+  }
+  rec.keyPlain = k;
+  delete rec.keyEnc;
+  delete rec.keyVault;
+}
+function resolveKeyInfo(rec) {
+  return vault.resolveSecret(rec, vaultDir(), safeStorage);
+}
+
 function agentConfigPath() {
   return path.join(app.getPath('userData'), 'agent.json');
 }
@@ -3689,11 +3942,11 @@ function readAgentFile() {
     const localPath = agentConfigPath();
     if (fs.existsSync(localPath)) {
       const localObj = JSON.parse(fs.readFileSync(localPath, 'utf8')) || {};
-      if (localObj.keyEnc || localObj.keyPlain || localObj.baseUrl) return localObj;
+      if (localObj.keyVault || localObj.keyEnc || localObj.keyPlain || localObj.baseUrl) return localObj;
     }
   } catch { /* fall through */ }
   const shared = readSharedJson('agent.json');
-  if (shared && (shared.keyEnc || shared.keyPlain || shared.baseUrl)) {
+  if (shared && (shared.keyVault || shared.keyEnc || shared.keyPlain || shared.baseUrl)) {
     try {
       fs.mkdirSync(path.dirname(agentConfigPath()), { recursive: true });
       fs.writeFileSync(agentConfigPath(), JSON.stringify(shared, null, 2), 'utf8');
@@ -3705,22 +3958,28 @@ function readAgentFile() {
 
 function agentKey() {
   const cfg = readAgentFile();
-  if (cfg.keyEnc && safeStorage.isEncryptionAvailable()) {
+  const info = resolveKeyInfo(cfg);
+  if (info.key && info.migrated && !cfg.keyVault) {
     try {
-      return safeStorage.decryptString(Buffer.from(cfg.keyEnc, 'base64'));
-    } catch { return ''; }
+      encryptKeyInto(cfg, info.key);
+      fs.mkdirSync(path.dirname(agentConfigPath()), { recursive: true });
+      fs.writeFileSync(agentConfigPath(), JSON.stringify(cfg, null, 2), 'utf8');
+      writeSharedJson('agent.json', cfg);
+    } catch { /* ignore */ }
   }
-  return typeof cfg.keyPlain === 'string' ? cfg.keyPlain : '';
+  return info.key;
 }
 
 function agentPublic() {
   const cfg = readAgentFile();
-  const key = agentKey();
+  const info = resolveKeyInfo(cfg);
+  const key = info.key;
   return {
     baseUrl: typeof cfg.baseUrl === 'string' ? cfg.baseUrl : '',
     model: typeof cfg.model === 'string' ? cfg.model : '',
     temperature: Number.isFinite(cfg.temperature) ? cfg.temperature : 0.3,
-    hasKey: !!(cfg.keyEnc || cfg.keyPlain),
+    hasKey: !!key,
+    keyUnreadable: !!info.unreadable,
     // 只回尾号，用来确认「上次那个 key 还记得」，明文一律不出主进程
     keyTail: key ? key.slice(-4) : '',
     hasPlainKey: !!cfg.keyPlain
@@ -3735,6 +3994,7 @@ ipcMain.handle('agent:config-save', (_e, payload) => {
     baseUrl: typeof payload?.baseUrl === 'string' ? payload.baseUrl.trim() : (cur.baseUrl || ''),
     model: typeof payload?.model === 'string' ? payload.model.trim() : (cur.model || ''),
     temperature: Number.isFinite(Number(payload?.temperature)) ? Number(payload.temperature) : (cur.temperature ?? 0.3),
+    keyVault: cur.keyVault,
     keyEnc: cur.keyEnc,
     keyPlain: cur.keyPlain
   };
@@ -3742,20 +4002,11 @@ ipcMain.handle('agent:config-save', (_e, payload) => {
   if (payload && Object.prototype.hasOwnProperty.call(payload, 'apiKey')) {
     const k = payload.apiKey;
     if (k === null) {
+      delete next.keyVault;
       delete next.keyEnc;
       delete next.keyPlain;
     } else if (typeof k === 'string' && k.trim()) {
-      const plain = k.trim();
-      if (safeStorage.isEncryptionAvailable()) {
-        try {
-          next.keyEnc = safeStorage.encryptString(plain).toString('base64');
-          delete next.keyPlain;
-        } catch {
-          next.keyPlain = plain;
-        }
-      } else {
-        next.keyPlain = plain;
-      }
+      encryptKeyInto(next, k.trim());
     }
   }
 
@@ -3768,7 +4019,7 @@ ipcMain.handle('agent:config-save', (_e, payload) => {
       const file = ensureProfilesSeed();
       if (file.active) {
         const profiles = file.profiles.map((p) => (p.id === file.active
-          ? { ...p, baseUrl: next.baseUrl, model: next.model, temperature: next.temperature, keyEnc: next.keyEnc, keyPlain: next.keyPlain }
+          ? { ...p, baseUrl: next.baseUrl, model: next.model, temperature: next.temperature, keyVault: next.keyVault, keyEnc: next.keyEnc, keyPlain: next.keyPlain }
           : p));
         writeProfilesFile({ active: file.active, profiles });
       }
@@ -3855,21 +4106,20 @@ ipcMain.handle('prefs:import-file', async () => {
 });
 
 function profileKey(p) {
-  if (p && p.keyEnc && safeStorage.isEncryptionAvailable()) {
-    try { return safeStorage.decryptString(Buffer.from(p.keyEnc, 'base64')); } catch { return ''; }
-  }
-  return p && typeof p.keyPlain === 'string' ? p.keyPlain : '';
+  return resolveKeyInfo(p).key;
 }
 
 function profilePublic(p) {
-  const key = profileKey(p);
+  const info = resolveKeyInfo(p);
+  const key = info.key;
   return {
     id: String(p.id || ''),
     name: String(p.name || ''),
     baseUrl: String(p.baseUrl || ''),
     model: String(p.model || ''),
     temperature: Number.isFinite(Number(p.temperature)) ? Number(p.temperature) : 0.3,
-    hasKey: !!(p.keyEnc || p.keyPlain),
+    hasKey: !!key,
+    keyUnreadable: !!info.unreadable,
     keyTail: key ? key.slice(-4) : ''
   };
 }
@@ -3877,16 +4127,28 @@ function profilePublic(p) {
 /** 老用户只有 agent.json：第一次打开时把它搬成一套叫「默认」的配置。 */
 function ensureProfilesSeed() {
   const file = readProfilesFile();
-  if (file.profiles.length) return file;
+  if (file.profiles.length) {
+    let changed = false;
+    for (const p of file.profiles) {
+      if (!p.keyVault && (p.keyEnc || p.keyPlain)) {
+        const info = resolveKeyInfo(p);
+        if (info.key && info.migrated) { encryptKeyInto(p, info.key); changed = true; }
+      }
+    }
+    if (changed) { try { writeProfilesFile(file); } catch { /* ignore */ } }
+    return file;
+  }
   const cfg = readAgentFile();
-  if (!cfg.baseUrl && !cfg.model && !cfg.keyEnc && !cfg.keyPlain) return file;
+  if (!cfg.baseUrl && !cfg.model && !cfg.keyVault && !cfg.keyEnc && !cfg.keyPlain) return file;
   const id = 'p' + Date.now().toString(36);
+  const k = agentKey();
   const seeded = {
     id,
-    name: (cfg.model || '默认配置') + (agentKey() ? '（' + agentKey().slice(-4) + '）' : ''),
+    name: (cfg.model || '默认配置') + (k ? '（' + k.slice(-4) + '）' : ''),
     baseUrl: cfg.baseUrl || '',
     model: cfg.model || '',
     temperature: Number.isFinite(cfg.temperature) ? cfg.temperature : 0.3,
+    keyVault: cfg.keyVault,
     keyEnc: cfg.keyEnc,
     keyPlain: cfg.keyPlain
   };
@@ -3910,10 +4172,12 @@ function activateProfile(id) {
     model: p.model || '',
     temperature: Number.isFinite(Number(p.temperature)) ? Number(p.temperature) : 0.3
   };
+  if (p.keyVault) next.keyVault = p.keyVault;
   if (p.keyEnc) next.keyEnc = p.keyEnc;
   if (p.keyPlain) next.keyPlain = p.keyPlain;
   fs.mkdirSync(path.dirname(agentConfigPath()), { recursive: true });
   fs.writeFileSync(agentConfigPath(), JSON.stringify(next, null, 2), 'utf8');
+  writeSharedJson('agent.json', next);
   writeProfilesFile({ active: id, profiles: file.profiles });
   return { ok: true, ...agentPublic(), profiles: profilesPublic() };
 }
@@ -3950,18 +4214,13 @@ ipcMain.handle('agent:profile-save', (_e, payload) => {
       baseUrl,
       model,
       temperature,
+      keyVault: exist ? exist.keyVault : undefined,
       keyEnc: exist ? exist.keyEnc : undefined,
       keyPlain: exist ? exist.keyPlain : undefined
     };
     const apiKey = payload?.apiKey;
     if (typeof apiKey === 'string' && apiKey.trim()) {
-      const plain = apiKey.trim();
-      if (safeStorage.isEncryptionAvailable()) {
-        try { rec.keyEnc = safeStorage.encryptString(plain).toString('base64'); rec.keyPlain = undefined; } catch { rec.keyPlain = plain; rec.keyEnc = undefined; }
-      } else {
-        rec.keyPlain = plain;
-        rec.keyEnc = undefined;
-      }
+      encryptKeyInto(rec, apiKey.trim());
     }
     const profiles = file.profiles.filter((x) => x.id !== id);
     profiles.unshift(rec);
@@ -4022,30 +4281,48 @@ function genProfilesPath() {
 
 function readGenFile() {
   try {
-    const obj = JSON.parse(fs.readFileSync(genProfilesPath(), 'utf8')) || {};
-    return {
-      active: typeof obj.active === 'string' ? obj.active : '',
-      profiles: Array.isArray(obj.profiles) ? obj.profiles : []
-    };
-  } catch {
-    return { active: '', profiles: [] };
+    const p = genProfilesPath();
+    if (fs.existsSync(p)) {
+      const obj = JSON.parse(fs.readFileSync(p, 'utf8')) || {};
+      if (Array.isArray(obj.profiles) && obj.profiles.length) {
+        let changed = false;
+        for (const rec of obj.profiles) {
+          if (!rec.keyVault && (rec.keyEnc || rec.keyPlain)) {
+            const info = resolveKeyInfo(rec);
+            if (info.key && info.migrated) { encryptKeyInto(rec, info.key); changed = true; }
+          }
+        }
+        const out = { active: typeof obj.active === 'string' ? obj.active : '', profiles: obj.profiles };
+        if (changed) { try { writeGenFile(out); } catch { /* ignore */ } }
+        return out;
+      }
+    }
+  } catch { /* fall through */ }
+  const shared = readSharedJson('gen-profiles.json');
+  if (shared && Array.isArray(shared.profiles) && shared.profiles.length) {
+    const out = { active: typeof shared.active === 'string' ? shared.active : '', profiles: shared.profiles };
+    try {
+      fs.mkdirSync(path.dirname(genProfilesPath()), { recursive: true });
+      fs.writeFileSync(genProfilesPath(), JSON.stringify(out, null, 2), 'utf8');
+    } catch { /* ignore */ }
+    return out;
   }
+  return { active: '', profiles: [] };
 }
 
 function writeGenFile(obj) {
   fs.mkdirSync(path.dirname(genProfilesPath()), { recursive: true });
   fs.writeFileSync(genProfilesPath(), JSON.stringify(obj, null, 2), 'utf8');
+  writeSharedJson('gen-profiles.json', obj);
 }
 
 function genKey(p) {
-  if (p && p.keyEnc && safeStorage.isEncryptionAvailable()) {
-    try { return safeStorage.decryptString(Buffer.from(p.keyEnc, 'base64')); } catch { return ''; }
-  }
-  return p && typeof p.keyPlain === 'string' ? p.keyPlain : '';
+  return resolveKeyInfo(p).key;
 }
 
 function genPublic(p) {
-  const key = genKey(p);
+  const info = resolveKeyInfo(p);
+  const key = info.key;
   const provider = String(p.provider || 'stability');
   const defaults = GEN_DEFAULTS[provider] || GEN_DEFAULTS.stability;
   return {
@@ -4054,7 +4331,8 @@ function genPublic(p) {
     provider,
     endpoint: String(p.endpoint || defaults.endpoint || ''),
     model: String(p.model || defaults.model || ''),
-    hasKey: !!(p.keyEnc || p.keyPlain),
+    hasKey: !!key,
+    keyUnreadable: !!info.unreadable,
     keyTail: key ? key.slice(-4) : ''
   };
 }
@@ -4090,20 +4368,17 @@ ipcMain.handle('gen:profile-save', (_e, payload) => {
       provider,
       endpoint: String(payload?.endpoint || '').trim() || defaults.endpoint,
       model: String(payload?.model || '').trim() || defaults.model,
+      keyVault: exist ? exist.keyVault : undefined,
       keyEnc: exist ? exist.keyEnc : undefined,
       keyPlain: exist ? exist.keyPlain : undefined
     };
     const key = typeof payload?.apiKey === 'string' ? payload.apiKey.trim() : '';
     if (payload?.apiKey === null) {
+      rec.keyVault = undefined;
       rec.keyEnc = undefined;
       rec.keyPlain = undefined;
     } else if (key) {
-      if (safeStorage.isEncryptionAvailable()) {
-        try { rec.keyEnc = safeStorage.encryptString(key).toString('base64'); rec.keyPlain = undefined; } catch { rec.keyPlain = key; rec.keyEnc = undefined; }
-      } else {
-        rec.keyPlain = key;
-        rec.keyEnc = undefined;
-      }
+      encryptKeyInto(rec, key);
     }
     const profiles = exist ? file.profiles.map((x) => (x.id === id ? rec : x)) : [...file.profiles, rec];
     writeGenFile({ active: file.active || id, profiles });
@@ -4500,6 +4775,41 @@ ipcMain.handle('gen:delete', async (_e, payload) => {
     try { await pruneTrash(); } catch { /* 清回收目录失败不影响这次删除 */ }
   }
   return { ok: true, moved, failed };
+});
+
+// 2.8.0 误删撤回：安全把 trash\ 中的 AI 生成文件原路放回 generated\（仅允许 trash -> generated/lab）
+ipcMain.handle('gen:restore', async (_e, payload) => {
+  const pairs = Array.isArray(payload && payload.pairs) ? payload.pairs : [];
+  const tDir = trashDir();
+  const allowedDest = [generatedDirCloud(), generatedDirLab()];
+  const restored = [];
+  const failed = [];
+  for (const p of pairs) {
+    if (!p || typeof p.from !== 'string' || typeof p.to !== 'string') continue;
+    const src = path.resolve(p.to);   // 文件当前位于 trash\ 中
+    const dst = path.resolve(p.from); // 原位于 generated\ 中
+    if (!insideDir(tDir, src) || !allowedDest.some((d) => insideDir(d, dst))) {
+      failed.push({ from: p.from, reason: 'outside-allowed' });
+      continue;
+    }
+    try {
+      await fsp.mkdir(path.dirname(dst), { recursive: true });
+      try {
+        await fsp.rename(src, dst);
+      } catch (err) {
+        if (err && err.code === 'EXDEV') {
+          await fsp.copyFile(src, dst);
+          await fsp.unlink(src);
+        } else {
+          throw err;
+        }
+      }
+      restored.push({ from: src, to: dst });
+    } catch (err) {
+      failed.push({ from: p.from, error: String((err && err.message) || err) });
+    }
+  }
+  return { ok: true, restored, failed };
 });
 
 // ---------------------------------------------------------------------------

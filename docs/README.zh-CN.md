@@ -12,8 +12,8 @@
 > 把散落在各块硬盘里的海量音效收入同一座高速工作台——毫秒级检索、非破坏性实时调制、按 UCS 规范归档，选中后直接拖进 DAW 时间线。
 > **导入绝不复制文件，编辑绝不改写原文件**——SoundBin 始终保护你的原始素材库。
 
-[![Version](https://img.shields.io/badge/version-2.7.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#安装与快速上手)
+[![Version](https://img.shields.io/badge/version-3.0.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#安装与快速上手)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-五语种智能整理与安全导出)
 [![i18n](https://img.shields.io/badge/i18n-EN%20%7C%20简中%20%7C%20繁中%20%7C%20日本語%20%7C%20한국어-6366f1)](#6-界面个性化与五语种实时切换)
@@ -43,13 +43,24 @@
 
 ## 界面预览
 
-| 素材库与波形 | XY Control |
-|---|---|
-| ![SoundBin 素材库、波形与信息面板](../assets/screenshots/01-library.png) | ![XY Control 中频与增益映射](../assets/screenshots/02-xy-control.png) |
-
-| 多轨对比 | AI Studio |
-|---|---|
-| ![四轨多轨对比视图](../assets/screenshots/03-multi-compare.png) | ![AI Studio 语义检索](../assets/screenshots/04-ai-studio.png) |
+<table>
+  <tr>
+    <td align="center"><b>素材库与 UCS 筛选</b></td>
+    <td align="center"><b>XY Control 实时调制</b></td>
+  </tr>
+  <tr>
+    <td><img src="../assets/screenshots/01-library.png" alt="SoundBin 3.0 素材库与 UCS 筛选"></td>
+    <td><img src="../assets/screenshots/02-xy-control.png" alt="SoundBin 3.0 XY Control 混响调制"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>5 轨多重比较</b></td>
+    <td align="center"><b>AI Studio 智能检索</b></td>
+  </tr>
+  <tr>
+    <td><img src="../assets/screenshots/03-multi-compare.png" alt="SoundBin 3.0 五轨多重比较"></td>
+    <td><img src="../assets/screenshots/04-ai-studio.png" alt="SoundBin 3.0 AI Studio"></td>
+  </tr>
+</table>
 
 ---
 
@@ -63,10 +74,10 @@
 
 ## 1. 万级大库引擎、流式导入与低配防卡顿保护
 
-- **SQLite WAL + FTS5 万级引擎**：背压流式目录扫描 + 8 倍速批量元数据探测，自动按源目录构建嵌套分类树，支持边导边听不卡界面。
-- **常驻可拖动悬浮球 & 快捷工具箱**：
-  - 默认常驻界面并可全窗自由拖动记忆位置。
-  - 导入时实时显示圆环进度，支持扫描期真暂停与**意外退出 / 闪退续传**（重启后自动检测未完成任务并亮起琥珀 `!` 徽章，一键继续导入剩余文件，已入库自动跳过）。
+- **多 TB 级 SQLite WAL + FTS5 虚拟分页引擎**：专为专业录音师数十万条 / 多 TB 级素材库打造，支持分块流式加载（彻底突破 V8 512MB 字符串上限）、`≥15 万`条自动开启 SQLite 虚拟分页、256 分桶 2ms 波形峰值 LRU 缓存、Top-K 流式频谱相似检索与背压流式扫描。
+- **分类侧栏常驻悬浮球 & 快捷工具箱**：
+  - 默认停靠在「分类」侧栏右缘正旁边，一眼可见且不遮挡文字（支持全窗自由拖动记忆位置）。
+  - 开始导入时自动触发 **3 次高亮呼吸脉冲 + 3.2 秒进度气泡提示**，导入期展示实时圆环进度、扫描期真暂停与**意外退出 / 闪退续传**（重启后亮起琥珀 `!` 徽章一键续导）。
   - 闲暇时点击展开**快捷工具箱**：1 步切换/旁通效果器预设、快捷调节去静音/淡入淡出/变调、一键备份素材库、清空缓存（实时显示体积）、切换后台听感学习与低配保护。
 - **低配机防卡死专项加固**：自动识别 `≤8 GB 内存` 或 `≤4 核 CPU` 机器（也可在设置中手动切换 自动/开启/关闭），动态降载并发与工作线程、启动仅视口按需惰性探测（彻底消灭重启全库风暴）、为坏道/休眠盘加入 5.5 秒单文件超时熔断，并在导入期间自动暂停后台频谱学习。
 - **1–5 星评分、备注与目录伴生同步**：列表行内直点打星、右侧检查器编辑备注（支持 `Ctrl+Z` 撤回）；可选开启 `.soundbin.meta.json` 目录伴生文件自动同步，零修改原音频即可跨设备无损恢复评分与备注。
@@ -92,7 +103,7 @@
 
 ## 3. 波形试听、非破坏性塑形与多声道无损拆轨
 
-- **清爽双层工作台布局**：波形上方专注视图与分析（`缩放 / 波形适应 / 实时频谱 / 导出选区 / 找听感相似 / XY Control / 多轨对比`），底部播放栏中央集中高频播控与塑形开关（`循环 / 单声道 / 去静音 / 淡入淡出 / 变调`），`460px` 拉帘贴边模式下自动折成清晰两排零裁切。
+- **清爽双层工作台布局 & 波形台全亮置顶**：波形上方专注视图、分析与直拖 DAW（`⠿ 拖入 DAW / 缩放 / 波形适应 / 实时频谱 / 导出选区 / 找听感相似 / XY Control / 多轨对比`），底部播控栏集中高频开关（`循环 / 单声道 / 去静音 / 淡入淡出 / 变调`）。即使打开 AI 检索、找相似或声音收集篮抽屉，底部波形台依然保持 **100% 全亮可直接操作与拖入 DAW**，绝不被黑幕压暗。
 - **一键跳过开头静音（`去静音`）**：亚毫秒波形峰值起音检测，内置 6ms 前置保护不削瞬态、绘制半透明琥珀跳过区，播放与循环自动直达有效起音，有手动裁剪选区时自动让位。
 - **播放指针 `F / G` 淡入淡出、4 种独立曲线与线上直接弯折**：
   - 点击波形定位播放指针后：**按 `F`** 把起点（或选区左端）→ 指针设为淡入，**按 `G`** 把指针 → 终点（或选区右端）设为淡出（交叉时自动压缩另一侧汇合）；**`Shift+F` / `Shift+G`** 分别清除淡入/淡出。
@@ -137,20 +148,36 @@
 ## 6. 界面个性化与五语种实时切换
 
 - **五语种实时无重启切换**：新安装默认国际主流 **English (`en-US`)**，可在 `设置 → 常规 → 界面语言` 一键切换 **`English` / `简体中文` / `繁體中文` / `日本語` / `한국어`**；用户素材文件名、路径、自定义分类与备注 100% 原样隔离。
-- **Studio Pro 视觉系统**：7 套声学主题、7 组强调色、5 种背景质感、机架分块 / 磨砂玻璃双材质、16 款可组合品牌图标（同步任务栏与 `.exe` 图标），支持一键导入/导出个性配置 JSON（自动剔除密钥与清单）。
+- **Studio Pro & 苹果风 macOS 视觉系统**：**9 套声学与苹果风主题**——全新加入 **macOS 浅色**（Finder 磨砂通透侧栏、纯白清单与苹果蓝 `#007AFF` 胶囊控件）与 **macOS 深色**（Logic 风格深炭磨砂与 `#0A84FF` 配色），搭配 7 组强调色、5 种背景质感、机架 / 玻璃材质与 16 款品牌图标，支持 JSON 一键导入/导出配置（自动剔除密钥与路径）。
 
 ---
 
 ## 安装与快速上手
 
-### 便携版（推荐）
-1. 下载 [SoundBin-2.7.0-Windows-x64.zip](https://github.com/ylan58117-svg/SoundBin-Open/releases/download/v2.7.0/SoundBin-2.7.0-Windows-x64.zip)。
+### Windows 64 位便携版（推荐）
+1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.0.0-Windows-x64.zip`。
 2. **解压到纯英文（ASCII）路径**，如 `D:\SoundBin`（路径含中文可能导致 Electron 启动报错 `0xc0000005`）。
 3. 双击 `SoundBin.exe` 即可运行，无需安装 Node.js 或任何系统依赖。
 
+### macOS 版（Apple Silicon `arm64` & Intel `x64`）
+macOS 版本通过 GitHub Actions 免费构建并执行 Ad-hoc 自签名（零门槛开源发布，无需每年 \$99 Apple 开发者账号）：
+
+- **方式一：Homebrew Cask 一行安装（自动解除隔离，最省心）**：
+  ```bash
+  brew install --cask ./packaging/homebrew/soundbin.rb
+  ```
+- **方式二：下载压缩包 / DMG 手动安装**：
+  1. 从 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.0.0-macOS-arm64.zip`（M1/M2/M3/M4）或 `SoundBin-3.0.0-macOS-x64.zip`（Intel）。
+  2. 解压后将 `SoundBin.app` 拖入「应用程序（`/Applications`）」。
+  3. 首次启动前在终端执行一次解除 macOS 隔离标记命令：
+     ```bash
+     xattr -cr /Applications/SoundBin.app
+     ```
+  4. 双击 `SoundBin.app` 即可使用。
+
 ### 系统要求
-- **系统**：64 位 Windows 10 / 11。
-- **内存**：建议 8 GB 及以上（4 GB / 4 核及以下低配机自动启用**低配防卡顿保护**，流畅运行不卡死）。
+- **系统**：64 位 Windows 10 / 11，或 macOS 12+（Apple Silicon / Intel）。
+- **内存**：建议 8 GB 及以上（4 GB / 4 核低配机自动启用**低配防卡顿保护**；25 万条 / 多 TB 大库自动启用 SQLite 虚拟分页）。
 - **本地 SoundBox 生成（可选）**：运行 Mirli 推荐 6 GB 以上显存 NVIDIA GPU。
 
 ### 五分钟上手

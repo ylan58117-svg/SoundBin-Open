@@ -12,7 +12,7 @@
 > 複数のドライブに散らばった膨大な効果音をひとつの高速ワークスペースに集約——ミリ秒検索、非破壊リアルタイム加工、UCS 準拠リネーム、そのまま DAW タイムラインへドラッグ＆ドロップ。
 > **コピーなしのインデックス取り込み。元ファイルは 1 バイトも変更しません。**
 
-[![Version](https://img.shields.io/badge/version-2.7.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.0.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#インストールとクイックスタート)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-5言語整理と安全なコピー書き出し)
@@ -43,13 +43,24 @@
 
 ## スクリーンショット
 
-| ライブラリと波形 | XY Control |
-|---|---|
-| ![SoundBin のライブラリ、波形、情報パネル](../assets/screenshots/01-library.png) | ![XY Control の EQ とゲイン](../assets/screenshots/02-xy-control.png) |
-
-| マルチ比較 | AI Studio |
-|---|---|
-| ![4 トラックのマルチ比較](../assets/screenshots/03-multi-compare.png) | ![AI Studio のセマンティック検索](../assets/screenshots/04-ai-studio.png) |
+<table>
+  <tr>
+    <td align="center"><b>ライブラリと UCS フィルター</b></td>
+    <td align="center"><b>XY Control</b></td>
+  </tr>
+  <tr>
+    <td><img src="../assets/screenshots/01-library.png" alt="SoundBin 3.0 ライブラリと UCS フィルター"></td>
+    <td><img src="../assets/screenshots/02-xy-control.png" alt="SoundBin 3.0 XY Control リバーブ調整"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>5トラック比較</b></td>
+    <td align="center"><b>AI Studio</b></td>
+  </tr>
+  <tr>
+    <td><img src="../assets/screenshots/03-multi-compare.png" alt="SoundBin 3.0 5トラック比較"></td>
+    <td><img src="../assets/screenshots/04-ai-studio.png" alt="SoundBin 3.0 AI Studio"></td>
+  </tr>
+</table>
 
 ---
 
@@ -135,16 +146,22 @@
 ## 6. テーマカスタマイズと5言語リアルタイム切替
 
 - **5 言語リアルタイム切替（再起動不要）**：初期言語は **English (`en-US`)**。`設定 → 一般 → 言語` から **English / 简体中文 / 繁體中文 / 日本語 / 한국어** をいつでも切替可能。ユーザーのファイル名・フォルダ名・メモは一切改変しません。
-- **Studio Pro デザイン**：7 テーマ、7 アクセント、5 質感、ラック／グラス切替、16 種のブランドアイコン、設定 JSON インポート／エクスポート対応。
+- **Studio Pro & macOS デザイン**：**macOS ライト / ダーク**を含む 9 テーマ、7 アクセント、5 質感、ラック／グラス切替、16 種のブランドアイコン、設定 JSON インポート／エクスポート対応。
 
 ---
 
 ## インストールとクイックスタート
 
-1. [SoundBin-2.7.0-Windows-x64.zip](https://github.com/ylan58117-svg/SoundBin-Open/releases/download/v2.7.0/SoundBin-2.7.0-Windows-x64.zip) をダウンロード。
+### Windows x64 ポータブル版
+1. [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) から `SoundBin-3.0.0-Windows-x64.zip` をダウンロード。
 2. **`D:\SoundBin` のような半角英数字（ASCII）のみのパスへ解凍**（日本語文字を含むパスでは Electron 起動エラー `0xc0000005` が発生する場合があります）。
 3. `SoundBin.exe` をダブルクリックして起動（Node.js 等の事前導入は不要）。
-- **動作環境**：64-bit Windows 10 / 11、RAM 8 GB 以上推奨（4 GB / 4 コア以下は低スペック保護が自動有効化）。
+
+### macOS 版（Apple Silicon `arm64` / Intel `x64`）
+- **Homebrew Cask**：`brew install --cask ./packaging/homebrew/soundbin.rb`（自動隔離解除）
+- **直接ダウンロード**：`SoundBin-3.0.0-macOS-arm64.zip`（または `x64`）を `/Applications` へ移動後、初回のみターミナルで `xattr -cr /Applications/SoundBin.app` を実行して起動。
+
+- **動作環境**：64-bit Windows 10 / 11、または macOS 12+（Apple Silicon / Intel）、RAM 8 GB 以上推奨（4 GB / 4 コア以下は低スペック保護、25 万件 / マルチ TB ライブラリは SQLite 仮想ページングが自動有効化）。
 
 ---
 

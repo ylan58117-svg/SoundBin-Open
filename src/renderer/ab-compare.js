@@ -5,6 +5,7 @@
    ========================================================================== */
 
 import { tr } from './i18n.js';
+import { hasFade, fadeGainAt, clampPitchSt, varispeedRate } from './fx.js';
 import {
   MAX_TRACKS, SLOT_IDS, SLOT_COLORS, db2g, peakDbFromPeaks, drawWaveLane, drawMultiSpectrum
 } from './ab-render.js';
@@ -21,17 +22,20 @@ export function initAbCompare({ player, state, wavePanel, audioUrl, ensurePeaks,
     el.crossOrigin = 'anonymous';
     el.preload = 'auto';
     const src = ctx.createMediaElementSource(el);
+    const fadeGain = ctx.createGain();
+    fadeGain.gain.value = 1;
     const gain = ctx.createGain();
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.78;
     analyser.minDecibels = -95;
     analyser.maxDecibels = 0;
-    src.connect(gain);
+    src.connect(fadeGain);
+    fadeGain.connect(gain);
     gain.connect(analyser);
     analyser.connect(masterGain);
     decks[id] = {
-      id, el, src, gain, analyser,
+      id, el, src, fadeGain, gain, analyser,
       fftBuf: new Uint8Array(analyser.frequencyBinCount),
       item: null, url: '', dur: 0,
       solo: false, mute: false, gainDb: 0, offsetSec: 0
@@ -134,18 +138,40 @@ export function initAbCompare({ player, state, wavePanel, audioUrl, ensurePeaks,
     drawCanvas();
   }
 
+  function deckRate(d) {
+    return d && d.item ? varispeedRate(clampPitchSt(d.item.pitchSt || 0)) : 1;
+  }
+
+  function applyDeckFade(d, srcTime, instant = false) {
+    if (!d || !d.fadeGain || !d.item) return;
+    const dur = deckDur(d);
+    const g = hasFade(d.item.fade) && dur > 0.001 ? fadeGainAt(srcTime, 0, dur, d.item.fade) : 1;
+    const now = ctx.currentTime;
+    d.fadeGain.gain.cancelScheduledValues(now);
+    if (instant) d.fadeGain.gain.setValueAtTime(g, now);
+    else d.fadeGain.gain.setTargetAtTime(g, now, 0.006);
+  }
+
   function syncDeckAtTime(d, t, wantPlay) {
     if (!d.item || !d.url) return;
-    const localT = t - d.offsetSec;
+    const rate = deckRate(d);
+    try {
+      d.el.preservesPitch = false;
+      d.el.webkitPreservesPitch = false;
+      if (Math.abs((d.el.playbackRate || 1) - rate) > 0.0005) d.el.playbackRate = rate;
+    } catch {}
+    const localT = (t - d.offsetSec) * rate;
     const dur = deckDur(d);
     if (localT < 0 || (dur > 0 && localT >= dur)) {
       if (!d.el.paused) d.el.pause();
       try { d.el.currentTime = localT < 0 ? 0 : Math.max(0, dur - 0.005); } catch {}
+      applyDeckFade(d, localT < 0 ? 0 : dur, true);
       return;
     }
     try {
-      if (Math.abs((d.el.currentTime || 0) - localT) > 0.035) d.el.currentTime = localT;
+      if (Math.abs((d.el.currentTime || 0) - localT) > 0.04) d.el.currentTime = localT;
     } catch {}
+    applyDeckFade(d, localT, !wantPlay);
     if (wantPlay && d.el.paused) d.el.play().catch(() => {});
     else if (!wantPlay && !d.el.paused) d.el.pause();
   }

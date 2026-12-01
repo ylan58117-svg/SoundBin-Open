@@ -142,7 +142,7 @@ function miniSpecBarsHtml(bands, maxH = 18) {
   return `<svg class="spec-mini-bars" viewBox="0 0 64 ${maxH}" width="64" height="${maxH}" aria-hidden="true">${bars}</svg>`;
 }
 
-export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, openAiWithSpectral, fmtDur, fmtTC, toast, canAutoIndex, getBatchLimit }) {
+export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, hydratePaths, addToBasket, openAiWithSpectral, fmtDur, fmtTC, toast, canAutoIndex, getBatchLimit }) {
   let mode = 'spectral';
   let targetPath = null;
   let indexing = false;
@@ -225,6 +225,7 @@ export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, op
   }
 
   async function render(pathStr, opts = {}) {
+    const sameTarget = targetPath === pathStr;
     targetPath = pathStr;
     const seq = ++renderSeq;
     const target = state.byPath.get(pathStr);
@@ -232,7 +233,10 @@ export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, op
     if (dom.similarTitle) dom.similarTitle.textContent = '找听感相似';
 
     const body = dom.similarBody;
-    body.innerHTML = `<div class="spec-loading">正在倾听音色与冲击特征，马上为你匹配相似声音…</div>`;
+    const savedScroll = sameTarget ? body.scrollTop : 0;
+    if (!sameTarget || !body.querySelector('.sim-list')) {
+      body.innerHTML = `<div class="spec-loading">正在倾听音色与冲击特征，马上为你匹配相似声音…</div>`;
+    }
 
     let res = await sb.invoke('spectral:search', { path: target.path, mode, limit: 50 }).catch(() => null);
     if (seq !== renderSeq) return;
@@ -284,7 +288,12 @@ export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, op
     head.querySelector('#btnSpecIdxCancel')?.addEventListener('click', () => { indexing = false; sb.invoke('spectral:index-cancel'); void render(target.path, { noAutoKick: true }); });
     head.querySelector('#btnSpecToAi')?.addEventListener('click', () => { if (openAiWithSpectral) openAiWithSpectral(target); });
 
-    const matches = (res?.results || []).map((m) => ({ ...m, it: state.byPath.get(m.path) })).filter((m) => m.it && !m.it.missing);
+    let rawResults = res?.results || [];
+    if (state.megaMode && typeof hydratePaths === 'function' && rawResults.length) {
+      const missingPaths = rawResults.map((m) => m.path).filter((p) => p && !state.byPath.has(p));
+      if (missingPaths.length) await hydratePaths(missingPaths).catch(() => {});
+    }
+    const matches = rawResults.map((m) => ({ ...m, it: state.byPath.get(m.path) })).filter((m) => m.it && !m.it.missing);
     if (!matches.length) {
       const p = document.createElement('p');
       p.className = 'setting-desc';
@@ -301,7 +310,8 @@ export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, op
       const row = document.createElement('div');
       row.className = 'sim-row spec-row' + (pct >= 90 ? ' close' : '');
       row.dataset.path = m.it.path;
-      row.title = `${m.it.path}\n音色 ${Math.round(m.timbre * 100)}% · 包络 ${Math.round(m.env * 100)}% · 声学 ${(m.tags || []).join('/')}`;
+      row.draggable = true;
+      row.title = `${m.it.path}\n音色 ${Math.round(m.timbre * 100)}% · 包络 ${Math.round(m.env * 100)}% · 声学 ${(m.tags || []).join('/')}\n点一下试听；直接按住拖入 DAW（自动带修剪/淡入淡出/变调/FX）`;
       row.innerHTML = [
         `<span class="sim-rank">${i + 1}</span>`,
         `<div class="spec-row-main"><div class="sim-name">${m.it.name}</div><div class="spec-row-sub">${(m.tags || []).slice(0, 2).join(' · ')} · ${fmtDur(m.it.meta?.duration || 0)}</div></div>`,
@@ -315,12 +325,24 @@ export function initSpectralStudio({ sb, state, dom, selectItem, addToBasket, op
         if (addToBasket) addToBasket([m.it]);
       });
       row.addEventListener('click', () => {
+        for (const el of wrap.querySelectorAll('.sim-row.active')) el.classList.remove('active');
+        row.classList.add('active');
         state.selection.clear(); state.selection.add(m.it.path); state.focusPath = m.it.path;
         selectItem(m.it, { play: true });
       });
+      row.addEventListener('dragstart', (e) => {
+        if (typeof startDragOut === 'function') {
+          selectItem(m.it, { play: false });
+          startDragOut(m.it, e);
+        }
+      });
+      if (state.currentPath === m.it.path) row.classList.add('active');
       wrap.appendChild(row);
     });
     body.appendChild(wrap);
+    if (savedScroll > 0) {
+      requestAnimationFrame(() => { body.scrollTop = savedScroll; });
+    }
   }
 
   return { render, startIndex, scheduleIdleIndex, cancelIndex, isIndexing: () => indexing, ensureBrowserSpectral, clearTarget: () => { targetPath = null; } };

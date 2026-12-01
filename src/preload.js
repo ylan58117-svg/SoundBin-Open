@@ -9,6 +9,12 @@ const INVOKE = new Set([
   'app:open-repo',
   'app:check-update',
   'library:load',
+  'library:load-meta',
+  'library:load-chunk',
+  'library:query-page',
+  'library:sidebar-stats',
+  'library:get-by-paths',
+  'library:item-detail',
   'library:save',
   'library:save-delta',
   'library:fts-search',
@@ -46,6 +52,7 @@ const INVOKE = new Set([
   'audio:probe',
   'audio:probe-batch',
   'audio:peaks',
+  'audio:peaks-put',
   'audio:window',
   'audio:tags',
   'audio:trim',
@@ -82,6 +89,7 @@ const INVOKE = new Set([
   'shell:open',
   'cache:size',
   'cache:clear',
+  'cache:prune',
   // 贴边隐藏：主进程管窗口位置，渲染层只管开关和布局
   'dock:set',
   'dock:state',
@@ -138,6 +146,7 @@ const INVOKE = new Set([
   // 删掉生成出来的音频：挪进 <userData>\trash\，不是直接 unlink
   'gen:list',
   'gen:delete',
+  'gen:restore',
   // 本机生成：桥接 SoundBox（127.0.0.1:17494），WAV 落到同一个 generated\
   'soundbox:status',
   'soundbox:models',

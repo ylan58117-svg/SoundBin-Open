@@ -84,7 +84,13 @@ const RULES = [
   [/^已为\s*(\d+)\s*条音频应用淡入淡出\s*\((.+?)\)，多选拖入 DAW 将一并烘焙$/, 'Applied fade ($2) to $1 items — baked together on DAW drag'],
   [/^已为\s*(\d+)\s*条音频设置曲线：(.+)$/, 'Set fade curve ($2) for $1 items'],
   [/^已清除\s*(\d+)\s*条音频的淡入淡出$/, 'Cleared fade on $1 items'],
-  [/^(淡入|淡出|淡入淡出)曲线：(.+)$/, (_, side, c) => `${side === '淡入' ? 'Fade-In' : (side === '淡出' ? 'Fade-Out' : 'Fade')} curve: ${c}`]
+  [/^(淡入|淡出|淡入淡出)曲线：(.+)$/, (_, side, c) => `${side === '淡入' ? 'Fade-In' : (side === '淡出' ? 'Fade-Out' : 'Fade')} curve: ${c}`],
+  [/^删除 AI 生成文件 \((\d+)，可撤回\)$/, 'Delete $1 AI Generated Files (Undoable)'],
+  [/^已安全删除\s*(\d+)\s*条 AI 生成文件（可按 Ctrl\+Z 撤回还原）$/, 'Safely deleted $1 AI generated file(s) (Ctrl+Z to undo)'],
+  [/^已撤回恢复\s*(\d+)\s*条 AI 生成音效$/, 'Restored $1 AI generated file(s)'],
+  [/^已刷新\s*([\d,]+)\s*条素材的离线 UCS 分类索引$/, 'Reindexed offline UCS tags for $1 assets'],
+  [/^翻译成英文失败，已拦截生成以防白扣额度(.*)$/, 'English translation failed — generation blocked to protect credits$1'],
+  [/^AI 认为当前候选中无高度匹配（(.+?)），已展示本地初筛$/, 'AI found no close matches ($1); showing local results']
 ];
 
 export { RULES as EN_RULES_A };

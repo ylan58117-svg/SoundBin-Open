@@ -21,7 +21,7 @@ const BASKET_KEY = 'sbSoundBasketV1';
 const SMART_KEY = 'sbSmartColsV1';
 const UCS_PREF_KEY = 'sbUcsExportPrefV2';
 
-export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, applySmartRule, getCurrentRule, aiAssignUcs, onOpen, toast }) {
+export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, startDragOut, startDragOutPaths, applySmartRule, getCurrentRule, aiAssignUcs, onOpen, toast }) {
   // ---------------- Persistence ----------------
   let basket = [];
   let smartCols = [];
@@ -183,8 +183,13 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, appl
       row.className = 'basket-row';
       row.draggable = true;
       row.addEventListener('dragstart', (e) => {
+        // 2.9.0 统一走 startDragOut，修复旧版 { paths } 错参并保留裁剪/淡入淡出/变调/效果器烘焙
+        if (it && typeof startDragOut === 'function') {
+          startDragOut(it, e);
+          return;
+        }
         e.preventDefault();
-        sb.invoke('drag:start', { paths: [entry.path] }).catch(() => {});
+        sb.invoke('drag:start', { files: [entry.path] }).catch(() => {});
       });
 
       const playBtn = document.createElement('button');
@@ -270,8 +275,12 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, appl
     try { await navigator.clipboard.writeText(basket.map((b) => b.path).join('\n')); if (toast) toast(`已复制 ${basket.length} 条素材路径`); } catch { /* ignore */ }
   });
   panel.querySelector('#basketDragDaw').addEventListener('dragstart', (e) => {
+    if (!basket.length) { e.preventDefault(); return; }
+    if (typeof startDragOutPaths === 'function') {
+      startDragOutPaths(basket.map((b) => b.path), e);
+      return;
+    }
     e.preventDefault();
-    if (!basket.length) return;
     sb.invoke('drag:start', { files: basket.map((b) => b.path) }).catch(() => {});
   });
   panel.querySelector('#basketUcsToggle').addEventListener('click', () => {
@@ -382,14 +391,15 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, appl
       return;
     }
     for (const sc of smartCols) {
-      const cnt = state.items.reduce((acc, it) => acc + (matchSmart(it, sc.rule) ? 1 : 0), 0);
+      // 2.9.0 多 TB 分页模式下不做全量内存 reduce，避免百万库冻结侧栏
+      const cnt = state.megaMode ? 'SQL' : String(state.items.reduce((acc, it) => acc + (matchSmart(it, sc.rule) ? 1 : 0), 0));
       const row = document.createElement('div');
       row.className = 'side-item smart-item' + (activeSmartId === sc.id ? ' active' : '');
       const advBits = describeAdvFilter(sc.rule?.advFilter);
       row.title = `条件：${sc.rule?.query || '全部'}${sc.rule?.format && sc.rule.format !== 'all' ? ' · ' + sc.rule.format : ''}${advBits.length ? ' · ' + advBits.join(' ') : ''}`;
       const dot = document.createElement('span'); dot.className = 'dot smart';
       const lbl = document.createElement('span'); lbl.className = 'side-label'; lbl.textContent = sc.name;
-      const num = document.createElement('span'); num.className = 'side-count'; num.textContent = String(cnt);
+      const num = document.createElement('span'); num.className = 'side-count'; num.textContent = cnt;
       const del = document.createElement('button'); del.type = 'button'; del.className = 'smart-del'; del.textContent = '×'; del.title = '删除智能集合';
       del.addEventListener('click', (e) => {
         e.stopPropagation();

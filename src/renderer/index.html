@@ -15,7 +15,7 @@
     <div class="splash-card">
       <img class="splash-logo" id="splashLogoImg" src="../assets/icons/tech-blue--standard.png" alt="SoundBin" />
       <div class="splash-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-      <div class="splash-title">SoundBin <span class="splash-ver">2.7.0</span></div>
+      <div class="splash-title">SoundBin <span class="splash-ver">3.0.0</span></div>
       <div class="splash-sub">Your Sound. Your Workflow. Your SoundBin.</div>
       <div class="splash-status" id="splashStatus">正在初始化工作台…</div>
       <div class="splash-track"><div class="splash-fill" id="splashFill"></div></div>
@@ -48,7 +48,7 @@
         <img class="brand-ico" id="brandIconImg" src="../assets/icons/tech-blue--standard.png" alt="" />
       </div>
       <span class="brand-name">SoundBin</span>
-      <span class="brand-ver">2.7.0</span>
+      <span class="brand-ver">3.0.0</span>
       <button id="btnGithubRepo" class="brand-gh-btn" type="button" title="SoundBin 开源仓库 (GPL-3.0) · 点击访问 GitHub">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.3 9.3 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"/></svg>
       </button>
@@ -103,36 +103,45 @@
   <!-- ===================== Main ===================== -->
   <main class="workspace">
     <aside class="sidebar">
-      <div class="side-section" data-dropzone="collection">
-        <div class="side-title" id="libTitle">
+      <div class="side-section side-resizable" id="sideSecLib" data-dropzone="collection">
+        <div class="side-title side-collapsible" id="libTitle" data-side-fold="lib">
+          <span class="side-caret" aria-hidden="true">▾</span>
           <span>资料库</span>
           <button class="side-add" id="btnNewCollection" title="新建资料库（也可以在此右键）">＋</button>
         </div>
-        <button class="side-item active" data-filter="all">
-          <span class="dot all"></span><span class="side-label">全部音频</span>
-          <span class="side-count" id="countAll">0</span>
-        </button>
-        <button class="side-item" data-filter="missing">
-          <span class="dot missing"></span><span class="side-label">文件缺失</span>
-          <span class="side-count" id="countMissing">0</span>
-        </button>
-        <button class="side-item" data-filter="ai">
-          <span class="dot ai"></span><span class="side-label">AI 音效库</span>
-          <span class="side-count" id="countAi">0</span>
-        </button>
-        <div id="collectionList" class="cat-list collection-list"></div>
+        <div class="side-sec-body" id="sideBodyLib">
+          <button class="side-item active" data-filter="all">
+            <span class="dot all"></span><span class="side-label">全部音频</span>
+            <span class="side-count" id="countAll">0</span>
+          </button>
+          <button class="side-item" data-filter="missing">
+            <span class="dot missing"></span><span class="side-label">文件缺失</span>
+            <span class="side-count" id="countMissing">0</span>
+          </button>
+          <button class="side-item" data-filter="ai">
+            <span class="dot ai"></span><span class="side-label">AI 音效库</span>
+            <span class="side-count" id="countAi">0</span>
+          </button>
+          <div id="collectionList" class="cat-list collection-list"></div>
+        </div>
       </div>
+      <div class="side-hsplit" id="sideSplitLib" data-target="sideSecLib" title="上下拖动调整「资料库」高度"></div>
 
-      <div class="side-section" id="smartColSection">
-        <div class="side-title">
+      <div class="side-section side-resizable" id="smartColSection">
+        <div class="side-title side-collapsible" data-side-fold="smart">
+          <span class="side-caret" aria-hidden="true">▾</span>
           <span>智能集合</span>
           <button class="side-add" id="btnNewSmartCol" title="把当前搜索条件保存为跨库虚拟智能集合（零复制）">＋</button>
         </div>
-        <div id="smartColList" class="cat-list smart-list"></div>
+        <div class="side-sec-body">
+          <div id="smartColList" class="cat-list smart-list"></div>
+        </div>
       </div>
+      <div class="side-hsplit" id="sideSplitSmart" data-target="smartColSection" title="上下拖动调整「智能集合」高度"></div>
 
-      <div class="side-section grow" data-dropzone="category">
-        <div class="side-title" id="catTitle">
+      <div class="side-section grow" id="sideSecCat" data-dropzone="category">
+        <div class="side-title side-collapsible" id="catTitle" data-side-fold="cat">
+          <span class="side-caret" aria-hidden="true">▾</span>
           <span>分类</span>
           <button class="side-add" id="btnCleanCategories" title="清理：丢失的音频 / 空分类 / 清空所有分类">⋯</button>
           <button class="side-add" id="btnNewCategory" title="新建分类（也可以在此右键）">＋</button>
@@ -140,9 +149,14 @@
         <div id="categoryList" class="cat-list"></div>
       </div>
 
-      <div class="side-section">
-        <div class="side-title">格式</div>
-        <div id="formatList" class="format-list"></div>
+      <div class="side-section" id="sideSecFmt">
+        <div class="side-title side-collapsible" data-side-fold="fmt">
+          <span class="side-caret" aria-hidden="true">▾</span>
+          <span>格式</span>
+        </div>
+        <div class="side-sec-body">
+          <div id="formatList" class="format-list"></div>
+        </div>
       </div>
 
       <div class="side-footer" id="libStats">—</div>
@@ -163,6 +177,7 @@
           <button id="searchClear" class="icon-btn tiny hidden" title="清除搜索">✕</button>
           <button id="btnSearchToAi" class="search-ai-btn" type="button" title="直接用当前内容与条件发起 AI 语义检索 (Shift+Enter)">✦ AI</button>
         </div>
+        <button id="btnSearchScope" class="search-scope-btn on" type="button" title="搜索范围：当前为全库搜索，点击切换为仅搜当前选中分类">全库</button>
         <button id="btnFilterToggle" class="btn ghost filter-toggle-btn" type="button" title="展开 / 收起组合式技术参数筛选条" aria-expanded="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18l-7 8v5l-4 2v-7L3 5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
           筛选<span class="filter-badge hidden" id="filterBadge">0</span>
@@ -194,8 +209,9 @@
         <label class="flt-item"><span>评分</span>
           <select id="fltRating"><option value="">全部</option><option value="5">5 ★</option><option value="4+">≥ 4 ★</option><option value="3+">≥ 3 ★</option><option value="1+">已评分</option><option value="0">未评分</option></select>
         </label>
-        <label class="flt-item"><span>UCS</span>
-          <select id="fltUcsCat"><option value="">全部大类</option></select>
+        <label class="flt-item flt-ucs-wrap"><span>UCS</span>
+          <input id="fltUcsInput" class="flt-ucs-input" type="text" autocomplete="off" spellcheck="false" placeholder="全部大类 / 输字母搜…" title="输入英文大类、首字母或中文关键词快速过滤 UCS（如 door / cloth / 门）" />
+          <input id="fltUcsCat" type="hidden" value="" />
         </label>
         <div class="flt-ops">
           <button id="btnFilterToAi" class="btn small accent-soft" type="button" title="按当前筛选条件 + 搜索词直接 AI 语义检索">✦ AI 联合搜</button>
@@ -299,6 +315,7 @@
         <button class="chip" id="chipSimilar" title="找听感相似 (Ctrl+Shift+F)">找听感相似</button>
         <button class="chip" id="chipXyPad" title="XY Control：正交二维实时调制">XY Control</button>
         <button class="chip" id="chipCompare" title="多轨实时叠加对比（最多 6 轨）：分轨/叠画、独立 Solo/增益、偏移与多轨频谱">多轨对比</button>
+        <button class="chip wave-drag-btn hidden" id="btnWaveDragDaw" type="button" draggable="true" title="按住直接把当前音频（含裁剪/淡入淡出/变调/效果器烘焙）拖入 DAW，无需回到主列表">⠿ 拖入 DAW</button>
         <span class="wave-timecode" id="waveTime">00:00.000</span>
       </div>
     </div>
@@ -310,140 +327,9 @@
         <button type="button" class="chip tiny" id="btnChExportAll" title="将全部声道无损拆分为独立单声道 WAV 到指定目录">拆轨导出…</button>
       </div>
     </div>
-    <div class="pitch-pop hidden" id="pitchPop" role="dialog" aria-label="变调与变速">
-      <div class="pitch-pop-head">
-        <span class="pitch-pop-title">变调 / 变速 (Varispeed)</span>
-        <span class="pitch-pop-val mono" id="pitchPopVal">0.0 st · 1.00×</span>
-        <button type="button" class="pitch-pop-reset" id="pitchPopReset" title="重置为原速原调">重置</button>
-      </div>
-      <input type="range" class="pitch-slider" id="pitchSlider" min="-12" max="12" step="0.5" value="0" />
-      <div class="pitch-presets" id="pitchPresets">
-        <button type="button" data-st="-12">-12</button>
-        <button type="button" data-st="-7">-7</button>
-        <button type="button" data-st="-5">-5</button>
-        <button type="button" data-st="-2">-2</button>
-        <button type="button" data-st="0" class="zero">0</button>
-        <button type="button" data-st="2">+2</button>
-        <button type="button" data-st="5">+5</button>
-        <button type="button" data-st="7">+7</button>
-        <button type="button" data-st="12">+12</button>
-      </div>
-      <div class="pitch-pop-hint">磁带联动变调变速 · 拖入 DAW 或导出选区时自动无损烘焙</div>
-    </div>
-    <div class="fade-pop hidden" id="fadePop" role="dialog" aria-label="淡入淡出曲线与预设">
-      <div class="fade-pop-head">
-        <span class="fade-pop-title">淡入淡出</span>
-        <span class="fade-pop-val mono" id="fadePopVal">未启用</span>
-        <button type="button" class="pitch-pop-reset" id="fadePopClear" title="清除淡入淡出 (Shift+F)">清除</button>
-      </div>
-      <div class="fade-target-row" id="fadeTargetSeg" role="tablist">
-        <button type="button" data-fade-target="in" class="on">淡入曲线</button>
-        <button type="button" data-fade-target="out">淡出曲线</button>
-        <button type="button" data-fade-target="both">联动同步</button>
-      </div>
-      <div class="fade-curve-grid" id="fadeCurveGrid">
-        <button type="button" data-curve="convex" title="上凸弧（快进 / 等功率）">
-          <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 Q6 3 26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-          <span>上凸</span>
-        </button>
-        <button type="button" data-curve="linear" title="直斜线（线性匀速）">
-          <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 L26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-          <span>直线</span>
-        </button>
-        <button type="button" data-curve="concave" title="下凹弧（慢进 / 指数长尾）">
-          <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 Q22 13 26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-          <span>下凹</span>
-        </button>
-        <button type="button" data-curve="scurve" title="S 型（首尾平缓过渡）">
-          <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 C12 14 16 2 26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-          <span>S 型</span>
-        </button>
-      </div>
-      <div class="fade-ratio-row" id="fadeRatioRow">
-        <button type="button" data-fade-preset="declick" title="首尾各 15ms 防爆音"><b>防爆音</b><em data-est="declick">15ms</em></button>
-        <button type="button" data-fade-preset="p5" title="按当前音频/选区长度的 5% 淡入淡出"><b>5%</b><em data-est="p5">--</em></button>
-        <button type="button" data-fade-preset="p15" title="按当前音频/选区长度的 15% 淡入淡出"><b>15%</b><em data-est="p15">--</em></button>
-        <button type="button" data-fade-preset="p30" title="按当前音频/选区长度的 30% 淡入淡出"><b>30%</b><em data-est="p30">--</em></button>
-      </div>
-      <div class="fade-batch-row hidden" id="fadeBatchRow">
-        <label class="fade-batch-chk"><input type="checkbox" id="fadeBatchChk" /> <span id="fadeBatchLabel">应用到已选 2 条（拖入 DAW 一并生效）</span></label>
-      </div>
-      <div class="pitch-pop-hint">按 F 淡入到播放指针 · 按 G 从指针淡出 · 拖拽斜线中点可自由弯折弧度</div>
-    </div>
     <div class="wave-canvas-wrap" id="waveWrap">
       <canvas id="waveCanvas"></canvas>
       <div class="wave-hint" id="waveHint">点击波形可定位</div>
-    </div>
-
-    <!-- XY Control（原「面板调控」）：叠在波形区内，不占工具栏；只发光点，不画轨迹 -->
-    <div class="xy-pad hidden" id="xyPad">
-        <div class="xy-tabs" id="xyDragBar" title="按住此处或面板边框可自由拖动到窗口任意位置（绝不挡波形）">
-        <span class="xy-drag-dots" aria-hidden="true">⋮⋮</span>
-        <button class="xy-icon" id="xyPosReset" type="button" title="重置 XY 面板到波形上方默认悬浮位">⌖</button>
-        <div class="xy-picker" id="xyPicker">
-          <button class="xy-select xy-select-btn" id="xyPresetBtn" type="button" aria-haspopup="listbox" aria-expanded="false" title="选择 X / Y 分别控制什么">
-            <span class="xy-select-label" id="xyPresetLabel">混响（量 / 时间）</span>
-            <span class="xy-caret" aria-hidden="true">▾</span>
-          </button>
-          <div class="xy-menu hidden" id="xyMenu" role="listbox" aria-label="XY Control 预设">
-            <div class="xy-menu-label">控制模式</div>
-            <button class="xy-menu-item" data-xy-preset="pan" type="button" role="option">声像 / 音量</button>
-            <button class="xy-menu-item" data-xy-preset="filter" type="button" role="option">低通 / 高通</button>
-            <button class="xy-menu-item" data-xy-preset="eq" type="button" role="option">EQ（频率 / 增减）</button>
-            <button class="xy-menu-item" data-xy-preset="comp" type="button" role="option">压缩（阈值 / 比例）</button>
-            <button class="xy-menu-item" data-xy-preset="distance" type="button" role="option">距离 / 空间感</button>
-            <button class="xy-menu-item" data-xy-preset="reverb" type="button" role="option">混响（量 / 时间）</button>
-            <button class="xy-menu-item" data-xy-preset="texture" type="button" role="option">质感（驱动 / 混合）</button>
-            <button class="xy-menu-item" data-xy-preset="delay" type="button" role="option">延时（时间 / 反馈）</button>
-            <div class="xy-menu-sep"></div>
-            <div class="xy-menu-parent" id="xySceneParent">
-              <button class="xy-menu-item xy-menu-trigger" id="xySceneBtn" type="button" aria-haspopup="true" aria-expanded="false">
-                <span>场景预设</span><span class="xy-caret" aria-hidden="true">›</span>
-              </button>
-              <div class="xy-submenu" id="xySceneMenu" role="menu" aria-label="场景预设">
-                <button class="xy-menu-item" data-xy-preset="scene-room" type="button" role="menuitem">房间</button>
-                <button class="xy-menu-item" data-xy-preset="scene-corridor" type="button" role="menuitem">走廊</button>
-                <button class="xy-menu-item" data-xy-preset="scene-hall" type="button" role="menuitem">大厅</button>
-                <button class="xy-menu-item" data-xy-preset="scene-church" type="button" role="menuitem">教堂</button>
-              </div>
-            </div>
-            <div class="xy-menu-sep"></div>
-            <div class="xy-menu-label">我的预设</div>
-            <div class="xy-user-list" id="xyUserPresets"></div>
-            <div class="xy-menu-save">
-              <input class="xy-save-name" id="xySaveName" maxlength="24" placeholder="预设名称" aria-label="预设名称">
-              <button class="xy-save-btn" id="xySaveBtn" type="button">保存当前</button>
-            </div>
-          </div>
-        </div>
-        <button class="xy-icon" id="xyUndo" type="button" title="撤回上一次拖动，回到上次停下的位置" disabled>↶</button>
-        <button class="xy-reset" id="xyReset" type="button" title="重置本项改动（Shift+点击重置全部效果）">↺</button>
-        <button class="xy-close" id="xyClose" type="button" title="关闭面板（Esc），效果保留不动">×</button>
-      </div>
-      <!-- 低通/高通预设的 X 轴滤波选择：只驱动被选中的那个滤波器 -->
-      <div class="xy-mode" id="xyMode" role="group" aria-label="X 轴驱动的滤波器">
-        <button class="xy-tab mini on" id="xyModeLp" type="button" aria-pressed="true" title="X 轴 = 低通截止">低通</button>
-        <button class="xy-tab mini" id="xyModeHp" type="button" aria-pressed="false" title="X 轴 = 高通截止">高通</button>
-      </div>
-      <div class="xy-grid" id="xyGrid">
-        <span class="xy-cross-x" id="xyCrossX" aria-hidden="true"></span>
-        <span class="xy-cross-y" id="xyCrossY" aria-hidden="true"></span>
-        <span class="xy-corner tl" id="xyCornerTl"></span>
-        <span class="xy-corner tr" id="xyCornerTr"></span>
-        <span class="xy-corner bl" id="xyCornerBl"></span>
-        <span class="xy-corner br" id="xyCornerBr"></span>
-        <span class="xy-edge top" id="xyAxisTop"></span>
-        <span class="xy-edge right" id="xyAxisRight"></span>
-        <span class="xy-edge bottom" id="xyAxisBottom"></span>
-        <span class="xy-edge left" id="xyAxisLeft"></span>
-        <span class="xy-warn hidden" id="xyWarn" role="status"></span>
-        <span class="xy-dot" id="xyDot"></span>
-      </div>
-      <div class="xy-readout" id="xyReadout">
-        <span class="xy-axis xy-axis-x" id="xyReadX">X 干湿 18%</span>
-        <span class="xy-axis xy-axis-y" id="xyReadY">Y 混响 1.60 s</span>
-      </div>
-      <div class="xy-grip" id="xyGrip" title="拖动改变面板大小"></div>
     </div>
   </section>
 
@@ -522,7 +408,7 @@
     <div class="settings-head">
       <div class="settings-head-title">
         <h3>设置</h3>
-        <span class="settings-head-sub">SoundBin 2.7.0</span>
+        <span class="settings-head-sub">SoundBin 3.0.0</span>
       </div>
       <button class="icon-btn" id="settingsClose" title="关闭设置 (Esc)">✕</button>
     </div>
@@ -686,8 +572,23 @@
         <summary class="setting-summary">高级：数据库引擎、UCS 分类表与配置迁移</summary>
         <div class="setting-details-body">
           <div class="sub-setting" id="dbEngineSection">
-            <div class="sub-label">SQLite + FTS5 与频谱索引</div>
+            <div class="sub-label">SQLite + FTS5 多 TB 引擎与缓存上限</div>
             <p class="setting-desc mono" id="dbEngineStats">引擎：SQLite WAL + FTS5 全文索引 · 读取中…</p>
+            <div class="setting-row wrap">
+              <label class="mini-label">超大库分页</label>
+              <select id="megaModeSel" class="inline-select" title="超过 15 万条自动启用 SQLite 虚拟分页，百万级多 TB 资料库也能毫秒秒开">
+                <option value="auto">自动（≥15 万条启用）</option>
+                <option value="on">始终开启（多 TB 省内存）</option>
+                <option value="off">关闭（全内存模式）</option>
+              </select>
+              <label class="mini-label">缓存上限</label>
+              <select id="cacheMaxSel" class="inline-select" title="超出上限后后台自动按 LRU 清理最久未用的波形/渲染缓存">
+                <option value="1024">1 GB</option>
+                <option value="2048">2 GB（默认）</option>
+                <option value="4096">4 GB</option>
+                <option value="8192">8 GB</option>
+              </select>
+            </div>
             <div class="setting-row wrap">
               <button class="btn small accent-soft" id="btnSpecIndexAll">建立全库频谱索引</button>
               <button class="btn small" id="btnDbVacuum">压缩优化 (VACUUM)</button>
@@ -891,7 +792,7 @@
         <div class="about-top">
           <img class="about-ico" id="aboutIconImg" src="../assets/icons/tech-blue--standard.png" alt="SoundBin" />
           <div class="about-meta">
-            <div class="about-title">SoundBin <span class="about-ver">v2.7.0</span><span class="about-lic">GPL-3.0</span></div>
+            <div class="about-title">SoundBin <span class="about-ver">v3.0.0</span><span class="about-lic">GPL-3.0</span></div>
             <div class="about-sub">面向声音设计师的本地音效资产检索、实时调制与 DAW 交接工作台</div>
           </div>
         </div>
@@ -1033,6 +934,7 @@
         <button class="btn small ghost" id="aiOnly">只看结果</button>
         <button class="btn small ghost" id="aiAll">显示全部</button>
         <button class="btn small ghost" id="aiSaveHist" title="收藏这次检索">保存</button>
+        <button class="btn small ghost" id="btnAiFoldControls" type="button" title="折叠 / 展开上方提示词与标签，腾出更多结果列表空间">收起筛选 ▴</button>
         <span class="hidden" aria-hidden="true">
           <input type="checkbox" id="aiDeep">
           <input type="checkbox" id="aiOffline">
@@ -1142,7 +1044,7 @@
       <div class="gen-log hidden" id="genLogBox">
         <div class="gen-log-head">
           <span>最近生成</span>
-          <button class="mini-x" id="btnGenLogClear" title="清空台账">清空</button>
+          <button type="button" class="btn small ghost" id="btnGenLogClear" title="清空台账">清空</button>
         </div>
         <div id="genLogRows"></div>
       </div>
@@ -1295,6 +1197,138 @@
   <div class="edge-strip hidden" id="edgeStrip" title="点一下展开面板"></div>
   <button type="button" class="curtain-handle hidden" id="curtainHandle" title="点击向上收起到屏幕顶部拉条 (Ctrl+Alt+C)">▲ 收起窗帘</button>
 
+  <div class="pitch-pop hidden" id="pitchPop" role="dialog" aria-label="变调与变速">
+    <div class="pitch-pop-head">
+      <span class="pitch-pop-title">变调 / 变速 (Varispeed)</span>
+      <span class="pitch-pop-val mono" id="pitchPopVal">0.0 st · 1.00×</span>
+      <button type="button" class="pitch-pop-reset" id="pitchPopReset" title="重置为原速原调">重置</button>
+    </div>
+    <input type="range" class="pitch-slider" id="pitchSlider" min="-12" max="12" step="0.5" value="0" />
+    <div class="pitch-presets" id="pitchPresets">
+      <button type="button" data-st="-12">-12</button>
+      <button type="button" data-st="-7">-7</button>
+      <button type="button" data-st="-5">-5</button>
+      <button type="button" data-st="-2">-2</button>
+      <button type="button" data-st="0" class="zero">0</button>
+      <button type="button" data-st="2">+2</button>
+      <button type="button" data-st="5">+5</button>
+      <button type="button" data-st="7">+7</button>
+      <button type="button" data-st="12">+12</button>
+    </div>
+    <div class="pitch-pop-hint">磁带联动变调变速 · 拖入 DAW 或导出选区时自动无损烘焙</div>
+  </div>
+  <div class="fade-pop hidden" id="fadePop" role="dialog" aria-label="淡入淡出曲线与预设">
+    <div class="fade-pop-head">
+      <span class="fade-pop-title">淡入淡出</span>
+      <span class="fade-pop-val mono" id="fadePopVal">未启用</span>
+      <button type="button" class="pitch-pop-reset" id="fadePopClear" title="清除淡入淡出 (Shift+F)">清除</button>
+    </div>
+    <div class="fade-target-row" id="fadeTargetSeg" role="tablist">
+      <button type="button" data-fade-target="in" class="on">淡入曲线</button>
+      <button type="button" data-fade-target="out">淡出曲线</button>
+      <button type="button" data-fade-target="both">联动同步</button>
+    </div>
+    <div class="fade-curve-grid" id="fadeCurveGrid">
+      <button type="button" data-curve="convex" title="上凸弧（快进 / 等功率）">
+        <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 Q6 3 26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span>上凸</span>
+      </button>
+      <button type="button" data-curve="linear" title="直斜线（线性匀速）">
+        <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 L26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span>直线</span>
+      </button>
+      <button type="button" data-curve="concave" title="下凹弧（慢进 / 指数长尾）">
+        <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 Q22 13 26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span>下凹</span>
+      </button>
+      <button type="button" data-curve="scurve" title="S 型（首尾平缓过渡）">
+        <svg viewBox="0 0 28 16" aria-hidden="true"><path d="M2 14 C12 14 16 2 26 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span>S 型</span>
+      </button>
+    </div>
+    <div class="fade-ratio-row" id="fadeRatioRow">
+      <button type="button" data-fade-preset="declick" title="首尾各 15ms 防爆音"><b>防爆音</b><em data-est="declick">15ms</em></button>
+      <button type="button" data-fade-preset="p5" title="按当前音频/选区长度的 5% 淡入淡出"><b>5%</b><em data-est="p5">--</em></button>
+      <button type="button" data-fade-preset="p15" title="按当前音频/选区长度的 15% 淡入淡出"><b>15%</b><em data-est="p15">--</em></button>
+      <button type="button" data-fade-preset="p30" title="按当前音频/选区长度的 30% 淡入淡出"><b>30%</b><em data-est="p30">--</em></button>
+    </div>
+    <div class="fade-batch-row hidden" id="fadeBatchRow">
+      <label class="fade-batch-chk"><input type="checkbox" id="fadeBatchChk" /> <span id="fadeBatchLabel">应用到已选 2 条（拖入 DAW 一并生效）</span></label>
+    </div>
+    <div class="pitch-pop-hint">按 F 淡入到播放指针 · 按 G 从指针淡出 · 拖拽斜线中点可自由弯折弧度</div>
+  </div>
+
+  <!-- XY Control（2.8.0 迁至 body 顶层，彻底免疫磨砂玻璃 backdrop-filter 裁切） -->
+  <div class="xy-pad hidden" id="xyPad">
+      <div class="xy-tabs" id="xyDragBar" title="按住此处或面板边框可自由拖动到窗口任意位置（绝不挡波形）">
+      <span class="xy-drag-dots" aria-hidden="true">⋮⋮</span>
+      <button class="xy-icon" id="xyPosReset" type="button" title="重置 XY 面板到波形上方默认悬浮位">⌖</button>
+      <div class="xy-picker" id="xyPicker">
+        <button class="xy-select xy-select-btn" id="xyPresetBtn" type="button" aria-haspopup="listbox" aria-expanded="false" title="选择 X / Y 分别控制什么">
+          <span class="xy-select-label" id="xyPresetLabel">混响（量 / 时间）</span>
+          <span class="xy-caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="xy-menu hidden" id="xyMenu" role="listbox" aria-label="XY Control 预设">
+          <div class="xy-menu-label">控制模式</div>
+          <button class="xy-menu-item" data-xy-preset="pan" type="button" role="option">声像 / 音量</button>
+          <button class="xy-menu-item" data-xy-preset="filter" type="button" role="option">低通 / 高通</button>
+          <button class="xy-menu-item" data-xy-preset="eq" type="button" role="option">EQ（频率 / 增减）</button>
+          <button class="xy-menu-item" data-xy-preset="comp" type="button" role="option">压缩（阈值 / 比例）</button>
+          <button class="xy-menu-item" data-xy-preset="distance" type="button" role="option">距离 / 空间感</button>
+          <button class="xy-menu-item" data-xy-preset="reverb" type="button" role="option">混响（量 / 时间）</button>
+          <button class="xy-menu-item" data-xy-preset="texture" type="button" role="option">质感（驱动 / 混合）</button>
+          <button class="xy-menu-item" data-xy-preset="delay" type="button" role="option">延时（时间 / 反馈）</button>
+          <div class="xy-menu-sep"></div>
+          <div class="xy-menu-parent" id="xySceneParent">
+            <button class="xy-menu-item xy-menu-trigger" id="xySceneBtn" type="button" aria-haspopup="true" aria-expanded="false">
+              <span>场景预设</span><span class="xy-caret" aria-hidden="true">›</span>
+            </button>
+            <div class="xy-submenu" id="xySceneMenu" role="menu" aria-label="场景预设">
+              <button class="xy-menu-item" data-xy-preset="scene-room" type="button" role="menuitem">房间</button>
+              <button class="xy-menu-item" data-xy-preset="scene-corridor" type="button" role="menuitem">走廊</button>
+              <button class="xy-menu-item" data-xy-preset="scene-hall" type="button" role="menuitem">大厅</button>
+              <button class="xy-menu-item" data-xy-preset="scene-church" type="button" role="menuitem">教堂</button>
+            </div>
+          </div>
+          <div class="xy-menu-sep"></div>
+          <div class="xy-menu-label">我的预设</div>
+          <div class="xy-user-list" id="xyUserPresets"></div>
+          <div class="xy-menu-save">
+            <input class="xy-save-name" id="xySaveName" maxlength="24" placeholder="预设名称" aria-label="预设名称">
+            <button class="xy-save-btn" id="xySaveBtn" type="button">保存当前</button>
+          </div>
+        </div>
+      </div>
+      <button class="xy-icon" id="xyUndo" type="button" title="撤回上一次拖动，回到上次停下的位置" disabled>↶</button>
+      <button class="xy-reset" id="xyReset" type="button" title="重置本项改动（Shift+点击重置全部效果）">↺</button>
+      <button class="xy-close" id="xyClose" type="button" title="关闭面板（Esc），效果保留不动">×</button>
+    </div>
+    <div class="xy-mode" id="xyMode" role="group" aria-label="X 轴驱动的滤波器">
+      <button class="xy-tab mini on" id="xyModeLp" type="button" aria-pressed="true" title="X 轴 = 低通截止">低通</button>
+      <button class="xy-tab mini" id="xyModeHp" type="button" aria-pressed="false" title="X 轴 = 高通截止">高通</button>
+    </div>
+    <div class="xy-grid" id="xyGrid">
+      <span class="xy-cross-x" id="xyCrossX" aria-hidden="true"></span>
+      <span class="xy-cross-y" id="xyCrossY" aria-hidden="true"></span>
+      <span class="xy-corner tl" id="xyCornerTl"></span>
+      <span class="xy-corner tr" id="xyCornerTr"></span>
+      <span class="xy-corner bl" id="xyCornerBl"></span>
+      <span class="xy-corner br" id="xyCornerBr"></span>
+      <span class="xy-edge top" id="xyAxisTop"></span>
+      <span class="xy-edge right" id="xyAxisRight"></span>
+      <span class="xy-edge bottom" id="xyAxisBottom"></span>
+      <span class="xy-edge left" id="xyAxisLeft"></span>
+      <span class="xy-warn hidden" id="xyWarn" role="status"></span>
+      <span class="xy-dot" id="xyDot"></span>
+    </div>
+    <div class="xy-readout" id="xyReadout">
+      <span class="xy-axis xy-axis-x" id="xyReadX">X 干湿 18%</span>
+      <span class="xy-axis xy-axis-y" id="xyReadY">Y 混响 1.60 s</span>
+    </div>
+    <div class="xy-grip" id="xyGrip" title="拖动改变面板大小"></div>
+  </div>
+
+  <div class="flt-ucs-menu hidden" id="fltUcsMenu" role="listbox" aria-label="UCS 分类选择"></div>
   <div class="toast" id="toast"></div>
 
   <script src="./app.js" type="module"></script>

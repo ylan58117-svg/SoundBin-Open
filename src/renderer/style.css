@@ -33,7 +33,7 @@
   --menu-bg:     #101621;
 
   --row-h: 32px;
-  --cols: 28px 28px minmax(112px, 2.3fr) minmax(44px, 0.9fr) 64px 54px 38px 44px 32px 30px 50px minmax(44px, 0.9fr);
+  --cols: 28px 28px minmax(112px, 2.3fr) minmax(44px, 0.9fr) 64px 64px 38px 44px 32px 30px 50px minmax(44px, 0.9fr);
 
   --radius: 7px;
   --mono: "Cascadia Mono", "JetBrains Mono", Consolas, "SF Mono", ui-monospace, monospace;
@@ -283,8 +283,8 @@ body.side-splitting { cursor: col-resize; user-select: none; }
   transition: opacity .12s, background .12s, color .12s;
 }
 .side-title:hover .side-add { opacity: 1; }
-/* 分类标题右边现在是两个按钮（🧹 清理 + ＋ 新建），让它们贴着右边排 */
-#catTitle > span { margin-right: auto; }
+/* 分类标题右边现在是两个按钮（🧹 清理 + ＋ 新建），让它们贴着右边排（不作用于左侧折叠箭头 .side-caret） */
+#catTitle > span:not(.side-caret) { margin-right: auto; }
 #btnCleanCategories { font-size: 13px; letter-spacing: 1px; }
 .side-add:hover { background: var(--bg-3); color: var(--tx); }
 

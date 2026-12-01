@@ -40,6 +40,7 @@ export function loadUcsData(table) {
     const synLo = `${e.syn} ${e.exp}`.toLowerCase();
     searchIndex.push({ e, idLo, catLo, zhLo, synLo, full: `${idLo} ${catLo} ${zhLo} ${synLo}` });
   }
+  buildOfflineUcsIndex(list);
   return ucsMeta;
 }
 
@@ -261,4 +262,242 @@ export function formatUcsExportName(item, opts = {}) {
   const targetName = stem + ext;
   const catFolder = entry ? `${entry.cat}` : (catId || 'MISC');
   return { targetName, catId, validCatId, entry, catFolder, warnings };
+}
+
+// ===========================================================================
+// 2.8.0 三层离线 UCS 分类检索与预打标引擎（大小写/词边界防误伤/中英同义词/父目录兜底）
+// ===========================================================================
+const UCS_EN_STOP = new Set([
+  'the', 'and', 'for', 'with', 'from', 'into', 'onto', 'over', 'under', 'near', 'misc', 'other',
+  'sound', 'sounds', 'sfx', 'fx', 'wav', 'mp3', 'flac', 'aif', 'aiff', 'ogg', 'm4a', 'loop', 'one',
+  'shot', 'short', 'long', 'fast', 'slow', 'big', 'small', 'soft', 'hard', 'loud', 'quiet', 'new',
+  'old', 'real', 'high', 'low', 'mid', 'mono', 'stereo', 'edit', 'mix', 'dry', 'wet', 'var', 'v1', 'v2',
+  'sample', 'samples', 'sampled', 'sampler', 'sampl', 'audio', 'library', 'libraries', 'pack', 'bundle', 'folder', 'temp', 'test',
+  'general', 'various', 'collection', 'kit', 'set', 'file', 'files', 'track', 'clip', 'sfx01',
+  'oneshot', 'raw', 'slice', 'snippet', 'excerpt', 'fragment', 'portion', 'section', 'bit', 'bite', 'repeat', 'qa'
+]);
+
+const UCS_EXTRA_SYN = {
+  CLOTH: {
+    en: ['cloth', 'clothes', 'clothing', 'fabric', 'garment', 'jacket', 'shirt', 'coat', 'jeans', 'pants', 'trousers', 'leather', 'silk', 'velcro', 'rustle', 'zipper', 'curtain', 'towel', 'blanket', 'cape', 'robe', 'sleeve'],
+    zh: ['布料', '衣服', '衣物', '服装', '外套', '衬衫', '裤子', '织物', '棉布', '衣料', '拉链', '抖衣', '摩擦衣', '窗帘', '皮革']
+  },
+  DOORS: {
+    en: ['door', 'doors', 'doorway', 'doorknob', 'gate', 'hatch', 'latch', 'knob', 'hinge', 'creak', 'knock', 'slam', 'sliding'],
+    zh: ['门', '木门', '铁门', '房门', '开关门', '关门', '开门', '门锁', '门把手', '敲门', '门轴', '大门', '推拉门']
+  },
+  AIR: {
+    en: ['air', 'hiss', 'pneumatic', 'suction', 'blow', 'blast', 'burst', 'steam', 'pressure', 'valve', 'deflate', 'inflate'],
+    zh: ['气体', '气流', '喷气', '漏气', '放气', '充气', '气压', '气阀', '蒸汽']
+  },
+  AMBIENCE: {
+    en: ['ambience', 'ambient', 'atmos', 'atmosphere', 'roomtone', 'background', 'bed', 'city', 'street', 'forest', 'park', 'interior', 'exterior'],
+    zh: ['环境', '氛围', '底噪', '铺底', '室内环境', '室外环境', '街道', '城市', '森林', '房间底噪']
+  },
+  FOOTSTEPS: {
+    en: ['footstep', 'footsteps', 'step', 'steps', 'walk', 'walking', 'run', 'running', 'boot', 'boots', 'shoe', 'shoes', 'heel', 'sneaker', 'gravel', 'stomp'],
+    zh: ['脚步', '脚步声', '走路', '跑步', '皮鞋', '靴子', '高跟鞋', '踩踏']
+  },
+  WATER: {
+    en: ['water', 'splash', 'drip', 'drop', 'pour', 'shower', 'stream', 'river', 'ocean', 'wave', 'bubble', 'underwater', 'faucet', 'tap', 'swim'],
+    zh: ['水', '水流', '水花', '水滴', '流水', '淋浴', '喷水', '倒水', '海浪', '溪流', '水下', '气泡', '龙头']
+  },
+  FIRE: {
+    en: ['fire', 'flame', 'burn', 'burning', 'torch', 'campfire', 'bonfire', 'crackle', 'blaze', 'ember', 'inferno'],
+    zh: ['火', '火焰', '燃烧', '篝火', '火把', '噼啪', '大火', '火星']
+  },
+  VEHICLES: {
+    en: ['car', 'cars', 'vehicle', 'engine', 'motor', 'truck', 'bus', 'van', 'motorcycle', 'bike', 'traffic', 'tire', 'horn', 'passby', 'drive', 'driving'],
+    zh: ['车辆', '汽车', '引擎', '发动机', '卡车', '摩托', '车流', '鸣笛', '刹车', '行驶']
+  },
+  WEATHER: {
+    en: ['rain', 'thunder', 'wind', 'storm', 'hail', 'snow', 'lightning', 'drizzle', 'breeze', 'gust'],
+    zh: ['天气', '下雨', '雨声', '雷声', '打雷', '风声', '狂风', '暴风雨', '冰雹', '微风']
+  },
+  FOLEY: {
+    en: ['foley', 'prop', 'props', 'handle', 'handling', 'pickup', 'putdown', 'grab', 'rustle', 'movement'],
+    zh: ['拟音', '拿取', '放下', '道具', '摩擦', '动作音']
+  },
+  EXPLOSIONS: {
+    en: ['explosion', 'explode', 'blast', 'bomb', 'grenade', 'detonation', 'boom', 'debris'],
+    zh: ['爆炸', '爆破', '炸弹', '手雷', '轰鸣']
+  },
+  IMPACTS: {
+    en: ['impact', 'hit', 'punch', 'thud', 'thump', 'crash', 'smash', 'bang', 'slam', 'strike', 'kick', 'slap'],
+    zh: ['撞击', '冲击', '击打', '重击', '敲击', '摔落', '碰撞', '打击']
+  },
+  WEAPONS: {
+    en: ['gun', 'gunshot', 'pistol', 'rifle', 'shotgun', 'sword', 'blade', 'knife', 'bow', 'arrow', 'reload', 'bullet', 'shell'],
+    zh: ['武器', '枪声', '手枪', '步枪', '刀剑', '挥剑', '上膛', '弓箭', '子弹']
+  },
+  'USER INTERFACE': {
+    en: ['ui', 'click', 'beep', 'bleep', 'chime', 'button', 'notification', 'alert', 'popup', 'hover', 'menu', 'toggle', 'confirm', 'error', 'ping'],
+    zh: ['界面', '按键', '点击', '提示音', '弹窗', '通知', '叮', '嘀', '菜单', '交互']
+  }
+};
+
+const ZH_NOISE_RE = /热门|专门|部门|窍门|入门|冷门|法门|门派|风格|风景|风俗|风险|风波|水平|水准|水果|水晶|水泥|火车|火星人|火爆/g;
+
+let offlineIdxVer = 0;
+let enTokenToCats = new Map();
+let zhCatTerms = [];
+let knownCatsUpper = new Set();
+
+function stemEnToken(tok) {
+  const out = [tok];
+  if (tok.length > 4 && tok.endsWith('ies')) out.push(tok.slice(0, -3) + 'y');
+  if (tok.length > 4 && tok.endsWith('ves')) out.push(tok.slice(0, -3) + 'f');
+  if (tok.length > 4 && (tok.endsWith('es') || tok.endsWith('ed'))) out.push(tok.slice(0, -2));
+  if (tok.length > 4 && tok.endsWith('ing')) out.push(tok.slice(0, -3));
+  if (tok.length > 3 && tok.endsWith('s') && !tok.endsWith('ss')) out.push(tok.slice(0, -1));
+  if (tok === 'clothes' || tok === 'clothing') out.push('cloth');
+  return out;
+}
+
+function addEnTok(tok, catUpper) {
+  const t = String(tok || '').toLowerCase().trim();
+  if (!t || t.length < 2 || UCS_EN_STOP.has(t)) return;
+  for (const s of stemEnToken(t)) {
+    if (s.length < 2 || UCS_EN_STOP.has(s)) continue;
+    let set = enTokenToCats.get(s);
+    if (!set) { set = new Set(); enTokenToCats.set(s, set); }
+    set.add(catUpper);
+  }
+}
+
+function tokenizeEn(text) {
+  const splitCamel = String(text || '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  return splitCamel.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+}
+
+function buildOfflineUcsIndex(list) {
+  enTokenToCats = new Map();
+  knownCatsUpper = new Set();
+  const secondaryEn = new Map();
+  const zhByCat = new Map();
+  const pushZh = (cat, str) => {
+    if (!str) return;
+    let set = zhByCat.get(cat);
+    if (!set) { set = new Set(); zhByCat.set(cat, set); }
+    for (const part of String(str).split(/[\s,，、/|()（）;；]+/)) {
+      const p = part.trim();
+      if (!p) continue;
+      if (/[^\x00-\x7f]/.test(p) && p.length >= 2) set.add(p);
+    }
+  };
+  const addSecondary = (tok, catUpper) => {
+    const t = String(tok || '').toLowerCase().trim();
+    if (!t || t.length < 3 || UCS_EN_STOP.has(t)) return;
+    for (const s of stemEnToken(t)) {
+      if (s.length < 3 || UCS_EN_STOP.has(s)) continue;
+      let set = secondaryEn.get(s);
+      if (!set) { set = new Set(); secondaryEn.set(s, set); }
+      set.add(catUpper);
+    }
+  };
+  for (const e of (list || [])) {
+    if (!e || !e.cat) continue;
+    const cat = String(e.cat).toUpperCase();
+    knownCatsUpper.add(cat);
+    // 主词：大类自身英文名 + 官方 4 字母短码（始终精确归属）
+    for (const tok of tokenizeEn(e.cat)) addEnTok(tok, cat);
+    if (e.short && e.short.length >= 4) addEnTok(e.short, cat);
+    // 次词：子类与同义词（稍后裁剪跨 >2 个大类的泛化词，防止 creak/open 污染 20 个无关大类）
+    for (const tok of tokenizeEn(e.sub)) addSecondary(tok, cat);
+    for (const phrase of String(e.syn || '').split(/[,;]+/)) {
+      const toks = tokenizeEn(phrase);
+      if (toks.length === 1) addSecondary(toks[0], cat);
+    }
+    pushZh(cat, e.catZh);
+    pushZh(cat, e.subZh);
+    pushZh(cat, e.catJa);
+    pushZh(cat, e.catKo);
+  }
+  // 仅吸收特异性高的官方次词（跨 ≤ 2 个大类）
+  for (const [tok, cats] of secondaryEn.entries()) {
+    if (cats.size > 2) continue;
+    let set = enTokenToCats.get(tok);
+    if (!set) { set = new Set(); enTokenToCats.set(tok, set); }
+    for (const c of cats) set.add(c);
+  }
+  for (const [cat, extra] of Object.entries(UCS_EXTRA_SYN)) {
+    const targetCat = knownCatsUpper.has(cat) ? cat : ([...knownCatsUpper].find((k) => k.startsWith(cat.slice(0, 4))) || cat);
+    knownCatsUpper.add(targetCat);
+    for (const w of (extra.en || [])) addEnTok(w, targetCat);
+    let set = zhByCat.get(targetCat);
+    if (!set) { set = new Set(); zhByCat.set(targetCat, set); }
+    for (const w of (extra.zh || [])) if (w) set.add(w);
+  }
+  // 同理过滤泛化中文词（跨 > 3 个大类的中文泛词不进入自动兜底）
+  const zhFreq = new Map();
+  for (const set of zhByCat.values()) {
+    for (const t of set) zhFreq.set(t, (zhFreq.get(t) || 0) + 1);
+  }
+  zhCatTerms = [...zhByCat.entries()].map(([cat, set]) => ({
+    cat,
+    terms: [...set].filter((t) => (zhFreq.get(t) || 0) <= 3 || (UCS_EXTRA_SYN[cat] && UCS_EXTRA_SYN[cat].zh && UCS_EXTRA_SYN[cat].zh.includes(t)))
+  }));
+  offlineIdxVer++;
+}
+
+export function getOfflineUcsIndexVersion() { return offlineIdxVer; }
+
+export function classifyOfflineUcsTags(it) {
+  if (!it) return [];
+  const tags = new Set();
+  if (it.ucsCatId) {
+    const e = getUcsEntry(it.ucsCatId);
+    if (e && e.cat) tags.add(String(e.cat).toUpperCase());
+  }
+  if (it.ucs) {
+    const rawCat = String(it.ucs.category || '').toUpperCase();
+    if (rawCat && knownCatsUpper.has(rawCat)) tags.add(rawCat);
+    const sh = String(it.ucs.catShort || '').toUpperCase();
+    if (sh && byShort.has(sh)) {
+      for (const e of byShort.get(sh)) if (e && e.cat) tags.add(String(e.cat).toUpperCase());
+    }
+  }
+  const metaCat = it.meta && it.meta.tags && (it.meta.tags.category || it.meta.tags.Category || it.meta.tags.ucsCategory);
+  if (metaCat) {
+    const up = String(metaCat).trim().toUpperCase();
+    if (knownCatsUpper.has(up)) tags.add(up);
+    else {
+      const e = getUcsEntry(up);
+      if (e && e.cat) tags.add(String(e.cat).toUpperCase());
+    }
+  }
+  const stem = String(it.name || '').replace(/\.[^.]+$/, '');
+  const head = stem.split(/[\s_-]+/)[0] || '';
+  if (head.length >= 4) {
+    const e = getUcsEntry(head);
+    if (e && e.cat) tags.add(String(e.cat).toUpperCase());
+  }
+  const dirParts = String(it.dir || '').split(/[\\/]/).filter(Boolean).slice(-2).join(' ');
+  const desc = (it.meta && (it.meta.description || (it.meta.tags && it.meta.tags.description))) || '';
+  const corpus = `${stem} ${it.notes || ''} ${desc} ${dirParts}`;
+  for (const tok of tokenizeEn(corpus)) {
+    if (UCS_EN_STOP.has(tok)) continue;
+    for (const st of stemEnToken(tok)) {
+      if (UCS_EN_STOP.has(st)) continue;
+      const hit = enTokenToCats.get(st);
+      if (hit) for (const c of hit) tags.add(c);
+    }
+  }
+  if (/[^\x00-\x7f]/.test(corpus)) {
+    const cleaned = corpus.replace(ZH_NOISE_RE, ' ');
+    for (const row of zhCatTerms) {
+      for (const term of row.terms) {
+        if (cleaned.includes(term)) { tags.add(row.cat); break; }
+      }
+    }
+  }
+  return [...tags];
+}
+
+export function ensureItemUcsTags(it, force = false) {
+  if (!it) return [];
+  if (!force && it._ucsTagsVer === offlineIdxVer && Array.isArray(it.ucsTags)) return it.ucsTags;
+  it.ucsTags = classifyOfflineUcsTags(it);
+  it._ucsTagsVer = offlineIdxVer;
+  return it.ucsTags;
 }
