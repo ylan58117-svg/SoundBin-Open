@@ -73,6 +73,19 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
       '  <div class="ucs-hub-rule">',
       '    <div class="ucs-simple-bar">',
       '      <select id="uhPreset">' + UCS_TEMPLATES.map((t) => `<option value="${t.id}">${t.label}</option>`).join('') + '<option value="custom">自定义模板…</option></select>',
+      '      <select id="uhExportFmt" title="导出格式：不选则原样复制原文件；选定后将自动转换格式再导出">',
+      '        <option value="orig">保持原格式</option>',
+      '        <option value="wav24">转为 WAV 24-bit</option>',
+      '        <option value="wav16">转为 WAV 16-bit</option>',
+      '        <option value="wav32f">转为 WAV 32-bit Float</option>',
+      '        <option value="aiff24">转为 AIFF 24-bit</option>',
+      '      </select>',
+      '      <select id="uhExportSr" class="hidden" title="目标采样率">',
+      '        <option value="0">原采样率</option>',
+      '        <option value="48000">48 kHz</option>',
+      '        <option value="96000">96 kHz</option>',
+      '        <option value="44100">44.1 kHz</option>',
+      '      </select>',
       '      <label class="ucs-chk"><input type="checkbox" id="uhSubdir" checked/> 按大类建目录</label>',
       '      <button type="button" class="btn small ghost" id="uhAdvToggle">高级规则 ▾</button>',
       '    </div>',
@@ -109,6 +122,8 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
   const elPrompt = $p('#uhPrompt');
   const elStatus = $p('#uhStatus');
   const elPreset = $p('#uhPreset');
+  const elExportFmt = $p('#uhExportFmt');
+  const elExportSr = $p('#uhExportSr');
   const elSubdir = $p('#uhSubdir');
   const elAdvBtn = $p('#uhAdvToggle');
   const elAdvBox = $p('#uhAdvBox');
@@ -123,6 +138,9 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
   const elBtnGather = $p('#uhBtnGather');
   const elBtnExport = $p('#uhBtnExport');
 
+  const syncExportSrVis = () => {
+    if (elExportSr) elExportSr.classList.toggle('hidden', !elExportFmt || elExportFmt.value === 'orig');
+  };
   try {
     const saved = JSON.parse(localStorage.getItem(UCS_HUB_PREF_KEY) || 'null');
     if (saved) {
@@ -131,13 +149,18 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
       if (saved.creator) elCreator.value = saved.creator;
       if (saved.source) elSource.value = saved.source;
       if (typeof saved.subdir === 'boolean') elSubdir.checked = saved.subdir;
+      if (saved.exportFmt && elExportFmt) elExportFmt.value = saved.exportFmt;
+      if (saved.exportSr != null && elExportSr) elExportSr.value = String(saved.exportSr);
     }
   } catch { /* ignore */ }
+  syncExportSrVis();
   const savePref = () => {
     try {
       localStorage.setItem(UCS_HUB_PREF_KEY, JSON.stringify({
         preset: elPreset.value, tpl: elTpl.value,
-        creator: elCreator.value, source: elSource.value, subdir: elSubdir.checked
+        creator: elCreator.value, source: elSource.value, subdir: elSubdir.checked,
+        exportFmt: elExportFmt ? elExportFmt.value : 'orig',
+        exportSr: elExportSr ? Number(elExportSr.value) || 0 : 0
       }));
     } catch { /* ignore */ }
   };
@@ -162,6 +185,13 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
     });
   }
 
+  function targetNameWithFmt(rawName) {
+    const fmt = elExportFmt ? elExportFmt.value : 'orig';
+    if (!fmt || fmt === 'orig') return rawName;
+    const ext = fmt === 'aiff24' ? '.aiff' : '.wav';
+    return String(rawName || '').replace(/\.[^.]+$/, '') + ext;
+  }
+
   function buildExportPlan() {
     const checked = rows.filter((r) => r.checked && r.item && !r.item.missing);
     return checked.map((r, idx) => {
@@ -169,7 +199,7 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
       return {
         src: r.item.path,
         origName: r.item.name,
-        targetName: res.targetName,
+        targetName: targetNameWithFmt(res.targetName),
         catId: res.catId,
         validCatId: res.validCatId,
         catFolder: res.catFolder,
@@ -229,7 +259,7 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
       orig.title = r.item.path;
       const dest = document.createElement('div');
       dest.className = 'uh-dest mono';
-      dest.textContent = `→ ${elSubdir.checked ? res.catFolder + '/' : ''}${res.targetName}`;
+      dest.textContent = `→ ${elSubdir.checked ? res.catFolder + '/' : ''}${targetNameWithFmt(res.targetName)}`;
       dest.title = res.warnings.length ? res.warnings.join('；') : '符合官方 UCS v8.2.1 规范';
       info.append(orig, dest);
 
@@ -371,9 +401,9 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
     savePref(); renderList();
   });
   elCatSearch.addEventListener('input', () => { populateCatOverride(elCatSearch.value); renderList(); });
-  for (const el of [elCatOver, elTpl, elCreator, elSource, elSubdir]) {
-    el.addEventListener('input', () => { savePref(); renderList(); });
-    el.addEventListener('change', () => { savePref(); renderList(); });
+  for (const el of [elCatOver, elTpl, elCreator, elSource, elSubdir, elExportFmt, elExportSr].filter(Boolean)) {
+    el.addEventListener('input', () => { syncExportSrVis(); savePref(); renderList(); });
+    el.addEventListener('change', () => { syncExportSrVis(); savePref(); renderList(); });
   }
   $p('#uhSelAll').addEventListener('click', () => { rows.forEach((r) => { r.checked = true; }); renderList(); });
   $p('#uhSelInv').addEventListener('click', () => { rows.forEach((r) => { r.checked = !r.checked; }); renderList(); });
@@ -385,13 +415,25 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
     if (!entries.length) { if (toast) toast('请先勾选至少一条要导出的音效'); return; }
     elBtnExport.disabled = true;
     const prevTxt = elBtnExport.textContent;
-    elBtnExport.textContent = '正在安全复制导出…';
+    const fmt = elExportFmt ? elExportFmt.value : 'orig';
+    const sr = elExportSr ? (Number(elExportSr.value) || 0) : 0;
     try {
+      if (fmt && fmt !== 'orig' && typeof window.__sbConvertAudioBufferToTemp === 'function') {
+        for (let i = 0; i < entries.length; i++) {
+          elBtnExport.textContent = `正在转换格式 (${i + 1}/${entries.length})…`;
+          try {
+            const conv = await window.__sbConvertAudioBufferToTemp(entries[i].src, fmt, sr, entries[i].targetName);
+            if (conv && conv.path) entries[i].convertedSrc = conv.path;
+          } catch { /* fallback to original */ }
+        }
+      }
+      elBtnExport.textContent = '正在安全复制导出…';
       const res = await sb.invoke('basket:export', { entries, byCategory: elSubdir.checked });
       if (res && res.ok) {
         lastExportDir = res.destDir || '';
         elOpenDir.classList.toggle('hidden', !lastExportDir);
-        if (toast) toast(`UCS 导出完成：成功复制 ${res.copied} 条（原文件完好，已生成 CSV 交接清单）`, { ms: 6000 });
+        const fmtNote = fmt && fmt !== 'orig' ? `（已统一转换为 ${fmt.toUpperCase()}${sr ? ' / ' + Math.round(sr / 1000) + 'kHz' : ''}）` : '';
+        if (toast) toast(`UCS 导出完成：成功导出 ${res.copied} 条${fmtNote}（原文件完好，已生成 CSV 交接清单）`, { ms: 6000 });
       } else if (res && !res.canceled && toast) {
         toast('导出失败：' + (res.error || '未知错误'));
       }

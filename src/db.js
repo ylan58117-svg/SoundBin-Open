@@ -59,8 +59,10 @@ function createLibraryDb(getUserDataDir) {
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -65536;
-      PRAGMA mmap_size = 268435456;
+      PRAGMA cache_size = -131072;
+      PRAGMA mmap_size = 536870912;
+      PRAGMA wal_autocheckpoint = 4000;
+      PRAGMA busy_timeout = 5000;
 
       CREATE TABLE IF NOT EXISTS kv (
         key TEXT PRIMARY KEY,
@@ -147,6 +149,9 @@ function createLibraryDb(getUserDataDir) {
       CREATE INDEX IF NOT EXISTS idx_items_ucs_cat ON items(ucs_cat);
       CREATE INDEX IF NOT EXISTS idx_items_ucs_id ON items(ucs_cat_id);
       CREATE INDEX IF NOT EXISTS idx_items_added ON items(added_at);
+      CREATE INDEX IF NOT EXISTS idx_items_cat_added ON items(category_id, added_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_items_miss_added ON items(missing, added_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_items_miss_ext ON items(missing, ext);
     `);
     return db;
   }
@@ -418,7 +423,24 @@ function createLibraryDb(getUserDataDir) {
       }
     }
 
-    if (terms.length) {
+    const plan = opts.searchPlan && Array.isArray(opts.searchPlan.groups) && opts.searchPlan.groups.length ? opts.searchPlan : null;
+    if (plan) {
+      for (const g of plan.groups.slice(0, 8)) {
+        const alts = Array.isArray(g.alts) && g.alts.length ? g.alts.slice(0, 14) : [g.raw];
+        const orClauses = [];
+        for (const alt of alts) {
+          const pat = `%${String(alt).toLowerCase()}%`;
+          orClauses.push('(LOWER(i.name) LIKE ? OR LOWER(i.dir) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(i.tags_text) LIKE ? OR LOWER(i.ucs_cat_id) LIKE ?)');
+          params.push(pat, pat, pat, pat, pat);
+        }
+        if (orClauses.length) where.push('(' + orClauses.join(' OR ') + ')');
+      }
+      for (const ex of (plan.excludes || []).slice(0, 12)) {
+        const pat = `%${String(ex).toLowerCase()}%`;
+        where.push('NOT (LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(i.tags_text) LIKE ?)');
+        params.push(pat, pat, pat);
+      }
+    } else if (terms.length) {
       const ftsSafe = terms.every((t) => /^[a-z0-9_\-]{2,}$/i.test(t));
       if (ftsSafe) {
         joinFts = true;
@@ -721,6 +743,7 @@ function createLibraryDb(getUserDataDir) {
     const tv = target.vec;
     const tDur = Number(target.duration) || 0;
     const tPath = String(target.path || '');
+    const excludeSet = opts.excludePaths instanceof Set ? opts.excludePaths : null;
     const stmt = d.prepare('SELECT path, duration, vec, centroid, rolloff, flatness, transient FROM spectral_features WHERE algo_ver = 2');
     const top = [];
     let worstScore = minScore;
@@ -728,7 +751,7 @@ function createLibraryDb(getUserDataDir) {
     const alignedF32 = new Float32Array(alignedCopy.buffer);
 
     for (const r of stmt.iterate()) {
-      if (r.path === tPath || !r.vec) continue;
+      if (r.path === tPath || !r.vec || (excludeSet && excludeSet.has(r.path))) continue;
       const buf = r.vec instanceof Uint8Array ? r.vec : new Uint8Array(r.vec);
       if (buf.byteLength < 144) continue;
       let v;
@@ -774,6 +797,50 @@ function createLibraryDb(getUserDataDir) {
       bands: x.bands,
       tags: describeAcoustic(x.centroid, x.rolloff, x.flatness, x.transient)
     }));
+  }
+
+  /** 3.1.0 双音频特性混合 / 嫁接检索（mix: 加权插值；graft: A 音色 + B 包络节奏） */
+  function searchSpectralBlend(targetA, targetB, opts = {}) {
+    if (!targetA?.vec || targetA.vec.length < 36 || !targetB?.vec || targetB.vec.length < 36) return { results: [], bands: [] };
+    const va = targetA.vec;
+    const vb = targetB.vec;
+    const blendMode = opts.blendMode === 'graft' ? 'graft' : 'mix';
+    const alpha = Math.max(0.05, Math.min(0.95, Number.isFinite(Number(opts.alpha)) ? Number(opts.alpha) : 0.5));
+    const wa = 1 - alpha;
+    const wb = alpha;
+    const vec = new Float32Array(36);
+    const normRange = (start, len) => {
+      let s = 0;
+      for (let i = start; i < start + len; i++) s += vec[i] * vec[i];
+      const n = Math.sqrt(s);
+      if (n > 1e-8) for (let i = start; i < start + len; i++) vec[i] /= n;
+    };
+    if (blendMode === 'graft') {
+      for (let i = 0; i < 16; i++) vec[i] = va[i];
+      for (let i = 16; i < 32; i++) vec[i] = vb[i];
+      vec[32] = va[32]; vec[33] = va[33]; vec[34] = va[34]; vec[35] = vb[35];
+    } else {
+      for (let i = 0; i < 32; i++) vec[i] = wa * va[i] + wb * vb[i];
+      normRange(0, 16);
+      normRange(16, 8);
+      normRange(24, 8);
+      for (let i = 32; i < 36; i++) vec[i] = wa * va[i] + wb * vb[i];
+    }
+    const durA = Number(targetA.duration) || 0;
+    const durB = Number(targetB.duration) || 0;
+    const duration = blendMode === 'graft' ? (durB || durA) : ((durA && durB) ? (wa * durA + wb * durB) : (durA || durB));
+    const synthTarget = { path: '', duration, vec };
+    const searchMode = blendMode === 'graft' ? 'hybrid' : (opts.mode || 'hybrid');
+    const results = searchSpectralSimilar(synthTarget, {
+      ...opts,
+      mode: searchMode,
+      excludePaths: new Set([String(targetA.path || ''), String(targetB.path || '')])
+    });
+    return {
+      results,
+      bands: Array.from(vec.subarray(0, 16)),
+      tags: describeAcoustic(vec[32], vec[33], vec[34], vec[35])
+    };
   }
 
   function matchSpectralProfile(profile = {}, paths = null) {
@@ -848,7 +915,7 @@ function createLibraryDb(getUserDataDir) {
     saveDelta, saveFullFromJson,
     ftsSearch, stats, vacuum, exportJsonBackup, close,
     saveSpectralBatch, getSpectral, getSpectralPathSet, spectralStats,
-    searchSpectralSimilar, matchSpectralProfile, relinkSpectralPaths
+    searchSpectralSimilar, searchSpectralBlend, matchSpectralProfile, relinkSpectralPaths
   };
 }
 

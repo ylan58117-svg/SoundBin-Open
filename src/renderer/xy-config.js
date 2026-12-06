@@ -329,6 +329,72 @@ export function createXyPresets(getFilterMode) {
         yMax: '85%'
       }),
       corners: () => ['梳状共振', '深谷回声', '极短加厚', '清晰单次']
+    },
+
+    mod: {
+      label: '合唱 / 调制（速率 / 深度）',
+      shortLabel: '调制',
+      tab: 'fx',
+      showMode: false,
+      defaults: { modOn: true, modRate: 1.8, modDepth: 0.45, modMix: 0.5, enabled: true },
+      pos: (s) => ({ x: xyLogNorm(s.fx.modRate, 0.1, 12), y: xyClamp01(s.fx.modDepth) }),
+      apply: (x, y, s) => ({
+        modRate: xyLogVal(x, 0.1, 12),
+        modDepth: xyClamp01(y),
+        modMix: s.fx.modMix > 0.05 ? s.fx.modMix : 0.5,
+        modOn: true,
+        enabled: true
+      }),
+      readout: (x, y) => [
+        `X 速率 ${xyLogVal(x, 0.1, 12).toFixed(2)} Hz`,
+        `Y 深度 ${Math.round(xyClamp01(y) * 100)}%`
+      ],
+      axes: () => ({ xMin: '0.1 Hz', xMax: '12 Hz', yMin: '浅 0%', yMax: '深 100%' }),
+      corners: () => ['深潜飘移', '剧烈颤音', '微光加厚', '轻快颤动']
+    },
+
+    ring: {
+      label: '科幻环调（载波 / 干湿）',
+      shortLabel: '环调',
+      tab: 'fx',
+      showMode: false,
+      defaults: { ringOn: true, ringFreq: 180, ringMix: 0.55, enabled: true },
+      pos: (s) => ({ x: xyLogNorm(s.fx.ringFreq, 20, 2000), y: xyClamp01(s.fx.ringMix) }),
+      apply: (x, y) => ({
+        ringFreq: xyLogVal(x, 20, 2000),
+        ringMix: xyClamp01(y),
+        ringOn: xyClamp01(y) > 0.01,
+        enabled: true
+      }),
+      readout: (x, y) => [
+        `X 载波 ${xyFmtHz(xyLogVal(x, 20, 2000))}`,
+        `Y 混合 ${Math.round(xyClamp01(y) * 100)}%`
+      ],
+      axes: () => ({ xMin: '20 Hz', xMax: '2 kHz', yMin: '干 0%', yMax: '湿 100%' }),
+      corners: () => ['低频颤抖', '机械金属', '纯干原声', '高频泛音']
+    },
+
+    lofi: {
+      label: '碎裂 / 声场（比特 / 宽度）',
+      shortLabel: '碎裂',
+      tab: 'fx',
+      showMode: false,
+      defaults: { crushOn: true, crushAmt: 0.45, crushMix: 0.65, widthOn: true, width: 1.0, enabled: true },
+      pos: (s) => ({ x: xyClamp01(s.fx.crushAmt), y: xyClamp01((s.fx.width ?? 1) / 2) }),
+      apply: (x, y, s) => ({
+        crushAmt: xyClamp01(x),
+        crushMix: s.fx.crushMix > 0.05 ? s.fx.crushMix : 0.65,
+        crushOn: xyClamp01(x) > 0.02,
+        width: xyClamp01(y) * 2,
+        widthOn: Math.abs(xyClamp01(y) * 2 - 1) > 0.03,
+        enabled: true
+      }),
+      readout: (x, y) => [
+        `X 碎裂 ${Math.round(xyClamp01(x) * 100)}%`,
+        `Y 声场 ${Math.round(xyClamp01(y) * 200)}%`
+      ],
+      axes: () => ({ xMin: '净 0%', xMax: '碎 100%', yMin: '单声道', yMax: '超宽 200%' }),
+      corners: () => ['纯净超宽', '复古宽场', '纯净单声道', '硬核 8-bit']
     }
   };
 }

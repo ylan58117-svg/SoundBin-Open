@@ -35,7 +35,20 @@ export const FX_DEFAULTS = {
   delayMix: 0.25,     // 0..1 湿声比例
   driveOn: false,     // 1.9.8：质感（软削波饱和，与混响/延时串联）
   drive: 0.35,        // 0..1 驱动量
-  driveMix: 0.5       // 0..1 饱和湿声比例
+  driveMix: 0.5,      // 0..1 饱和湿声比例
+  // 3.2.0 音效师扩展内置效果（纯 WebAudio C++ 节点，零额外内存与依赖）
+  widthOn: false,     // M/S 立体声场宽度
+  width: 1.0,         // 0=单声道, 1=原声场, 2=超宽
+  modOn: false,       // 合唱 / 镶边调制
+  modRate: 1.8,       // Hz, 0.1..12
+  modDepth: 0.45,     // 0..1
+  modMix: 0.45,       // 0..1
+  ringOn: false,      // 环形调制（科幻/机械声）
+  ringFreq: 180,      // Hz, 20..2000
+  ringMix: 0.5,       // 0..1
+  crushOn: false,     // 比特碎裂 / Lo-Fi 量化
+  crushAmt: 0.45,     // 0..1
+  crushMix: 0.6       // 0..1
 };
 
 export function clampFx(p) {
@@ -66,7 +79,19 @@ export function clampFx(p) {
     delayMix: num(src.delayMix, FX_DEFAULTS.delayMix, 0, 1),
     driveOn: !!src.driveOn,
     drive: num(src.drive, FX_DEFAULTS.drive, 0, 1),
-    driveMix: num(src.driveMix, FX_DEFAULTS.driveMix, 0, 1)
+    driveMix: num(src.driveMix, FX_DEFAULTS.driveMix, 0, 1),
+    widthOn: !!src.widthOn,
+    width: num(src.width, FX_DEFAULTS.width, 0, 2),
+    modOn: !!src.modOn,
+    modRate: num(src.modRate, FX_DEFAULTS.modRate, 0.1, 12),
+    modDepth: num(src.modDepth, FX_DEFAULTS.modDepth, 0, 1),
+    modMix: num(src.modMix, FX_DEFAULTS.modMix, 0, 1),
+    ringOn: !!src.ringOn,
+    ringFreq: num(src.ringFreq, FX_DEFAULTS.ringFreq, 20, 2000),
+    ringMix: num(src.ringMix, FX_DEFAULTS.ringMix, 0, 1),
+    crushOn: !!src.crushOn,
+    crushAmt: num(src.crushAmt, FX_DEFAULTS.crushAmt, 0, 1),
+    crushMix: num(src.crushMix, FX_DEFAULTS.crushMix, 0, 1)
   };
 }
 
@@ -108,6 +133,19 @@ function makeDriveCurve(amount) {
   for (let i = 0; i < n; i++) {
     const x = (i / (n - 1)) * 2 - 1;
     curve[i] = Math.tanh(x * k) / norm;
+  }
+  return curve;
+}
+
+/** 3.2.0 比特碎裂 / Lo-Fi 阶梯量化曲线（amount 0=平滑，1=极低位深碎裂） */
+function makeCrushCurve(amount) {
+  const a = Math.max(0, Math.min(1, Number(amount) || 0));
+  const steps = Math.max(3, Math.round(Math.pow(2, 6 - a * 4.5)));
+  const n = 2048;
+  const curve = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * 2 - 1;
+    curve[i] = Math.round(x * steps) / steps;
   }
   return curve;
 }
@@ -187,13 +225,99 @@ export function createFxChain(ctx, params) {
   driveShaper.connect(driveWet);
   driveWet.connect(driveOut);
 
-  // 干湿并联（混响 / 延时从 driveOut 之后取信号）
-  driveOut.connect(dry);
+  // 3.2.0 扩展效果链节点：driveOut → 比特碎裂 → 科幻环调 → 合唱调制 → M/S 声场 → 混响/延时
+  const crushDry = ctx.createGain();
+  const crushShaper = ctx.createWaveShaper();
+  crushShaper.oversample = 'none';
+  crushShaper.curve = makeCrushCurve(p0.crushAmt);
+  const crushWet = ctx.createGain();
+  const crushOut = ctx.createGain();
+
+  const ringDry = ctx.createGain();
+  const ringMod = ctx.createGain();
+  ringMod.gain.value = 0;
+  let ringOsc = null;
+  const ringWet = ctx.createGain();
+  const ringOut = ctx.createGain();
+
+  const modDry = ctx.createGain();
+  const modDelay = ctx.createDelay(0.08);
+  modDelay.delayTime.value = 0.014;
+  let modLfo = null;
+  const modLfoGain = ctx.createGain();
+  modLfoGain.gain.value = 0;
+  modLfoGain.connect(modDelay.delayTime);
+  const modWet = ctx.createGain();
+  const modOut = ctx.createGain();
+
+  function syncRingOsc(active, freq) {
+    if (active) {
+      if (!ringOsc) {
+        ringOsc = ctx.createOscillator();
+        ringOsc.type = 'sine';
+        ringOsc.frequency.value = freq;
+        ringOsc.connect(ringMod.gain);
+        ringOsc.start(0);
+      } else {
+        ramp(ringOsc.frequency, freq);
+      }
+    } else if (ringOsc) {
+      try { ringOsc.stop(); } catch { /* ignore */ }
+      try { ringOsc.disconnect(); } catch { /* ignore */ }
+      ringOsc = null;
+    }
+  }
+
+  function syncModLfo(active, rate) {
+    if (active) {
+      if (!modLfo) {
+        modLfo = ctx.createOscillator();
+        modLfo.type = 'sine';
+        modLfo.frequency.value = rate;
+        modLfo.connect(modLfoGain);
+        modLfo.start(0);
+      } else {
+        ramp(modLfo.frequency, rate);
+      }
+    } else if (modLfo) {
+      try { modLfo.stop(); } catch { /* ignore */ }
+      try { modLfo.disconnect(); } catch { /* ignore */ }
+      modLfo = null;
+    }
+  }
+
+  // M/S 立体声宽度矩阵（L' = aL + bR, R' = bL + aR，width=1 原声，0 单声道，2 超宽）
+  const widthSplit = ctx.createChannelSplitter(2);
+  const widthMerge = ctx.createChannelMerger(2);
+  const wLL = ctx.createGain();
+  const wLR = ctx.createGain();
+  const wRL = ctx.createGain();
+  const wRR = ctx.createGain();
+  const widthOut = ctx.createGain();
+  modOut.connect(widthSplit);
+  widthSplit.connect(wLL, 0); wLL.connect(widthMerge, 0, 0);
+  widthSplit.connect(wLR, 1); wLR.connect(widthMerge, 0, 0);
+  widthSplit.connect(wRL, 0); wRL.connect(widthMerge, 0, 1);
+  widthSplit.connect(wRR, 1); wRR.connect(widthMerge, 0, 1);
+  widthMerge.connect(widthOut);
+
+  // 串联：driveOut → crush → ring → mod → width → 混响/延时
+  driveOut.connect(crushDry); crushDry.connect(crushOut);
+  driveOut.connect(crushShaper); crushShaper.connect(crushWet); crushWet.connect(crushOut);
+
+  crushOut.connect(ringDry); ringDry.connect(ringOut);
+  crushOut.connect(ringMod); ringMod.connect(ringWet); ringWet.connect(ringOut);
+
+  ringOut.connect(modDry); modDry.connect(modOut);
+  ringOut.connect(modDelay); modDelay.connect(modWet); modWet.connect(modOut);
+
+  // 干湿并联（混响 / 延时从 widthOut 之后取信号）
+  widthOut.connect(dry);
   dry.connect(output);
-  driveOut.connect(conv);
+  widthOut.connect(conv);
   conv.connect(wet);
   wet.connect(output);
-  driveOut.connect(delay);
+  widthOut.connect(delay);
   delay.connect(delayTone);
   delayTone.connect(delayFb);
   delayFb.connect(delay);
@@ -201,6 +325,7 @@ export function createFxChain(ctx, params) {
   delayWet.connect(output);
 
   let lastDrive = p0.drive;
+  let lastCrush = p0.crushAmt;
 
   // 1.10：混响 IR 重建防抖。
   // 拖动 XY 时 revTime / revDamp 每帧都可能变；直接每帧重建 8 秒 IR 要 10ms + 3MiB，
@@ -274,6 +399,33 @@ export function createFxChain(ctx, params) {
       lastDrive = p.drive;
       driveShaper.curve = makeDriveCurve(p.drive);
     }
+    // 3.2.0 比特碎裂 / 科幻环调 / 合唱调制 / M/S 声场
+    const crushMix = p.crushOn ? p.crushMix : 0;
+    ramp(crushDry.gain, 1 - crushMix);
+    ramp(crushWet.gain, crushMix);
+    if (Math.abs(p.crushAmt - lastCrush) > 0.01) {
+      lastCrush = p.crushAmt;
+      crushShaper.curve = makeCrushCurve(p.crushAmt);
+    }
+    const ringMix = p.ringOn ? p.ringMix : 0;
+    ramp(ringDry.gain, 1 - ringMix);
+    ramp(ringWet.gain, ringMix);
+    syncRingOsc(!!p.enabled && !!p.ringOn && ringMix > 0.001, p.ringFreq);
+
+    const modMix = p.modOn ? p.modMix : 0;
+    ramp(modDry.gain, 1 - modMix * 0.5);
+    ramp(modWet.gain, modMix * 0.65);
+    syncModLfo(!!p.enabled && !!p.modOn && modMix > 0.001, p.modRate);
+    ramp(modLfoGain.gain, p.modOn ? (0.001 + p.modDepth * 0.009) : 0);
+
+    const w = p.widthOn ? p.width : 1.0;
+    const same = 0.5 + 0.5 * w;
+    const cross = 0.5 - 0.5 * w;
+    ramp(wLL.gain, same);
+    ramp(wRR.gain, same);
+    ramp(wLR.gain, cross);
+    ramp(wRL.gain, cross);
+
     ramp(dry.gain, 1 - duck);
     ramp(wet.gain, revMix);
     ramp(delayWet.gain, delayMix);
@@ -300,6 +452,8 @@ export function createFxChain(ctx, params) {
   function dispose() {
     if (impulseTimer) { clearTimeout(impulseTimer); impulseTimer = 0; }
     pendingImpulse = null;
+    syncRingOsc(false, 0);
+    syncModLfo(false, 0);
     try { input.disconnect(); } catch { /* ignore */ }
     try { output.disconnect(); } catch { /* ignore */ }
   }
@@ -376,6 +530,181 @@ export function encodeWav24(buffer) {
   }
 
   return new Uint8Array(ab);
+}
+
+/** 3.2.0 16-bit PCM WAV 编码 */
+export function encodeWav16(buffer) {
+  const ch = buffer.numberOfChannels;
+  const frames = buffer.length;
+  const bytesPerSample = 2;
+  const dataBytes = frames * ch * bytesPerSample;
+  const ab = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(ab);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, ch, true);
+  view.setUint32(24, buffer.sampleRate, true);
+  view.setUint32(28, buffer.sampleRate * ch * bytesPerSample, true);
+  view.setUint16(32, ch * bytesPerSample, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+  const chans = [];
+  for (let c = 0; c < ch; c++) chans.push(buffer.getChannelData(c));
+  let off = 44;
+  for (let i = 0; i < frames; i++) {
+    for (let c = 0; c < ch; c++) {
+      let s = chans[c][i];
+      if (!Number.isFinite(s)) s = 0;
+      s = Math.max(-1, Math.min(1, s));
+      view.setInt16(off, s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), true);
+      off += 2;
+    }
+  }
+  return new Uint8Array(ab);
+}
+
+/** 3.2.0 32-bit IEEE Float WAV 编码 */
+export function encodeWav32F(buffer) {
+  const ch = buffer.numberOfChannels;
+  const frames = buffer.length;
+  const bytesPerSample = 4;
+  const dataBytes = frames * ch * bytesPerSample;
+  const ab = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(ab);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 3, true); // IEEE Float
+  view.setUint16(22, ch, true);
+  view.setUint32(24, buffer.sampleRate, true);
+  view.setUint32(28, buffer.sampleRate * ch * bytesPerSample, true);
+  view.setUint16(32, ch * bytesPerSample, true);
+  view.setUint16(34, 32, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+  const chans = [];
+  for (let c = 0; c < ch; c++) chans.push(buffer.getChannelData(c));
+  let off = 44;
+  for (let i = 0; i < frames; i++) {
+    for (let c = 0; c < ch; c++) {
+      const s = chans[c][i];
+      view.setFloat32(off, Number.isFinite(s) ? s : 0, true);
+      off += 4;
+    }
+  }
+  return new Uint8Array(ab);
+}
+
+/** 3.2.0 24-bit PCM AIFF 编码（大端序，兼容 macOS / Logic / Pro Tools） */
+export function encodeAiff24(buffer) {
+  const ch = buffer.numberOfChannels;
+  const frames = buffer.length;
+  const bytesPerSample = 3;
+  const soundBytes = frames * ch * bytesPerSample;
+  const ssndSize = 8 + soundBytes;
+  const pad = soundBytes & 1;
+  const formSize = 4 + (8 + 18) + (8 + ssndSize + pad);
+  const ab = new ArrayBuffer(8 + formSize);
+  const view = new DataView(ab);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, 'FORM');
+  view.setUint32(4, formSize, false);
+  writeStr(8, 'AIFF');
+  writeStr(12, 'COMM');
+  view.setUint32(16, 18, false);
+  view.setInt16(20, ch, false);
+  view.setUint32(22, frames, false);
+  view.setInt16(26, 24, false);
+  // 80-bit IEEE 754 extended sampleRate
+  let sr = Math.max(1, Number(buffer.sampleRate) || 44100);
+  let exp = 16383 + 63;
+  while (sr < 0x80000000) { sr *= 2; exp--; }
+  const hi = Math.floor(sr) >>> 0;
+  const lo = Math.floor((sr - Math.floor(sr)) * 0x100000000) >>> 0;
+  view.setUint16(28, exp, false);
+  view.setUint32(30, hi, false);
+  view.setUint32(34, lo, false);
+  writeStr(38, 'SSND');
+  view.setUint32(42, ssndSize, false);
+  view.setUint32(46, 0, false); // offset
+  view.setUint32(50, 0, false); // blockSize
+  const chans = [];
+  for (let c = 0; c < ch; c++) chans.push(buffer.getChannelData(c));
+  let off = 54;
+  for (let i = 0; i < frames; i++) {
+    for (let c = 0; c < ch; c++) {
+      let s = chans[c][i];
+      if (!Number.isFinite(s)) s = 0;
+      s = Math.max(-1, Math.min(1, s));
+      const v = Math.round(s * 8388607);
+      view.setUint8(off, (v >> 16) & 0xff);
+      view.setUint8(off + 1, (v >> 8) & 0xff);
+      view.setUint8(off + 2, v & 0xff);
+      off += 3;
+    }
+  }
+  return new Uint8Array(ab);
+}
+
+/** 3.2.0 高质量重采样到目标采样率（targetRate <= 0 或相同时原样返回） */
+export async function resampleAudioBuffer(buffer, targetRate) {
+  const sr = Math.round(Number(targetRate) || 0);
+  if (!sr || sr === buffer.sampleRate) return buffer;
+  const ch = buffer.numberOfChannels;
+  const outLen = Math.max(1, Math.round(buffer.duration * sr));
+  const off = new OfflineAudioContext(ch, outLen, sr);
+  const src = off.createBufferSource();
+  src.buffer = buffer;
+  src.connect(off.destination);
+  src.start(0);
+  return await off.startRendering();
+}
+
+/** 3.2.0 统一按格式 ID 编码：wav24 / wav16 / wav32f / aiff24 */
+export function encodeAudioFormat(buffer, fmtId = 'wav24') {
+  switch (fmtId) {
+    case 'wav16': return { bytes: encodeWav16(buffer), ext: '.wav', label: 'WAV 16-bit' };
+    case 'wav32f': return { bytes: encodeWav32F(buffer), ext: '.wav', label: 'WAV 32-bit Float' };
+    case 'aiff24': return { bytes: encodeAiff24(buffer), ext: '.aiff', label: 'AIFF 24-bit' };
+    case 'wav24':
+    default: return { bytes: encodeWav24(buffer), ext: '.wav', label: 'WAV 24-bit' };
+  }
+}
+
+/**
+ * 3.2.0 统一单次离线烘焙管线：先裁剪 → 再一次性跑效果链 → 淡入淡出 → 变调变速
+ * 相比旧版“先整条跑 FX 写盘 → 再读回解码裁剪写盘”，长文件裁短段快 5–20 倍！
+ */
+export async function renderUnifiedOffline(buffer, { clip = null, fx = null, fade = null, pitchSt = 0 } = {}) {
+  let work = clip ? sliceAudioBuffer(buffer, clip.start, clip.end) : buffer;
+  const useFx = !!(fx && fx.enabled);
+  if (useFx) {
+    const ch = Math.min(2, work.numberOfChannels);
+    // 混响/延时开启时留出适量自然尾音余量（上限 3 秒，避免爆长）
+    const tailSec = (fx.revOn ? Math.min(2.5, Number(fx.revTime) || 0.8) : 0)
+      + (fx.delayOn ? Math.min(1.2, (Number(fx.delayTime) || 0.25) * 2) : 0);
+    const tailFrames = Math.round(Math.min(3, tailSec) * work.sampleRate);
+    const off = new OfflineAudioContext(ch, work.length + tailFrames, work.sampleRate);
+    const chain = createFxChain(off, fx);
+    const src = off.createBufferSource();
+    src.buffer = work;
+    src.connect(chain.input);
+    chain.output.connect(off.destination);
+    src.start(0);
+    work = await off.startRendering();
+  }
+  if (hasFade(fade)) work = applyFadeToBuffer(work, fade);
+  if (hasPitch(pitchSt)) work = await renderVarispeedBuffer(work, pitchSt);
+  return work;
 }
 
 /** 峰值电平（dBFS），导出后提示用。 */

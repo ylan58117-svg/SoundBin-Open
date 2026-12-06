@@ -33,10 +33,14 @@ const INVOKE = new Set([
   'spectral:put',
   'spectral:get',
   'spectral:search',
+  'spectral:search-blend',
   'spectral:profile-match',
   'spectral:stats',
   'spectral:index-start',
   'spectral:index-cancel',
+  'folder:diff-scan',
+  'folder:watch-set',
+  'folder:watch-list',
   'prefs:load-shared',
   'prefs:save-shared',
   'prefs:export-file',
@@ -64,6 +68,7 @@ const INVOKE = new Set([
   'synth:open-folder',
   // 开着效果器时拖出去的版本，离线渲染好之后落到 cache\fx\ 里
   'audio:fx-wav',
+  'audio:save-converted',
   // 采样器渲染的版本，落到 cache\sampler\ 里
   'audio:sampler-wav',
   // 响度 / 峰值 / 频谱图（本地算，不用 ffmpeg）
@@ -187,7 +192,8 @@ const EVENTS = new Set([
   'import:scan-batch',
   'import:scan-done',
   'spectral:progress',
-  'soundbox:progress'
+  'soundbox:progress',
+  'folder:watch-event'
 ]);
 
 contextBridge.exposeInMainWorld('sb', {

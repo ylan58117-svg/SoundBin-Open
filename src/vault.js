@@ -28,22 +28,25 @@ function dpapiTransform(action, b64Input) {
       : `$o=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);`,
     '[Console]::Write([Convert]::ToBase64String($o))'
   ].join(' ');
-  try {
-    const out = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script],
-      {
-        encoding: 'utf8',
-        timeout: 4500,
-        windowsHide: true,
-        env: { ...process.env, SB_VAULT_IN: b64Input }
-      }
-    );
-    const trimmed = String(out || '').trim();
-    return trimmed ? Buffer.from(trimmed, 'base64') : null;
-  } catch {
-    return null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script],
+        {
+          encoding: 'utf8',
+          timeout: attempt === 0 ? 15000 : 20000,
+          windowsHide: true,
+          env: { ...process.env, SB_VAULT_IN: b64Input }
+        }
+      );
+      const trimmed = String(out || '').trim();
+      if (trimmed) return Buffer.from(trimmed, 'base64');
+    } catch {
+      /* retry once on cold PowerShell startup / transient DPAPI delay */
+    }
   }
+  return null;
 }
 
 function macKeychainGet(account) {
@@ -101,7 +104,9 @@ function getMasterKey(vaultDir, { createIfMissing = false } = {}) {
           return plain;
         }
       }
-    } catch { /* recreate only if requested */ }
+      // 3.2.0 安全保护：已存在合法 DPAPI / Keychain 保险库文件时，解封失败绝不覆盖重写（防止瞬时超时误毁已有密钥）
+      if (raw && (raw.mode === 'dpapi' || raw.mode === 'keychain')) return null;
+    } catch { /* recreate only if requested and unreadable */ }
     if (!createIfMissing) return null;
   }
 

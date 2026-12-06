@@ -145,6 +145,10 @@ function miniSpecBarsHtml(bands, maxH = 18) {
 export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, hydratePaths, addToBasket, openAiWithSpectral, fmtDur, fmtTC, toast, canAutoIndex, getBatchLimit }) {
   let mode = 'spectral';
   let targetPath = null;
+  let blendOpen = false;
+  let targetBPath = null;
+  let blendMode = 'mix'; // 'mix' | 'graft'
+  let blendAlpha = 0.5;
   let indexing = false;
   let lastProgress = null;
   let renderSeq = 0;
@@ -238,12 +242,27 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
       body.innerHTML = `<div class="spec-loading">正在倾听音色与冲击特征，马上为你匹配相似声音…</div>`;
     }
 
-    let res = await sb.invoke('spectral:search', { path: target.path, mode, limit: 50 }).catch(() => null);
-    if (seq !== renderSeq) return;
-    if (res && !res.ok && res.needBrowserDecode) {
-      body.innerHTML = `<div class="spec-loading">正在解析这条音频的听感特征…</div>`;
-      const ok = await ensureBrowserSpectral(target);
-      if (ok) res = await sb.invoke('spectral:search', { path: target.path, mode, limit: 50 }).catch(() => null);
+    const activeB = (blendOpen && targetBPath && targetBPath !== target.path) ? state.byPath.get(targetBPath) : null;
+    if (blendOpen && targetBPath && !activeB) targetBPath = null;
+
+    let res = null;
+    if (activeB) {
+      res = await sb.invoke('spectral:search-blend', { pathA: target.path, pathB: activeB.path, mode, blendMode, alpha: blendAlpha, limit: 50 }).catch(() => null);
+      if (seq !== renderSeq) return;
+      if (res && !res.ok && res.needBrowserDecode) {
+        const decItem = state.byPath.get(res.decodePath) || target;
+        body.innerHTML = `<div class="spec-loading">正在解析这条音频的听感特征…</div>`;
+        const ok = await ensureBrowserSpectral(decItem);
+        if (ok) res = await sb.invoke('spectral:search-blend', { pathA: target.path, pathB: activeB.path, mode, blendMode, alpha: blendAlpha, limit: 50 }).catch(() => null);
+      }
+    } else {
+      res = await sb.invoke('spectral:search', { path: target.path, mode, limit: 50 }).catch(() => null);
+      if (seq !== renderSeq) return;
+      if (res && !res.ok && res.needBrowserDecode) {
+        body.innerHTML = `<div class="spec-loading">正在解析这条音频的听感特征…</div>`;
+        const ok = await ensureBrowserSpectral(target);
+        if (ok) res = await sb.invoke('spectral:search', { path: target.path, mode, limit: 50 }).catch(() => null);
+      }
     }
     if (seq !== renderSeq) return;
 
@@ -256,17 +275,41 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
     }
 
     body.textContent = '';
-    const tInfo = res?.target;
+    const tInfo = activeB ? (res?.targetA || res?.target) : res?.target;
+    const blendInfo = activeB ? res?.blended : null;
     const head = document.createElement('div');
     head.className = 'sim-head spec-head-card';
-    const tagsHtml = (tInfo?.tags || []).map((tg) => `<span class="spec-tag">${tg}</span>`).join('');
+    const tagsList = (blendInfo?.tags || tInfo?.tags || []);
+    const tagsHtml = tagsList.map((tg) => `<span class="spec-tag">${tg}</span>`).join('');
     const progPct = lastProgress?.total ? Math.round((lastProgress.done / lastProgress.total) * 100) : 15;
+    const pctA = Math.round((1 - blendAlpha) * 100);
+    const pctB = 100 - pctA;
+    const blendCardHtml = blendOpen ? [
+      `<div class="spec-blend-card">`,
+      `  <div class="spec-blend-head">`,
+      `    <span class="spec-blend-badge">B</span>`,
+      activeB
+        ? `<span class="spec-blend-name" title="${activeB.path.replace(/"/g, '&quot;')}">${activeB.name}</span><button type="button" class="icon-btn tiny" id="btnSpecSwapB" title="互换 A / B">⇄</button><button type="button" class="icon-btn tiny" id="btnSpecClearB" title="清除 B 槽位">✕</button>`
+        : `<span class="spec-blend-empty">点下方列表「⊕」或点右侧按钮载入第 2 个声音</span>`,
+      `    <button type="button" class="btn small ghost" id="btnSpecPickCurB" title="把主列表当前正在试听/选中的音频载入 B 槽位">用当前音频</button>`,
+      `  </div>`,
+      `  <div class="spec-blend-modes">`,
+      `    <button type="button" class="seg-btn${blendMode === 'mix' ? ' active' : ''}" data-bmode="mix">均衡混合 (A ⇄ B)</button>`,
+      `    <button type="button" class="seg-btn${blendMode === 'graft' ? ' active' : ''}" data-bmode="graft">A 音色 + B 包络</button>`,
+      `  </div>`,
+      blendMode === 'mix'
+        ? `<div class="spec-blend-slider-row"><span>A ${pctA}%</span><input type="range" id="specBlendRange" min="10" max="90" step="5" value="${pctB}" /><span>B ${pctB}%</span></div>`
+        : `<div class="spec-blend-hint">取 A 的频谱音色质地 + B 的冲击起伏包络，寻找跨界融合素材</div>`,
+      `</div>`
+    ].join('') : '';
+
     head.innerHTML = [
       `<div class="spec-target-top">`,
-      `  <div class="spec-target-info"><div class="sim-target" title="${target.path.replace(/"/g, '&quot;')}">${target.name}</div>`,
+      `  <div class="spec-target-info"><div class="sim-target" title="${target.path.replace(/"/g, '&quot;')}">${blendOpen ? '<span class="spec-blend-badge a">A</span> ' : ''}${target.name}</div>`,
       `  <div class="setting-desc">时长 ${fmtTC(tInfo?.duration || target.meta?.duration || 0)}${target.ucsCatId ? ` · UCS ${target.ucsCatId}` : ''}</div></div>`,
-      `  <div class="spec-target-bars">${miniSpecBarsHtml(tInfo?.bands, 24)}</div>`,
+      `  <div class="spec-target-bars">${miniSpecBarsHtml(blendInfo?.bands || tInfo?.bands, 24)}</div>`,
       `</div>`,
+      blendCardHtml,
       tagsHtml ? `<div class="spec-tags-row">${tagsHtml}</div>` : '',
       `<div class="spec-mode-bar">`,
       `  <button type="button" class="seg-btn${mode === 'spectral' ? ' active' : ''}" data-smode="spectral">音色优先</button>`,
@@ -278,12 +321,47 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
       indexing ? `<button type="button" class="btn small ghost" id="btnSpecIdxCancel">暂停</button>` : '',
       `</div>`,
       indexing ? `<div class="spec-prog-track"><div class="spec-prog-fill" id="specProgFill" style="width:${progPct}%"></div></div>` : '',
-      `<div class="spec-ai-handoff"><button type="button" class="btn small accent-soft" id="btnSpecToAi">✦ AI 找同款 / 变体（免打字直出）</button></div>`
+      `<div class="spec-ai-handoff">`,
+      `  <button type="button" class="btn small ghost${blendOpen ? ' on' : ''}" id="btnSpecToggleBlend">${blendOpen ? '收起双音频混合' : '＋ 混合第 2 个声音'}</button>`,
+      `  <button type="button" class="btn small accent-soft" id="btnSpecToAi">✦ AI 找同款 / 变体（免打字直出）</button>`,
+      `</div>`
     ].join('');
     body.appendChild(head);
 
     for (const b of head.querySelectorAll('[data-smode]')) {
       b.addEventListener('click', () => { mode = b.dataset.smode; void render(target.path, { noAutoKick: true }); });
+    }
+    for (const b of head.querySelectorAll('[data-bmode]')) {
+      b.addEventListener('click', () => { blendMode = b.dataset.bmode; void render(target.path, { noAutoKick: true }); });
+    }
+    head.querySelector('#btnSpecToggleBlend')?.addEventListener('click', () => {
+      blendOpen = !blendOpen;
+      if (!blendOpen) targetBPath = null;
+      void render(target.path, { noAutoKick: true });
+    });
+    head.querySelector('#btnSpecPickCurB')?.addEventListener('click', () => {
+      const cur = state.currentPath || (state.selection.size ? [...state.selection][0] : null);
+      if (!cur || cur === target.path) { if (toast) toast('请先在主列表点击另一条不同音频'); return; }
+      targetBPath = cur;
+      blendOpen = true;
+      void render(target.path, { noAutoKick: true });
+    });
+    head.querySelector('#btnSpecSwapB')?.addEventListener('click', () => {
+      if (!activeB) return;
+      const prevA = target.path;
+      targetBPath = prevA;
+      void render(activeB.path, { noAutoKick: true });
+    });
+    head.querySelector('#btnSpecClearB')?.addEventListener('click', () => {
+      targetBPath = null;
+      void render(target.path, { noAutoKick: true });
+    });
+    const rangeEl = head.querySelector('#specBlendRange');
+    if (rangeEl) {
+      rangeEl.addEventListener('change', () => {
+        blendAlpha = Math.max(0.1, Math.min(0.9, Number(rangeEl.value) / 100));
+        void render(target.path, { noAutoKick: true });
+      });
     }
     head.querySelector('#btnSpecIdxCancel')?.addEventListener('click', () => { indexing = false; sb.invoke('spectral:index-cancel'); void render(target.path, { noAutoKick: true }); });
     head.querySelector('#btnSpecToAi')?.addEventListener('click', () => { if (openAiWithSpectral) openAiWithSpectral(target); });
@@ -312,14 +390,24 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
       row.dataset.path = m.it.path;
       row.draggable = true;
       row.title = `${m.it.path}\n音色 ${Math.round(m.timbre * 100)}% · 包络 ${Math.round(m.env * 100)}% · 声学 ${(m.tags || []).join('/')}\n点一下试听；直接按住拖入 DAW（自动带修剪/淡入淡出/变调/FX）`;
+      const editInfo = (typeof window.__sbGetItemEditInfo === 'function') ? window.__sbGetItemEditInfo(m.it) : null;
+      const editBadgeHtml = editInfo && editInfo.modified
+        ? `<span class="badge-trim badge-side-edited" title="${String(editInfo.title || '').replace(/"/g, '&quot;')}">${editInfo.label}</span>`
+        : '';
       row.innerHTML = [
         `<span class="sim-rank">${i + 1}</span>`,
-        `<div class="spec-row-main"><div class="sim-name">${m.it.name}</div><div class="spec-row-sub">${(m.tags || []).slice(0, 2).join(' · ')} · ${fmtDur(m.it.meta?.duration || 0)}</div></div>`,
+        `<div class="spec-row-main"><div class="sim-name">${m.it.name}${editBadgeHtml}</div><div class="spec-row-sub">${(m.tags || []).slice(0, 2).join(' · ')} · ${fmtDur(m.it.meta?.duration || 0)}</div></div>`,
         `<div class="spec-row-bars">${miniSpecBarsHtml(m.bands, 15)}</div>`,
         `<span class="sim-bar"><i style="width:${pct}%"></i></span>`,
         `<span class="sim-score">${pct}%</span>`,
-        `<button type="button" class="icon-btn tiny sim-add" title="加入 Sound Basket 收集篮">＋</button>`
+        `<span class="spec-row-acts"><button type="button" class="icon-btn tiny sim-blend-b" title="设为双音频混合 B 槽位">⊕</button><button type="button" class="icon-btn tiny sim-add" title="加入 Sound Basket 收集篮">＋</button></span>`
       ].join('');
+      row.querySelector('.sim-blend-b').addEventListener('click', (e) => {
+        e.stopPropagation();
+        targetBPath = m.it.path;
+        blendOpen = true;
+        void render(target.path, { noAutoKick: true });
+      });
       row.querySelector('.sim-add').addEventListener('click', (e) => {
         e.stopPropagation();
         if (addToBasket) addToBasket([m.it]);
@@ -345,5 +433,9 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
     }
   }
 
-  return { render, startIndex, scheduleIdleIndex, cancelIndex, isIndexing: () => indexing, ensureBrowserSpectral, clearTarget: () => { targetPath = null; } };
+  return {
+    render, startIndex, scheduleIdleIndex, cancelIndex, isIndexing: () => indexing, ensureBrowserSpectral,
+    clearTarget: () => { targetPath = null; },
+    setBlendB: (p) => { targetBPath = p || null; blendOpen = !!p; if (targetPath) void render(targetPath, { noAutoKick: true }); }
+  };
 }

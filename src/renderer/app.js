@@ -32,7 +32,10 @@ import {
   clampFx,
   createFxChain,
   renderOffline,
+  renderUnifiedOffline,
   encodeWav24,
+  encodeAudioFormat,
+  resampleAudioBuffer,
   bufferPeakDb,
   fadeCurveDefaultShape,
   evalFadeCurve,
@@ -106,6 +109,7 @@ import {
 } from './ucs-engine.js';
 import { initSpectralStudio } from './spectral-studio.js';
 import { initUcsHub } from './ucs-hub.js';
+import { parseOfflineQuery, scoreOfflineItem } from './offline-search.js';
 import {
   DEFAULT_ADV_FILTER,
   normalizeAdvFilter,
@@ -347,10 +351,12 @@ const state = {
   waveAutoGain: true,
   settingsOpen: false,
   infoOpen: false,
-  // 点一条音频就自动把右侧信息栏顶出来；用户手动关掉后置 false（存进 settings）
-  autoInfo: true,
+  // 3.2.0 信息栏严格跟随顶部「信息」按钮状态：关闭时不自动弹出，点亮时点击任意音频实时联动更新
+  autoInfo: false,
   // 鼠停即试听：默认开，可以在设置里关（存进 settings）
   hoverAudition: true,
+  // 3.2.0 悬停可接管手动点击播放：鼠标停到另一行超过延迟即可无缝切歌，移出列表调波形仍不断播
+  hoverTakeover: true,
   // 悬停多久开始播（秒）。用户可调，默认 0.3
   hoverDelay: 0.3,
   // 2.6.0 轻量化跳过开头静音开关（本地记忆，零破坏）
@@ -435,7 +441,7 @@ const settings = {
       sampler: { ...state.sampler },
       dock: { enabled: state.dock.enabled, edge: state.dock.edge, width: state.dock.width },
       ai: { keepLocal: !!state.ai.keepLocal, offline: !!state.ai.offline },
-      ui: { autoInfo: !!state.autoInfo, sideW: Math.round(state.sideW), sideWNarrow: Math.round(state.sideWNarrow || 132), hoverAudition: !!state.hoverAudition, hoverDelay: Number(state.hoverDelay) || 0.3 }
+      ui: { autoInfo: !!state.autoInfo, sideW: Math.round(state.sideW), sideWNarrow: Math.round(state.sideWNarrow || 132), hoverAudition: !!state.hoverAudition, hoverTakeover: state.hoverTakeover !== false, hoverDelay: Number(state.hoverDelay) || 0.3 }
     };
   }
 };
@@ -1122,15 +1128,25 @@ function fxOfItem(it) {
   return clampFx(it && it.fx ? it.fx : FX_DEFAULTS);
 }
 
+let lastFxItemPath = null;
 /** 把 state.fx 写回它所属的那条素材（等 scheduleSave 落盘，重启后还在）。 */
 function storeFxToItem(it = fxItem()) {
   if (!it) return false;
   it.fx = clampFx({ ...state.fx });
+  scheduleSideBadgeSync();
+  if (typeof scheduleDragPrebake === 'function') scheduleDragPrebake(it, 480);
   return true;
 }
 
 /** 切换素材时调用：state.fx 换成这条素材的，重建播放链，抽屉和面板跟着刷新。 */
 function setFxForItem(it) {
+  const nextPath = it ? it.path : null;
+  const switched = nextPath !== lastFxItemPath;
+  lastFxItemPath = nextPath;
+  // 3.2.0 切换到另一条音频时自动收起 XY Control 浮窗（单条独立调控，需要时再点开）
+  if (switched && typeof xyPad !== 'undefined' && xyPad && xyPad.open && typeof xyClose === 'function') {
+    xyClose();
+  }
   state.fx = fxOfItem(it);
   player.setFx(!!state.fx.enabled, state.fx);
   // 换素材等于换了一份参数：上一条的撤回/重置基准和“我的预设”标签都不能跟过来
@@ -1142,6 +1158,102 @@ function setFxForItem(it) {
   xySyncFromState();
   xySyncPresetUI();
   xySyncChip();
+  scheduleSideBadgeSync();
+}
+
+/** 3.2.0 统一汇总一条音频的所有非破坏性更改（裁剪 / 淡入淡出 / 变调 / 单轨独听 / 效果器 / VST衍生） */
+function getItemEditInfo(it) {
+  if (!it) return { modified: false, parts: [], label: '', title: '' };
+  const parts = [];
+  const clip = trimmableClip(it);
+  if (clip) parts.push(`裁剪 ${fmtTC(clip.start)}–${fmtTC(clip.end)}`);
+  if (hasFade(it.fade)) parts.push('淡入淡出');
+  const pSt = clampPitchSt(it.pitchSt);
+  if (hasPitch(pSt)) parts.push(`变调 ${pSt > 0 ? '+' : ''}${pSt}st`);
+  if (Number.isInteger(it.soloChannel) && it.soloChannel >= 0) parts.push(`单轨独听 C${it.soloChannel + 1}`);
+  const fxObj = (it.path === state.currentPath) ? state.fx : fxOfItem(it);
+  if (fxObj && fxObj.enabled && typeof fxAudible === 'function' && fxAudible(fxObj)) parts.push('效果器');
+  if (it.playPath && it.playPath !== it.path) parts.push('VST/渲染版');
+  if (!parts.length) return { modified: false, parts, label: '', title: '' };
+  return {
+    modified: true,
+    parts,
+    label: '已更改',
+    title: `已更改：${parts.join(' · ')}（拖入 DAW 自动生效）`
+  };
+}
+window.__sbGetItemEditInfo = getItemEditInfo;
+
+let _sideBadgeRaf = 0;
+function refreshSideEditedBadges() {
+  _sideBadgeRaf = 0;
+  const syncRows = (selector, nameSel) => {
+    const rows = document.querySelectorAll(selector);
+    for (const row of rows) {
+      const p = row.dataset && row.dataset.path;
+      if (!p) continue;
+      const it = state.byPath.get(p);
+      const nameEl = row.querySelector(nameSel);
+      if (!nameEl) continue;
+      const info = getItemEditInfo(it);
+      let b = nameEl.querySelector('.badge-side-edited');
+      if (info.modified) {
+        if (!b) {
+          b = document.createElement('span');
+          b.className = 'badge-trim badge-side-edited';
+          nameEl.appendChild(b);
+        }
+        b.textContent = info.label;
+        b.title = info.title;
+      } else if (b) {
+        b.remove();
+      }
+    }
+  };
+  syncRows('#aiResults .ai-row[data-path]', '.ai-name');
+  syncRows('#similarPanel .sim-row[data-path]', '.sim-name');
+  syncRows('#basketPanel [data-path]', '.basket-name, .row-name');
+}
+
+function scheduleSideBadgeSync() {
+  if (_sideBadgeRaf) return;
+  _sideBadgeRaf = requestAnimationFrame(refreshSideEditedBadges);
+}
+
+/** 3.2.0 一键还原选中音频的所有非破坏性更改 */
+function resetAllItemEdits(items) {
+  const list = (Array.isArray(items) ? items : [items]).filter(Boolean);
+  if (!list.length) return;
+  let changed = 0;
+  for (const it of list) {
+    const info = getItemEditInfo(it);
+    if (!info.modified) continue;
+    it.trim = null;
+    it.fade = null;
+    it.pitchSt = 0;
+    it.soloChannel = -1;
+    it.fx = clampFx({ ...FX_DEFAULTS });
+    if (it.playPath && it.playPath !== it.path) {
+      it.playPath = null;
+      it.vstLabel = '';
+    }
+    if (it.path === state.currentPath) {
+      state.fx = clampFx({ ...FX_DEFAULTS });
+      player.setFx(false, state.fx);
+      player.setPitchSt(0);
+      if (typeof syncFxUI === 'function') syncFxUI();
+      if (typeof xySyncFromState === 'function') xySyncFromState();
+      if (typeof xySyncChip === 'function') xySyncChip();
+      updateWavePanel();
+    }
+    changed++;
+  }
+  if (changed) {
+    scheduleSave();
+    scheduleRender();
+    scheduleSideBadgeSync();
+    toast(changed > 1 ? `已还原 ${changed} 条音频的所有更改` : '已还原这条音频的所有更改');
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2281,7 +2393,7 @@ function plural(n, unit) { return `${n} ${unit}`; }
 const UNCATEGORIZED = '未分类';
 
 const NAME_COLLATOR = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
-const MEGA_THRESHOLD = 150000;
+const MEGA_THRESHOLD = 50000;
 const MEGA_PAGE_SIZE = 200;
 const MEGA_CACHE_MAX_PAGES = 20;
 const megaPageCache = new Map();
@@ -2348,6 +2460,7 @@ function buildMegaQueryOpts(offset = 0, limit = MEGA_PAGE_SIZE) {
     colIds,
     search: state.search.trim(),
     searchGlobal: !!state.searchGlobal,
+    searchPlan: (state.search.trim() && state.searchSmart !== false) ? parseOfflineQuery(state.search.trim(), { smart: true }) : null,
     advFilter: countActiveAdvFilters(state.advFilter) > 0 ? state.advFilter : null,
     aiPaths: aiRank ? [...aiRank.keys()] : null,
     sort: state.sort,
@@ -2422,6 +2535,23 @@ async function ensureMegaPage(pageIdx, { seq = megaQuerySeq } = {}) {
   }
 }
 
+async function hydratePathsFromDb(paths) {
+  const need = (paths || []).filter((p) => p && !state.byPath.has(p));
+  if (!need.length) return;
+  const res = await sb.invoke('library:get-by-paths', need).catch(() => null);
+  const rows = (res && res.ok && Array.isArray(res.items)) ? res.items : [];
+  for (const rawStr of rows) {
+    try {
+      const raw = typeof rawStr === 'string' ? JSON.parse(rawStr) : rawStr;
+      const it = hydrateRawItem(raw);
+      if (it && !state.byPath.has(it.path)) {
+        state.byPath.set(it.path, it);
+        lastSavedItemJson.set(it.path, itemSaveSig(it));
+      }
+    } catch { /* ignore */ }
+  }
+}
+
 function getMegaRow(idx) {
   const pageIdx = Math.floor(idx / MEGA_PAGE_SIZE);
   const cacheKey = `${megaViewKey}|${pageIdx}`;
@@ -2442,13 +2572,15 @@ function computeView() {
     return;
   }
 
-  const q = state.search.trim().toLowerCase();
-  const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+  const qRaw = state.search.trim();
+  const smartOn = state.searchSmart !== false;
+  const searchPlan = qRaw ? parseOfflineQuery(qRaw, { smart: smartOn }) : null;
+  const hasQuery = !!(searchPlan && (searchPlan.groups.length || searchPlan.excludes.length));
   let list = state.items;
 
   const f = state.filter;
   // 2.8.0 有搜索关键词且开启「全库」模式时跨所有分类检索（缺失视图仍只看缺失）
-  const skipSideScope = terms.length > 0 && state.searchGlobal && f.type !== 'missing';
+  const skipSideScope = hasQuery && state.searchGlobal && f.type !== 'missing';
   if (!skipSideScope) {
     if (f.type === 'ai') {
       const ids = new Set([AI_ROOT_ID, ...categoryDescendantIds(AI_ROOT_ID)]);
@@ -2474,8 +2606,29 @@ function computeView() {
     }
   }
 
-  if (terms.length) {
-    list = list.filter((i) => terms.every((t) => i.haystack.includes(t)));
+  let searchScores = null;
+  if (hasQuery) {
+    const acousticMap = (searchPlan.acoustic && state._offlineAcousticKey === qRaw) ? state._offlineAcousticMap : null;
+    if (searchPlan.acoustic && state._offlineAcousticKey !== qRaw) {
+      const reqKey = qRaw;
+      state._offlineAcousticKey = reqKey;
+      state._offlineAcousticMap = null;
+      sb.invoke('spectral:profile-match', { profile: searchPlan.acoustic }).then((r) => {
+        if (r && r.ok && state.search.trim() === reqKey) {
+          state._offlineAcousticMap = r.map || r.matches || {};
+          computeView();
+          scheduleRender();
+        }
+      }).catch(() => {});
+    }
+    searchScores = new Map();
+    const matched = [];
+    for (let idx = 0; idx < list.length; idx++) {
+      const it = list[idx];
+      const sc = scoreOfflineItem(it, searchPlan, acousticMap);
+      if (sc > 0) { searchScores.set(it.path, sc); matched.push(it); }
+    }
+    list = matched;
   }
 
   if (countActiveAdvFilters(state.advFilter) > 0) {
@@ -2513,10 +2666,18 @@ function computeView() {
   };
 
   const sorter = sorters[key] || sorters.addedAt;
-  list = list.slice().sort((a, b) => {
-    const r = sorter(a, b);
-    return r !== 0 ? r * dir : a.addedAt - b.addedAt;
-  });
+  if (searchScores && searchPlan.expanded && key === 'addedAt') {
+    list = list.slice().sort((a, b) => {
+      const ds = (searchScores.get(b.path) || 0) - (searchScores.get(a.path) || 0);
+      if (Math.abs(ds) > 0.01) return ds;
+      return sorter(a, b) * dir;
+    });
+  } else {
+    list = list.slice().sort((a, b) => {
+      const r = sorter(a, b);
+      return r !== 0 ? r * dir : a.addedAt - b.addedAt;
+    });
+  }
 
   state.view = list;
   updateTitlebarStatus();
@@ -3373,8 +3534,8 @@ function queueHoverPreview(it) {
   if (activelyPlaying) {
     const byHover = hoverPlayingPath && state.currentPath === hoverPlayingPath;
     if (state.currentPath === it.path) return;
-    // 用户自己放的那条：不抢；悬停放的那条：直接换过去
-    if (!byHover) return;
+    // 3.2.0 默认允许鼠标停在“另一行”超过延迟后无缝接管手动播放（解决点一下后悬停失灵）
+    if (!byHover && state.hoverTakeover === false) return;
   }
   if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = 0; }
   if (hoverStopTimer) { clearTimeout(hoverStopTimer); hoverStopTimer = 0; }
@@ -3385,7 +3546,8 @@ function queueHoverPreview(it) {
     const playingNow = state.playing && !player.paused;
     if (playingNow) {
       const byHover = hoverPlayingPath && state.currentPath === hoverPlayingPath;
-      if (!byHover && state.currentPath !== it.path) return;
+      if (!byHover && state.hoverTakeover === false && state.currentPath !== it.path) return;
+      if (state.currentPath === it.path) return;
     }
     // 2.9.0 使用单调令牌避免快速滑过两行时旧 .finally 提前清掉新行的 hoverPlayIntent
     const mySeq = ++hoverPlaySeq;
@@ -4227,14 +4389,66 @@ function categoryRow(id, name, n, color, opts = {}) {
   const label = document.createElement('span');
   label.className = 'side-label';
   const isBuiltinCat = id === UNCAT_SENTINEL || id === AI_ROOT_ID || id === PROCESSED_ID;
-  if (!isBuiltinCat) label.setAttribute('data-i18n-skip', '1');
-  label.textContent = name;
+  if (!isBuiltinCat) {
+    label.setAttribute('data-i18n-skip', '1');
+    btn.draggable = true;
+  }
+  const sq = opts.searchQuery || '';
+  if (sq) {
+    const loName = String(name).toLowerCase();
+    const pos = loName.indexOf(sq);
+    if (pos >= 0) {
+      label.innerHTML = `${escapeHtml(name.slice(0, pos))}<mark class="cat-hit-mark">${escapeHtml(name.slice(pos, pos + sq.length))}</mark>${escapeHtml(name.slice(pos + sq.length))}`;
+    } else {
+      label.textContent = name;
+    }
+  } else {
+    label.textContent = name;
+  }
   label.title = name;
   const cnt = document.createElement('span');
   cnt.className = 'side-count';
   cnt.textContent = String(n);
-  btn.append(caret, dot, label, cnt);
+  if (typeof isCategoryWatched === 'function' && isCategoryWatched(id)) {
+    const wDot = document.createElement('span');
+    wDot.className = 'cat-watch-dot';
+    wDot.title = tr('已开启文件夹实时监控新增音频');
+    btn.append(caret, dot, label, wDot, cnt);
+  } else {
+    btn.append(caret, dot, label, cnt);
+  }
   return btn;
+}
+
+let catSortMode = (() => { try { return localStorage.getItem('sbCatSortV1') || 'custom'; } catch { return 'custom'; } })();
+let catSearchQuery = '';
+
+function sortCatSiblings(list, totalMap) {
+  const idxMap = new Map(state.categories.map((c, i) => [c.id, i]));
+  return list.slice().sort((a, b) => {
+    const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    if (pinDiff) return pinDiff;
+    if (catSortMode === 'name') return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN');
+    if (catSortMode === 'count') {
+      const d = (totalMap.get(b.id) || 0) - (totalMap.get(a.id) || 0);
+      if (d) return d;
+    }
+    const oa = Number.isFinite(a.order) ? a.order : (idxMap.get(a.id) ?? 0) * 10;
+    const ob = Number.isFinite(b.order) ? b.order : (idxMap.get(b.id) ?? 0) * 10;
+    return oa - ob;
+  });
+}
+
+function isCatDescendant(ancestorId, candidateId) {
+  if (!ancestorId || !candidateId) return false;
+  let cur = categoryById(candidateId);
+  const seen = new Set();
+  while (cur && cur.parentId && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    if (cur.parentId === ancestorId) return true;
+    cur = categoryById(cur.parentId);
+  }
+  return false;
 }
 
 function renderCategories() {
@@ -4244,17 +4458,38 @@ function renderCategories() {
 
   const frag = document.createDocumentFragment();
   const ix = categoryTreeIndex();
+  const q = catSearchQuery.trim().toLowerCase();
 
-  // 只从顶层往下画；内置分类（经过处理）永远在最上面
-  const roots = ix.roots.slice().sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+  // 搜索过滤：命中任意子分类时自动保留并展开其全部祖先路径
+  let visibleSet = null;
+  if (q) {
+    visibleSet = new Set();
+    for (const c of state.categories) {
+      if (String(c.name || '').toLowerCase().includes(q)) {
+        visibleSet.add(c.id);
+        let p = c.parentId ? categoryById(c.parentId) : null;
+        const guard = new Set();
+        while (p && !guard.has(p.id)) {
+          guard.add(p.id);
+          visibleSet.add(p.id);
+          p = p.parentId ? categoryById(p.parentId) : null;
+        }
+      }
+    }
+  }
+
+  const roots = sortCatSiblings(ix.roots, ix.total);
 
   const walk = (cat, depth) => {
-    const kids = ix.kidsOf.get(cat.id) || [];
-    const collapsed = kids.length > 0 && isCatCollapsed(cat.id);
+    if (visibleSet && !visibleSet.has(cat.id)) return;
+    const rawKids = ix.kidsOf.get(cat.id) || [];
+    const kids = sortCatSiblings(visibleSet ? rawKids.filter((k) => visibleSet.has(k.id)) : rawKids, ix.total);
+    const collapsed = !q && kids.length > 0 && isCatCollapsed(cat.id);
     frag.appendChild(categoryRow(cat.id, cat.name, ix.total.get(cat.id) || 0, colorForCategory(cat.name), {
       depth,
       hasKids: kids.length > 0,
-      collapsed
+      collapsed,
+      searchQuery: q
     }));
     if (collapsed) return;
     for (const k of kids) walk(k, depth + 1);
@@ -4262,9 +4497,16 @@ function renderCategories() {
   for (const r of roots) walk(r, 0);
 
   const uncatN = ix.uncat;
-  if (uncatN) frag.appendChild(categoryRow(UNCAT_SENTINEL, UNCATEGORIZED, uncatN, '#4a5566', {}));
+  if (uncatN && (!q || UNCATEGORIZED.toLowerCase().includes(q))) {
+    frag.appendChild(categoryRow(UNCAT_SENTINEL, UNCATEGORIZED, uncatN, '#4a5566', { searchQuery: q }));
+  }
 
-  if (!state.categories.some((c) => !c.pinned) && !uncatN && !state.items.length && !editing) {
+  if (q && !frag.childElementCount) {
+    const hint = document.createElement('div');
+    hint.className = 'side-empty';
+    hint.textContent = `未找到包含「${catSearchQuery.trim()}」的分类`;
+    frag.appendChild(hint);
+  } else if (!state.categories.some((c) => !c.pinned) && !uncatN && !state.items.length && !editing) {
     const hint = document.createElement('div');
     hint.className = 'side-empty';
     hint.textContent = '右键此处或点 ＋ 新建分类';
@@ -4273,6 +4515,197 @@ function renderCategories() {
 
   host.replaceChildren(frag);
   if (editing) beginCategoryInput(editing.dataset.mode, editing.dataset.colId, editing.value, editing.dataset.parentId);
+}
+
+/** 3.2.0 左侧分类搜索、排序切换、以及防误触三区拖拽（上35%插前 / 中30%+250ms移入 / 下35%插后） */
+function setupCategorySearchAndDrag() {
+  const inp = $('catSearchInput');
+  const clr = $('catSearchClear');
+  const sortBtn = $('btnCatSort');
+  const sortLabels = { custom: '自定义拖动', name: '按名称 A-Z', count: '按数量降序' };
+  const syncSortBtn = () => {
+    if (!sortBtn) return;
+    sortBtn.title = `当前分类排序：${sortLabels[catSortMode] || '自定义拖动'}（点击切换）`;
+    sortBtn.classList.toggle('on', catSortMode !== 'custom');
+  };
+  syncSortBtn();
+  if (sortBtn && !sortBtn._catSortBound) {
+    sortBtn._catSortBound = true;
+    sortBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const order = ['custom', 'name', 'count'];
+      catSortMode = order[(order.indexOf(catSortMode) + 1) % order.length];
+      try { localStorage.setItem('sbCatSortV1', catSortMode); } catch { /* ignore */ }
+      syncSortBtn();
+      renderCategories();
+      toast(`分类排序：${sortLabels[catSortMode]}`);
+    });
+  }
+  let searchTimer = 0;
+  if (inp && !inp._catSearchBound) {
+    inp._catSearchBound = true;
+    inp.addEventListener('input', () => {
+      catSearchQuery = inp.value || '';
+      if (clr) clr.classList.toggle('hidden', !catSearchQuery);
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => { searchTimer = 0; renderCategories(); }, 70);
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && inp.value) {
+        inp.value = '';
+        catSearchQuery = '';
+        if (clr) clr.classList.add('hidden');
+        renderCategories();
+      }
+    });
+  }
+  if (clr && !clr._catClearBound) {
+    clr._catClearBound = true;
+    clr.addEventListener('click', () => {
+      if (inp) { inp.value = ''; inp.focus(); }
+      catSearchQuery = '';
+      clr.classList.add('hidden');
+      renderCategories();
+    });
+  }
+
+  const host = dom.categoryList;
+  if (!host || host._catDragBound) return;
+  host._catDragBound = true;
+
+  let draggingCatId = null;
+  let activeRow = null;
+  let activeMode = null; // 'before' | 'after' | 'into'
+  let intoTimer = 0;
+  let pendingIntoRow = null;
+
+  const clearDropVisual = () => {
+    if (intoTimer) { clearTimeout(intoTimer); intoTimer = 0; }
+    pendingIntoRow = null;
+    if (activeRow) {
+      activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
+      activeRow = null;
+    }
+    activeMode = null;
+  };
+
+  host.addEventListener('dragstart', (e) => {
+    const row = e.target.closest ? e.target.closest('.side-item.category[data-value]') : null;
+    if (!row) return;
+    const id = row.dataset.value;
+    if (!id || id === UNCAT_SENTINEL || id === AI_ROOT_ID || id === PROCESSED_ID) return;
+    draggingCatId = id;
+    row.classList.add('dragging');
+    try {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('application/x-sb-cat-id', id);
+    } catch { /* ignore */ }
+  });
+
+  host.addEventListener('dragend', () => {
+    draggingCatId = null;
+    clearDropVisual();
+    for (const r of host.querySelectorAll('.side-item.dragging')) r.classList.remove('dragging');
+  });
+
+  host.addEventListener('dragover', (e) => {
+    if (!draggingCatId) return;
+    const row = e.target.closest ? e.target.closest('.side-item.category[data-value]') : null;
+    if (!row) { clearDropVisual(); return; }
+    const targetId = row.dataset.value;
+    if (!targetId || targetId === draggingCatId || targetId === UNCAT_SENTINEL || isCatDescendant(draggingCatId, targetId)) {
+      clearDropVisual();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    try { e.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+
+    const rect = row.getBoundingClientRect();
+    const ratio = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5;
+    if (ratio < 0.35) {
+      if (intoTimer) { clearTimeout(intoTimer); intoTimer = 0; pendingIntoRow = null; }
+      if (activeRow && activeRow !== row) activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
+      activeRow = row;
+      activeMode = 'before';
+      row.classList.remove('cat-drop-after', 'cat-drop-into');
+      row.classList.add('cat-drop-before');
+    } else if (ratio > 0.65) {
+      if (intoTimer) { clearTimeout(intoTimer); intoTimer = 0; pendingIntoRow = null; }
+      if (activeRow && activeRow !== row) activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
+      activeRow = row;
+      activeMode = 'after';
+      row.classList.remove('cat-drop-before', 'cat-drop-into');
+      row.classList.add('cat-drop-after');
+    } else {
+      // 中间 30% 区域必须悬停满 250ms 才切为“移入成为子分类”，防止排序时误触拖进文件夹
+      if (activeRow === row && activeMode === 'into') return;
+      if (pendingIntoRow !== row) {
+        if (intoTimer) clearTimeout(intoTimer);
+        pendingIntoRow = row;
+        intoTimer = setTimeout(() => {
+          intoTimer = 0;
+          if (!draggingCatId || pendingIntoRow !== row) return;
+          if (activeRow && activeRow !== row) activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
+          activeRow = row;
+          activeMode = 'into';
+          row.classList.remove('cat-drop-before', 'cat-drop-after');
+          row.classList.add('cat-drop-into');
+        }, 250);
+      }
+    }
+  });
+
+  host.addEventListener('dragleave', (e) => {
+    if (!draggingCatId) return;
+    if (!host.contains(e.relatedTarget)) clearDropVisual();
+  });
+
+  host.addEventListener('drop', (e) => {
+    if (!draggingCatId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const dragId = draggingCatId;
+    const row = activeRow || (e.target.closest ? e.target.closest('.side-item.category[data-value]') : null);
+    const mode = activeMode || 'after';
+    clearDropVisual();
+    draggingCatId = null;
+    if (!row) return;
+    const targetId = row.dataset.value;
+    if (!targetId || targetId === dragId || targetId === UNCAT_SENTINEL || isCatDescendant(dragId, targetId)) return;
+    const dragCat = categoryById(dragId);
+    const targetCat = categoryById(targetId);
+    if (!dragCat || !targetCat) return;
+
+    if (mode === 'into') {
+      dragCat.parentId = targetCat.id;
+      const sibs = state.categories.filter((c) => c.id !== dragId && (c.parentId || null) === targetCat.id);
+      dragCat.order = (sibs.length + 1) * 10;
+      // 展开目标父分类让用户立刻看到落位结果
+      state.collapsedCats = (state.collapsedCats || []).filter((id) => id !== targetCat.id);
+      toast(`已将「${dragCat.name}」移入「${targetCat.name}」下`);
+    } else {
+      const newParent = targetCat.parentId || null;
+      dragCat.parentId = newParent;
+      const ix = categoryTreeIndex();
+      const sibs = sortCatSiblings(
+        state.categories.filter((c) => c.id !== dragId && (c.parentId || null) === newParent),
+        ix.total
+      );
+      const tIdx = sibs.findIndex((c) => c.id === targetId);
+      const insertAt = tIdx < 0 ? sibs.length : (mode === 'before' ? tIdx : tIdx + 1);
+      sibs.splice(insertAt, 0, dragCat);
+      sibs.forEach((c, i) => { c.order = (i + 1) * 10; });
+      if (catSortMode !== 'custom') {
+        catSortMode = 'custom';
+        try { localStorage.setItem('sbCatSortV1', 'custom'); } catch { /* ignore */ }
+        syncSortBtn();
+      }
+      toast(`已调整「${dragCat.name}」排序`);
+    }
+    scheduleSave();
+    renderCategories();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -4308,7 +4741,7 @@ function resetSideSelection() {
 function refreshSideHighlight() {
   const sel = state.sideSelection;
   const f = state.filter;
-  for (const host of [dom.collectionList, dom.categoryList]) {
+  for (const host of [document.querySelector('.side-pin-top'), $('sideBodyLib'), dom.collectionList, dom.categoryList]) {
     if (!host) continue;
     for (const el of host.querySelectorAll('.side-item[data-filter]')) {
       const type = el.dataset.filter;
@@ -5121,6 +5554,7 @@ function scheduleRender() {
   requestAnimationFrame(() => {
     renderScheduled = false;
     renderList();
+    refreshSideEditedBadges();
   });
 }
 
@@ -5380,16 +5814,17 @@ function updateRow(el, it, idx) {
     existing.remove();
   }
 
-  // 「已修剪」标记：这一行拖出去给的是裁剪后的文件
+  // 3.2.0 「已更改」统一标记：裁剪 / 淡入淡出 / 变调 / 单轨独听 / 效果器 / VST 渲染任意一项生效均提示
+  const editInfo = getItemEditInfo(it);
   let trimBadge = r.name.parentElement.querySelector('.badge-trim');
-  if (clip) {
+  if (editInfo.modified) {
     if (!trimBadge) {
       trimBadge = document.createElement('span');
       trimBadge.className = 'badge-trim';
       r.name.parentElement.appendChild(trimBadge);
     }
-    trimBadge.textContent = '已修剪';
-    trimBadge.title = `拖出去的是 ${fmtTC(clip.start)}–${fmtTC(clip.end)} 的裁剪文件`;
+    trimBadge.textContent = editInfo.label;
+    trimBadge.title = editInfo.title;
   } else if (trimBadge) {
     trimBadge.remove();
   }
@@ -6060,6 +6495,7 @@ function openSimilarPanel(it) {
     if (!it.fp) { if (it.peaks) ensureFingerprint(it); else ensurePeaks(it); }
     renderSimilarPanel();
   }
+  if (typeof xyPad !== 'undefined' && xyPad.open) requestAnimationFrame(() => xyLayout());
 }
 
 function closeSimilarPanel() {
@@ -6067,6 +6503,7 @@ function closeSimilarPanel() {
   if (studioSpectralCtl) studioSpectralCtl.clearTarget();
   dom.similarPanel.classList.add('hidden');
   dom.similarScrim.classList.add('hidden');
+  if (typeof xyPad !== 'undefined' && xyPad.open) requestAnimationFrame(() => xyLayout());
 }
 
 function toggleSimilarPanel() {
@@ -6943,9 +7380,8 @@ function updateWavePanelInner() {
   syncPitchChip();
   if (typeof syncWaveDragBtn === 'function') syncWaveDragBtn(it);
   renderWaveChannelBar(it);
+  // 3.2.0 顶部「信息」按钮亮起（infoOpen=true）时点击任意音频自动刷新信息；关闭时不意外弹出
   if (state.infoOpen) renderInfoPanel(it);
-  // 需求：点一条音频，右侧空白处自动出现信息
-  else if (state.autoInfo && it && window.innerWidth > 820) openInfoPanel(it);
   dom.waveTime.textContent = fmtTC(player.currentTime || 0);
 }
 
@@ -7057,12 +7493,83 @@ function resolveFolderTreeCategoryId(filePath, rootPaths, baseParentId, catCache
   return pid;
 }
 
+let _megaPromoting = false;
+async function promoteToMegaModeIfNeeded() {
+  if (_megaPromoting || state.megaMode || !libraryReady) return;
+  const megaPref = (() => { try { return localStorage.getItem('sbMegaModeV1') || 'auto'; } catch { return 'auto'; } })();
+  if (megaPref === 'off') return;
+  if (state.items.length < MEGA_THRESHOLD) return;
+  _megaPromoting = true;
+  try {
+    await saveLibraryNow();
+    state.megaMode = true;
+    // 释放渲染层全量内存数组，只保留当前选中项，后续全走 SQLite 虚拟分页（支持 6–8 TB / 百万级）
+    const keep = new Set([state.currentPath, state.focusPath, ...state.selection].filter(Boolean));
+    const keptItems = state.items.filter((it) => keep.has(it.path));
+    state.items = keptItems;
+    state.byPath.clear();
+    for (const it of keptItems) state.byPath.set(it.path, it);
+    await refreshMegaStats();
+    computeView();
+    toast(`音库已超过 ${MEGA_THRESHOLD.toLocaleString()} 条，已自动切换 6–8 TB SQLite 流式虚拟分页引擎（低内存运行）`, 5000);
+  } catch { /* ignore */ } finally {
+    _megaPromoting = false;
+  }
+}
+
 function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionId = null, categoryId = null, deferRender = false, deferSave = false, buildCategoryTree = false, rootPaths = null, catCache = null } = {}) {
   const existing = state.byPath;
   let added = 0;
   let skipped = 0;
   const fresh = [];
   const treeCache = buildCategoryTree ? (catCache || new Map()) : null;
+
+  // 3.2.0 大库流式直写模式：已处于 megaMode 时直接分批落盘 SQLite，不往渲染层常驻内存堆叠
+  if (state.megaMode && libraryReady) {
+    const upserts = [];
+    const keepInCache = !deferRender && fileInfos.length <= 64;
+    for (const f of fileInfos) {
+      const p = f && f.path;
+      if (!p) continue;
+      const it = makeItem(f);
+      const treeCatId = buildCategoryTree ? resolveFolderTreeCategoryId(p, rootPaths, categoryId, treeCache) : null;
+      if (treeCatId && categoryById(treeCatId)) it.categoryId = treeCatId;
+      else if (categoryId && categoryById(categoryId)) it.categoryId = categoryId;
+      else if (!buildCategoryTree) ensureCategory(it);
+      if (collectionId && collectionById(collectionId) && !it.collections.includes(collectionId)) {
+        it.collections.push(collectionId);
+      }
+      if (keepInCache) state.byPath.set(p, it);
+      upserts.push(buildUpsertEntry(it));
+      added++;
+      if (fresh.length < 32) fresh.push(it);
+    }
+    let writePromise = Promise.resolve({ ok: true });
+    if (upserts.length) {
+      writePromise = sb.invoke('library:save-delta', {
+        upserts,
+        deletes: [],
+        kv: buildLibraryKv(),
+        allowEmpty: false
+      }).then((res) => {
+        if (res && res.ok) {
+          for (const u of upserts) lastSavedItemJson.set(u.item.path, u.sig);
+          emptyByUser = false;
+          state.megaTotal = (Number(state.megaTotal) || 0) + upserts.length;
+        }
+        if (!deferRender) {
+          void refreshMegaStats();
+          computeView();
+        }
+        return res;
+      }).catch(() => ({ ok: false }));
+    }
+    if (analyzeFirst && fresh.length) {
+      fresh.slice(0, 8).forEach((it) => requestAnalysis(it, true));
+    }
+    if (!silent && added) toast(`流式直写 SQLite：新增 ${added} 个音频`);
+    return { added, skipped, tagged: 0, fresh, streamedToDb: true, writePromise };
+  }
 
   for (const f of fileInfos) {
     const p = f.path;
@@ -7122,9 +7629,10 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
     // 首屏那几条先插队（马上能看到时长/格式），剩下的排队 probe。
     // probe 只读文件头，9000 条也就是十几秒，而不是把 100 GB 全读一遍。
     fresh.slice(0, 8).forEach((it) => requestAnalysis(it, true));
-    for (let i = 8; i < fresh.length; i++) requestAnalysis(fresh[i]);
+    for (let i = 8; i < Math.min(fresh.length, 2000); i++) requestAnalysis(fresh[i]);
   }
-  if (fresh.length) void hydrateSidecarForItems(fresh, { silent: true });
+  if (fresh.length && fresh.length <= 2000) void hydrateSidecarForItems(fresh, { silent: true });
+  if (state.items.length >= MEGA_THRESHOLD) void promoteToMegaModeIfNeeded();
   return { added, skipped, tagged, fresh };
 }
 
@@ -7199,14 +7707,16 @@ const fxDragPending = new Map();
 function fxAudible(f) {
   if (!f) return false;
   return f.hp > 20.5 || f.lp < 17999 || Math.abs(f.bellGain) > 0.05 ||
-    !!f.compOn || !!f.revOn || !!f.delayOn || !!f.driveOn;
+    !!f.compOn || !!f.revOn || !!f.delayOn || !!f.driveOn ||
+    !!f.widthOn || !!f.modOn || !!f.ringOn || !!f.crushOn;
 }
 
 function fxSignature(fxOverride) {
   const f = fxOverride || state.fx;
   return [f.hp, f.lp, f.bellFreq, f.bellGain, f.bellQ, f.compOn, f.compThreshold, f.compRatio,
     f.revOn, f.revMix, f.revTime, f.revDamp, f.delayOn, f.delayTime, f.delayFeedback, f.delayMix,
-    f.driveOn, f.drive, f.driveMix].join('|');
+    f.driveOn, f.drive, f.driveMix, f.widthOn, f.width, f.modOn, f.modRate, f.modDepth, f.modMix,
+    f.ringOn, f.ringFreq, f.ringMix, f.crushOn, f.crushAmt, f.crushMix].join('|');
 }
 
 function hash32(str) {
@@ -7297,11 +7807,38 @@ async function ensureFxDragFile(it, srcOverride = null) {
  */
 const procDragPending = new Map();
 const dragPrebakeTimers = new Map();
+// 3.2.0 轻量解码 AudioBuffer LRU 缓存（最近 8 条），拖出/预烘焙/转格式免重复读盘解码
+const decodedBufCache = new Map();
+const DECODED_BUF_MAX = 8;
 
-function scheduleDragPrebake(it, delayMs = 420) {
+async function decodeAudioCached(srcPath) {
+  if (!srcPath) return null;
+  if (decodedBufCache.has(srcPath)) {
+    const buf = decodedBufCache.get(srcPath);
+    decodedBufCache.delete(srcPath);
+    decodedBufCache.set(srcPath, buf);
+    return buf;
+  }
+  const res = await fetch(audioUrl(srcPath));
+  if (!res.ok) return null;
+  const rawBuf = await res.arrayBuffer();
+  const rate = peekWavRate(rawBuf);
+  const decodeCtx = rate ? new OfflineAudioContext(2, 1, rate) : player.ctx;
+  const buf = await decodeCtx.decodeAudioData(rawBuf.slice(0));
+  decodedBufCache.set(srcPath, buf);
+  while (decodedBufCache.size > DECODED_BUF_MAX) {
+    const oldest = decodedBufCache.keys().next().value;
+    decodedBufCache.delete(oldest);
+  }
+  return buf;
+}
+
+function scheduleDragPrebake(it, delayMs = 450) {
   if (!it || !it.path) return;
   if (state.perf && state.perf.lowSpec) return;
-  if (!hasFade(it.fade) && !hasPitch(it.pitchSt) && !trimmableClip(it)) return;
+  const itemFx = (it.path === state.currentPath) ? state.fx : fxOfItem(it);
+  const needFx = !!(itemFx && itemFx.enabled && fxAudible(itemFx));
+  if (!needFx && !hasFade(it.fade) && !hasPitch(it.pitchSt) && !trimmableClip(it)) return;
   const key = it.path;
   const old = dragPrebakeTimers.get(key);
   if (old) clearTimeout(old);
@@ -7309,38 +7846,42 @@ function scheduleDragPrebake(it, delayMs = 420) {
     dragPrebakeTimers.delete(key);
     const cur = state.byPath.get(key);
     if (!cur) return;
-    if (!hasFade(cur.fade) && !hasPitch(cur.pitchSt) && !trimmableClip(cur)) return;
+    const fx2 = (cur.path === state.currentPath) ? state.fx : fxOfItem(cur);
+    const need2 = !!(fx2 && fx2.enabled && fxAudible(fx2));
+    if (!need2 && !hasFade(cur.fade) && !hasPitch(cur.pitchSt) && !trimmableClip(cur)) return;
     ensureDragFile(cur).catch(() => {});
   }, delayMs));
 }
 
-async function ensureProcessedDragFile(it, basePath, { clip = null, pitchSt = 0, fade = null, chLabel = '' } = {}) {
+async function ensureProcessedDragFile(it, basePath, { clip = null, fx = null, pitchSt = 0, fade = null, chLabel = '' } = {}) {
   const f = hasFade(fade) ? normalizeFade(fade) : null;
   const pSt = clampPitchSt(pitchSt);
-  if (!f && !hasPitch(pSt) && !clip) return null;
+  const useFx = !!(fx && fx.enabled && fxAudible(fx));
+  if (!f && !hasPitch(pSt) && !clip && !useFx) return null;
   const clipTag = clip ? `${clip.start.toFixed(4)}-${clip.end.toFixed(4)}` : 'full';
   const fadeTag = f ? fadeSignature(f) : 'nofade';
-  const sig = `proc|${basePath}|${clipTag}|p:${pSt}|${fadeTag}|ch:${chLabel}`;
+  const fxTag = useFx ? hash32(fxSignature(fx)) : 'nofx';
+  const sig = `uni|${basePath}|${clipTag}|fx:${fxTag}|p:${pSt}|${fadeTag}|ch:${chLabel}`;
   const hit = fxDragCache.get(sig);
   if (hit) return hit;
   const inflight = procDragPending.get(sig);
   if (inflight) return inflight;
   const task = (async () => {
     try {
-      const res = await fetch(audioUrl(basePath));
-      if (!res.ok) return null;
-      const rawBuf = await res.arrayBuffer();
-      const rate = peekWavRate(rawBuf);
-      const decodeCtx = rate ? new OfflineAudioContext(2, 1, rate) : player.ctx;
-      let buf = await decodeCtx.decodeAudioData(rawBuf.slice(0));
-      if (clip) buf = sliceAudioBuffer(buf, clip.start, clip.end);
-      // 2.7.0 先按原时间轴套淡入淡出，再做 Varispeed 变速：保证试听与拖入 DAW 时长比例 100% 一致
-      if (f) buf = applyFadeToBuffer(buf, f);
-      if (hasPitch(pSt)) buf = await renderVarispeedBuffer(buf, pSt);
+      const rawAudio = await decodeAudioCached(basePath);
+      if (!rawAudio) return null;
+      // 3.2.0 统一单次离线烘焙：先裁切再一次性过 FX / 淡入淡出 / 变调，长音频提速 5–20 倍
+      const buf = await renderUnifiedOffline(rawAudio, {
+        clip,
+        fx: useFx ? fx : null,
+        fade: f,
+        pitchSt: pSt
+      });
       const wav = encodeWav24(buf);
       const tags = [];
       if (chLabel) tags.push(chLabel);
       if (clip) tags.push('trim');
+      if (useFx) tags.push('fx');
       if (hasPitch(pSt)) tags.push(`p${pSt > 0 ? '+' : ''}${pSt}st`);
       if (f) tags.push('fade');
       const base = String(it.name || 'audio').replace(/\.[^.]+$/, '') + (tags.length ? '_' + tags.join('_') : '');
@@ -7350,7 +7891,7 @@ async function ensureProcessedDragFile(it, basePath, { clip = null, pitchSt = 0,
         base,
         suffix: '',
         parent: it.path,
-        params: { fade: f, pitchSt: pSt, trim: clip || null, chLabel: chLabel || null }
+        params: { fade: f, pitchSt: pSt, trim: clip || null, chLabel: chLabel || null, fx: useFx ? fx : null }
       });
       if (saved && saved.ok && saved.path) {
         fxDragCache.set(sig, saved.path);
@@ -7377,19 +7918,22 @@ async function ensureDragFile(it) {
       soloPath = await ensureChannelMonoPath(it, it.soloChannel, chLabel).catch(() => null);
     }
   }
-  let fxPath = null;
-  try { fxPath = await ensureFxDragFile(it, soloPath); } catch { fxPath = null; }
-  const basePath = fxPath || soloPath || it.playPath || it.path;
+  const basePath = soloPath || it.playPath || it.path;
   const clip = trimmableClip(it);
   const pitchSt = clampPitchSt(it.pitchSt);
-  if (hasFade(it.fade) || hasPitch(pitchSt)) {
-    const procPath = await ensureProcessedDragFile(it, basePath, { clip, pitchSt, fade: it.fade, chLabel });
-    if (procPath) return { path: procPath, clipped: !!clip, fxed: !!fxPath, faded: hasFade(it.fade), pitched: hasPitch(pitchSt), soloed: !!soloPath };
+  const itemFx = (it && it.path === state.currentPath) ? state.fx : fxOfItem(it);
+  const useFx = !!(itemFx && itemFx.enabled && fxAudible(itemFx));
+
+  // 3.2.0 只要带 FX / 淡入淡出 / 变调，全部走单次合并离线渲染管线（不再双重解码写盘）
+  if (useFx || hasFade(it.fade) || hasPitch(pitchSt)) {
+    const procPath = await ensureProcessedDragFile(it, basePath, { clip, fx: useFx ? itemFx : null, pitchSt, fade: it.fade, chLabel });
+    if (procPath) return { path: procPath, clipped: !!clip, fxed: useFx, faded: hasFade(it.fade), pitched: hasPitch(pitchSt), soloed: !!soloPath };
   }
-  if (!clip) return { path: basePath, clipped: false, fxed: !!fxPath, soloed: !!soloPath };
+  if (!clip) return { path: basePath, clipped: false, fxed: false, soloed: !!soloPath };
+
   const key = clipCacheKey(basePath, clip);
   const hit = clipPathCache.get(key);
-  if (hit) return { path: hit, clipped: true, fxed: !!fxPath, soloed: !!soloPath };
+  if (hit) return { path: hit, clipped: true, fxed: false, soloed: !!soloPath };
 
   let pending = clipPending.get(key);
   if (!pending) {
@@ -7399,6 +7943,14 @@ async function ensureDragFile(it) {
         if (res && res.ok && res.path) {
           clipPathCache.set(key, res.path);
           return res.path;
+        }
+        // 3.2.0 非 PCM 格式（MP3 / OGG / FLAC / M4A / AI 生成音效）自动无感兜底解码裁剪为 24-bit WAV
+        if (res && res.reason === 'not-pcm') {
+          const fallbackPath = await ensureProcessedDragFile(it, basePath, { clip, chLabel });
+          if (fallbackPath) {
+            clipPathCache.set(key, fallbackPath);
+            return fallbackPath;
+          }
         }
         return null;
       } catch {
@@ -7410,7 +7962,86 @@ async function ensureDragFile(it) {
     clipPending.set(key, pending);
   }
   const done = await pending;
-  return done ? { path: done, clipped: true, fxed: !!fxPath, soloed: !!soloPath } : { path: basePath, clipped: false, fxed: !!fxPath, soloed: !!soloPath };
+  return done ? { path: done, clipped: true, fxed: false, soloed: !!soloPath } : { path: basePath, clipped: false, fxed: false, soloed: !!soloPath };
+}
+
+/** 3.2.0 辅助格式转换（单条/多选右键 & 信息栏一键转换，绝不覆盖原文件） */
+async function convertItemsToFormat(items, fmtId = 'wav24', targetRate = 0, { chooseDir = false } = {}) {
+  const list = (Array.isArray(items) ? items : [items]).filter((it) => it && !it.missing);
+  if (!list.length) return { ok: 0, failed: 0 };
+  let destDir = '';
+  if (chooseDir) {
+    const picked = await sb.invoke('dialog:pick-folder');
+    if (!picked || !picked.length) return { ok: 0, failed: 0, canceled: true };
+    destDir = picked[0];
+  }
+  const fmtNames = { wav24: 'WAV 24-bit', wav16: 'WAV 16-bit', wav32f: 'WAV 32-bit Float', aiff24: 'AIFF 24-bit' };
+  const srTag = targetRate ? `_${Math.round(targetRate / 1000)}k` : '';
+  toast(`正在转换 ${list.length} 条音频为 ${fmtNames[fmtId] || fmtId}…`, 2400);
+  let ok = 0, failed = 0;
+  const createdPaths = [];
+  for (const it of list) {
+    try {
+      const rawBuf = await decodeAudioCached(it.playPath || it.path);
+      if (!rawBuf) { failed++; continue; }
+      const workBuf = targetRate ? await resampleAudioBuffer(rawBuf, targetRate) : rawBuf;
+      const enc = encodeAudioFormat(workBuf, fmtId);
+      const base = String(it.name || 'audio').replace(/\.[^.]+$/, '') + `_${fmtId}${srTag}`;
+      const outDir = destDir || it.dir;
+      const saved = await sb.invoke('audio:save-converted', {
+        buffer: enc.bytes,
+        destDir: outDir,
+        base,
+        ext: enc.ext,
+        parent: it.path,
+        params: { fmtId, targetRate: targetRate || workBuf.sampleRate }
+      });
+      if (saved && saved.ok && saved.path) { ok++; createdPaths.push(saved.path); }
+      else failed++;
+    } catch {
+      failed++;
+    }
+  }
+  if (createdPaths.length) {
+    try {
+      const scanned = await sb.invoke('library:scan', createdPaths);
+      if (Array.isArray(scanned) && scanned.length) addFiles(scanned, { silent: true, analyzeFirst: true });
+    } catch { /* ignore */ }
+  }
+  toast(ok ? `格式转换完成：成功 ${ok} 条${failed ? `，失败 ${failed} 条` : ''}（已自动入库，原文件完好）` : '格式转换失败', 4500);
+  return { ok, failed, paths: createdPaths };
+}
+window.__sbConvertAudioBufferToTemp = async (srcPath, fmtId = 'wav24', targetRate = 0, baseHint = 'audio') => {
+  const rawBuf = await decodeAudioCached(srcPath);
+  if (!rawBuf) return null;
+  const workBuf = targetRate ? await resampleAudioBuffer(rawBuf, targetRate) : rawBuf;
+  const enc = encodeAudioFormat(workBuf, fmtId);
+  const sig = hash32(`ucsconv|${srcPath}|${fmtId}|${targetRate}`);
+  const saved = await sb.invoke('audio:fx-wav', {
+    buffer: enc.bytes,
+    sig,
+    base: String(baseHint || 'audio').replace(/\.[^.]+$/, ''),
+    suffix: '',
+    parent: srcPath,
+    params: { fmtId, targetRate: targetRate || workBuf.sampleRate }
+  });
+  return (saved && saved.ok && saved.path) ? { path: saved.path, ext: enc.ext } : null;
+};
+
+function showConvertFormatMenu(x, y, item) {
+  const targets = menuTargets(item);
+  const n = targets.length;
+  const tag = n > 1 ? ` (${n} 条)` : '';
+  const acts = [
+    { label: `转为 WAV 24-bit（同目录）${tag}`, run: () => void convertItemsToFormat(targets, 'wav24', 0) },
+    { label: `转为 WAV 16-bit（同目录）${tag}`, run: () => void convertItemsToFormat(targets, 'wav16', 0) },
+    { label: `转为 WAV 32-bit Float（同目录）${tag}`, run: () => void convertItemsToFormat(targets, 'wav32f', 0) },
+    { label: `转为 AIFF 24-bit（同目录）${tag}`, run: () => void convertItemsToFormat(targets, 'aiff24', 0) },
+    { sep: true },
+    { label: `转为 WAV 24-bit / 48kHz 到指定文件夹…${tag}`, run: () => void convertItemsToFormat(targets, 'wav24', 48000, { chooseDir: true }) },
+    { label: `转为 WAV 24-bit / 96kHz 到指定文件夹…${tag}`, run: () => void convertItemsToFormat(targets, 'wav24', 96000, { chooseDir: true }) }
+  ];
+  showContextMenu(x, y, null, acts);
 }
 
 /** 把本次拖拽要交给系统的文件收集齐（多选时限并发处理，保持原顺序）。 */
@@ -7585,6 +8216,22 @@ function setupDragOut() {
     box.addEventListener('scroll', () => cancelHoverPreview(false), { passive: true });
   }
   bindAiRowHover();
+  // 3.2.0 相似声音列表也同步支持悬停试听
+  const simBody = document.getElementById('similarBody');
+  if (simBody && !simBody._hoverBound) {
+    simBody._hoverBound = true;
+    simBody.addEventListener('mouseover', (e) => {
+      const row = e.target.closest ? e.target.closest('.sim-row') : null;
+      if (!row || !row.dataset.path) return;
+      if (row.dataset.path === hoverPath) return;
+      const it = state.byPath.get(row.dataset.path);
+      if (it) queueHoverPreview(it);
+    });
+    simBody.addEventListener('mouseleave', () => cancelHoverPreview(true));
+    simBody.addEventListener('mousedown', () => cancelHoverPreview(false));
+    simBody.addEventListener('dragstart', () => cancelHoverPreview(true));
+    simBody.addEventListener('scroll', () => cancelHoverPreview(false), { passive: true });
+  }
 
   dom.listRows.addEventListener('dragstart', (e) => {
     const rowEl = e.target.closest ? e.target.closest('.row') : null;
@@ -7810,7 +8457,16 @@ function showContextMenu(x, y, item, customActions) {
     { sep: true },
     { label: '加入资料库…', run: () => showCollectionPicker(x, y, item) },
     { label: '移动到分类…', run: () => showCategoryPicker(x, y, item) },
+    { label: '转换格式…', run: () => showConvertFormatMenu(x, y, item) },
     { label: '批量工作流…', run: () => showBatchMenu(x, y, item) },
+    ...(menuTargets(item).some((x) => getItemEditInfo(x).modified)
+      ? [{
+          label: menuTargets(item).filter((x) => getItemEditInfo(x).modified).length > 1
+            ? `还原所有更改 (${menuTargets(item).filter((x) => getItemEditInfo(x).modified).length})`
+            : '还原所有更改（清空修剪 / 淡入 / 变调 / 效果器）',
+          run: () => resetAllItemEdits(menuTargets(item))
+        }]
+      : []),
     ...(item.missing
       ? [{ label: '重新检查这个文件', run: () => relinkOne(item) }]
       : []),
@@ -8227,7 +8883,7 @@ function renderInfoPanel(it) {
     dom.infoTitle.textContent = '音频信息';
     const p = document.createElement('p');
     p.className = 'setting-desc';
-    p.textContent = '先在列表里选中一个音频。';
+    p.textContent = '点击任意音频即可在右侧实时显示完整元数据与信息。';
     body.appendChild(p);
     return;
   }
@@ -8398,6 +9054,25 @@ function renderInfoPanel(it) {
     if (it.trim) {
       basic.appendChild(infoRow('修剪选区',
         `${fmtTC(it.trim.start)} – ${fmtTC(it.trim.end)}（${(it.trim.end - it.trim.start).toFixed(3)} s）`));
+    }
+    if (!it.missing) {
+      const convRow = document.createElement('div');
+      convRow.className = 'info-convert-bar';
+      convRow.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap;';
+      convRow.innerHTML = [
+        '<select id="infoConvFmt" class="btn small ghost" style="padding:3px 6px">',
+        '  <option value="wav24">WAV 24-bit</option>',
+        '  <option value="wav16">WAV 16-bit</option>',
+        '  <option value="wav32f">WAV 32-bit Float</option>',
+        '  <option value="aiff24">AIFF 24-bit</option>',
+        '</select>',
+        '<button type="button" class="btn small" id="infoBtnConvert">一键转换格式</button>'
+      ].join('');
+      convRow.querySelector('#infoBtnConvert').addEventListener('click', () => {
+        const fmt = convRow.querySelector('#infoConvFmt').value || 'wav24';
+        void convertItemsToFormat([it], fmt, 0);
+      });
+      basic.appendChild(convRow);
     }
     body.appendChild(basic);
   }
@@ -8588,6 +9263,7 @@ function openInfoPanel(it) {
   syncInfoToggleBtn();
   renderInfoPanel(it);
   if (it) ensureTags(it);
+  if (typeof xyPad !== 'undefined' && xyPad.open) requestAnimationFrame(() => xyLayout());
 }
 
 function closeInfoPanel(keepAuto = false) {
@@ -8600,14 +9276,15 @@ function closeInfoPanel(keepAuto = false) {
   const pop = $('infoCustPopover');
   if (pop) pop.classList.add('hidden');
   syncInfoToggleBtn();
+  if (typeof xyPad !== 'undefined' && xyPad.open) requestAnimationFrame(() => xyLayout());
 }
 
 function toggleInfoPanel() {
   if (state.infoOpen) { closeInfoPanel(); return; }
   const it = state.byPath.get(state.currentPath) ||
              (state.selection.size === 1 ? state.byPath.get([...state.selection][0]) : null);
-  if (!it) { toast('先选中一个音频'); return; }
-  openInfoPanel(it);
+  // 3.2.0 即使尚未选中音频也允许点亮顶部「信息」按钮打开信息栏，之后点哪条就实时显示哪条
+  openInfoPanel(it || null);
 }
 
 /** 封面预览：内嵌图片优先，其次同目录的 cover/folder 图片。 */
@@ -10226,8 +10903,21 @@ function xyLayout() {
     return;
   }
   const waveRect = dom.wavePanel ? dom.wavePanel.getBoundingClientRect() : null;
-  const infoShift = (state.infoOpen && !narrow) ? 344 : 0;
-  const defLeft = Math.max(8, Math.min(maxLeft, vw - padW - 18 - infoShift));
+  let rightLimit = vw - 18;
+  if (!narrow) {
+    const rightPanels = ['infoPanel', 'aiPanel', 'similarPanel', 'fxPanel', 'basketPanel', 'ucsHubPanel', 'samplerPanel', 'vstPanel', 'settings'];
+    for (const pid of rightPanels) {
+      const el = $(pid);
+      if (!el || el.classList.contains('hidden')) continue;
+      const pr = el.getBoundingClientRect();
+      if (pr.width > 40 && pr.height > 40 && pr.right >= vw - 44 && pr.left > 0) {
+        rightLimit = Math.min(rightLimit, Math.round(pr.left) - 14);
+      }
+    }
+  }
+  const defLeft = rightLimit - padW >= 16
+    ? Math.max(8, Math.min(maxLeft, rightLimit - padW))
+    : Math.max(8, Math.min(maxLeft, vw - padW - 18));
   const aboveWaveTop = waveRect ? (waveRect.top - padH - 12) : (vh - padH - 220);
   const defTop = Math.max(minTop, Math.min(maxTop, aboveWaveTop));
   dom.xyPad.style.left = defLeft + 'px';
@@ -11273,7 +11963,10 @@ function closeOtherDrawers(except = '') {
   if (except !== 'synth' && typeof synth !== 'undefined' && synth && synth.open) { try { closeSynthPanel(); } catch { /* ignore */ } }
   if (except !== 'basket' && studioWorkflowCtl) { try { studioWorkflowCtl.toggleBasket(false); } catch { /* ignore */ } }
   if (except !== 'ucsHub' && studioUcsHubCtl) { try { studioUcsHubCtl.close(); } catch { /* ignore */ } }
-  if (except !== 'xy' && typeof xyPad !== 'undefined' && xyPad.open) { try { xyClose(); } catch { /* ignore */ } }
+  if (typeof xyPad !== 'undefined' && xyPad.open) {
+    if (except === '' || except === 'settings') { try { xyClose(); } catch { /* ignore */ } }
+    else requestAnimationFrame(() => { try { xyLayout(); } catch { /* ignore */ } });
+  }
 }
 
 /** 面板叠在一起时，切页前把其它抽屉先关掉。 */
@@ -11489,6 +12182,7 @@ function closeAiPanel() {
   $('aiScrim').classList.add('hidden');
   $('aiPanel').classList.add('hidden');
   syncAiPanelBounds();
+  if (typeof xyPad !== 'undefined' && xyPad.open) requestAnimationFrame(() => xyLayout());
   const el = document.activeElement;
   if (el && el.closest && el.closest('#aiPanel')) el.blur();
 }
@@ -11710,6 +12404,14 @@ function renderAiResults() {
     const name = document.createElement('div');
     name.className = 'ai-name';
     name.textContent = r.item.name;
+    const aiEditInfo = getItemEditInfo(r.item);
+    if (aiEditInfo.modified) {
+      const eb = document.createElement('span');
+      eb.className = 'badge-trim badge-side-edited';
+      eb.textContent = aiEditInfo.label;
+      eb.title = aiEditInfo.title;
+      name.appendChild(eb);
+    }
     const why = document.createElement('div');
     why.className = 'ai-why';
     const bits = [];
@@ -12505,6 +13207,45 @@ async function runAiSearch() {
       minScore: extraTerms.length ? 0.01 : 0.02
     });
 
+    // 3.2.0 与主搜索栏彻底统一离线多语语义规则（中文→英文扩词 / -排除词 / "精确短语"）
+    if (q) {
+      const offPlan = parseOfflineQuery(q, { smart: true });
+      if (offPlan && ((offPlan.groups && offPlan.groups.length) || (offPlan.excludes && offPlan.excludes.length))) {
+        const byP = new Map(res.results.map((r) => [r.item.path, r]));
+        let mergedChanged = false;
+        for (const it of pool) {
+          const sc = scoreOfflineItem(it, offPlan, null);
+          if (sc <= 0) {
+            // 若用户写了 -排除词 且命中排除项，同步从结果剔除
+            if (offPlan.excludes && offPlan.excludes.length && byP.has(it.path)) {
+              byP.delete(it.path);
+              mergedChanged = true;
+            }
+            continue;
+          }
+          const existing = byP.get(it.path);
+          if (existing) {
+            existing.score = Math.max(existing.score || 0, Math.min(0.95, 0.35 + sc * 0.06));
+            existing.pct = Math.max(existing.pct || 0, Math.min(98, Math.round(52 + sc * 4.5)));
+          } else {
+            byP.set(it.path, {
+              item: it,
+              score: Math.min(0.92, 0.32 + sc * 0.06),
+              pct: Math.min(96, Math.round(50 + sc * 4.5)),
+              local: true,
+              reason: '离线语义命中'
+            });
+            mergedChanged = true;
+          }
+        }
+        if (mergedChanged) {
+          res.results = [...byP.values()]
+            .sort((a, b) => (b.score || 0) - (a.score || 0))
+            .slice(0, AI_TERM_LIMIT);
+        }
+      }
+    }
+
     state.ai.parsed = res.parsed;
     state.ai.results = res.results;
     renderAiChips();
@@ -12519,11 +13260,11 @@ async function runAiSearch() {
       const libHint = expand.targetLibs?.length ? `，选中 ${expand.targetLibs.length} 个相关库（${expand.targetLibs.slice(0, 2).join('、')}）` : '';
       aiStatus(`✦ AI 拆出 ${extraTerms.length} 个检索词${libHint}，初筛 ${res.results.length} 条`, 'ok');
     } else if (!useAgent && !state.ai.offline) {
-      aiStatus(`未检测到已配置的 AI 密钥（当前退回本地命中 ${res.results.length} 条）→ 点上方「管理…」填入 DeepSeek 密钥即可开启智能检索`, 'err');
+      aiStatus(`未配置云端 API 密钥，已自动使用纯本地离线命中 ${res.results.length} 条（顶部可一键切「纯本地离线」或点「管理…」接入任意兼容 API）`, 'ok');
     } else if (res.results.length) {
-      aiStatus(`纯本地离线模式：命中 ${res.results.length} 条（共 ${res.total} 条素材）`, 'ok');
+      aiStatus(`纯本地离线模式（免 API）：命中 ${res.results.length} 条（共 ${res.total} 条素材）`, 'ok');
     } else {
-      aiStatus(state.ai.offline ? `纯本地离线未命中（共 ${res.total} 条素材），切回「智能检索」可让 AI 语义选库` : `本地初筛暂未命中（共 ${res.total} 条素材）`, '');
+      aiStatus(state.ai.offline ? `纯本地离线未命中（共 ${res.total} 条素材），可尝试换词或切回「云端 AI 检索」` : `本地初筛暂未命中（共 ${res.total} 条素材）`, '');
     }
 
     // 3.5) 2.1.9 AI 智能选库 + 关键词多路召回（含目标目录优先加权）
@@ -12715,10 +13456,9 @@ function setAiOnly(on) {
 // ===========================================================================
 let fxOpen = false;
 
-const FX_PCT_KEYS = new Set(['revMix', 'delayMix', 'drive', 'driveMix']);
+const FX_PCT_KEYS = new Set(['revMix', 'delayMix', 'drive', 'driveMix', 'width', 'modDepth', 'modMix', 'ringMix', 'crushAmt', 'crushMix']);
 
-// 1.10：整条效果链预设。内置几套常用的声音处理方向，用户也可以把当前
-// state.fx 存成自己的预设（本机 localStorage，按素材应用，不复制文件）。
+// 1.10 / 3.2.0：整条效果链预设（内置 11 套音效设计常用预设，按单条素材应用，不复制文件）。
 const FX_PRESETS = [
   {
     id: 'preset-dialog-far',
@@ -12731,9 +13471,39 @@ const FX_PRESETS = [
     params: { hp: 500, lp: 3200, bellFreq: 1200, bellGain: 6, bellQ: 1.1, compOn: true, compThreshold: -30, compRatio: 6, driveOn: true, drive: 0.45, driveMix: 0.3 }
   },
   {
+    id: 'preset-walkie',
+    name: '老式对讲机',
+    params: { hp: 620, lp: 2800, bellFreq: 1500, bellGain: 8, bellQ: 1.6, compOn: true, compThreshold: -34, compRatio: 10, driveOn: true, drive: 0.6, driveMix: 0.5, crushOn: true, crushAmt: 0.32, crushMix: 0.35, widthOn: true, width: 0 }
+  },
+  {
+    id: 'preset-muffled-wall',
+    name: '隔墙闷声',
+    params: { hp: 35, lp: 580, bellFreq: 260, bellGain: 4.5, bellQ: 0.9, revOn: true, revMix: 0.22, revTime: 1.1, revDamp: 1400, widthOn: true, width: 0.4 }
+  },
+  {
     id: 'preset-room',
     name: '室内空间',
     params: { hp: 50, lp: 16000, compOn: true, compThreshold: -20, compRatio: 2, revOn: true, revMix: 0.28, revTime: 1.2, revDamp: 6000 }
+  },
+  {
+    id: 'preset-cave',
+    name: '巨型山洞',
+    params: { hp: 45, lp: 4800, revOn: true, revMix: 0.58, revTime: 6.2, revDamp: 2100, delayOn: true, delayTime: 0.38, delayFeedback: 0.45, delayMix: 0.32, widthOn: true, width: 1.6 }
+  },
+  {
+    id: 'preset-scifi-mech',
+    name: '科幻机械',
+    params: { hp: 80, lp: 14000, ringOn: true, ringFreq: 145, ringMix: 0.55, modOn: true, modRate: 3.4, modDepth: 0.55, modMix: 0.45, driveOn: true, drive: 0.35, driveMix: 0.35 }
+  },
+  {
+    id: 'preset-punch-impact',
+    name: '冲击增强',
+    params: { hp: 30, lp: 18000, bellFreq: 160, bellGain: 5, bellQ: 0.8, compOn: true, compThreshold: -28, compRatio: 7, compAttack: 0.018, compRelease: 0.14, driveOn: true, drive: 0.4, driveMix: 0.35, widthOn: true, width: 1.3 }
+  },
+  {
+    id: 'preset-lofi-crush',
+    name: '复古碎裂 / 8-bit',
+    params: { hp: 160, lp: 5600, crushOn: true, crushAmt: 0.68, crushMix: 0.78, modOn: true, modRate: 0.8, modDepth: 0.3, modMix: 0.3, driveOn: true, drive: 0.3, driveMix: 0.3 }
   },
   {
     id: 'preset-tape',
@@ -12743,7 +13513,7 @@ const FX_PRESETS = [
   {
     id: 'preset-hall',
     name: '空旷大厅',
-    params: { hp: 40, lp: 12000, compOn: true, compThreshold: -24, compRatio: 2.5, revOn: true, revMix: 0.42, revTime: 4.8, revDamp: 2600, delayOn: true, delayTime: 0.22, delayFeedback: 0.28, delayMix: 0.18 }
+    params: { hp: 40, lp: 12000, compOn: true, compThreshold: -24, compRatio: 2.5, revOn: true, revMix: 0.42, revTime: 4.8, revDamp: 2600, delayOn: true, delayTime: 0.22, delayFeedback: 0.28, delayMix: 0.18, widthOn: true, width: 1.45 }
   }
 ];
 
@@ -12881,7 +13651,15 @@ const FX_SLIDERS = [
   ['fxDelayFb', 'delayFeedback', 'fxDelayFbVal', (v) => Math.round(v * 100) + '%'],
   ['fxDelayMix', 'delayMix', 'fxDelayMixVal', (v) => Math.round(v * 100) + '%'],
   ['fxDrive', 'drive', 'fxDriveVal', (v) => Math.round(v * 100) + '%'],
-  ['fxDriveMix', 'driveMix', 'fxDriveMixVal', (v) => Math.round(v * 100) + '%']
+  ['fxDriveMix', 'driveMix', 'fxDriveMixVal', (v) => Math.round(v * 100) + '%'],
+  ['fxWidth', 'width', 'fxWidthVal', (v) => Math.round(v * 100) + '%'],
+  ['fxModRate', 'modRate', 'fxModRateVal', (v) => Number(v).toFixed(1) + ' Hz'],
+  ['fxModDepth', 'modDepth', 'fxModDepthVal', (v) => Math.round(v * 100) + '%'],
+  ['fxModMix', 'modMix', 'fxModMixVal', (v) => Math.round(v * 100) + '%'],
+  ['fxRingFreq', 'ringFreq', 'fxRingFreqVal', (v) => Math.round(v) + ' Hz'],
+  ['fxRingMix', 'ringMix', 'fxRingMixVal', (v) => Math.round(v * 100) + '%'],
+  ['fxCrushAmt', 'crushAmt', 'fxCrushAmtVal', (v) => Math.round(v * 100) + '%'],
+  ['fxCrushMix', 'crushMix', 'fxCrushMixVal', (v) => Math.round(v * 100) + '%']
 ];
 
 function syncFxUI() {
@@ -12895,14 +13673,10 @@ function syncFxUI() {
     const lab = $(labelId);
     if (lab) lab.textContent = fmt(p[key]);
   }
-  const comp = $('fxCompOn');
-  if (comp) comp.checked = !!p.compOn;
-  const rev = $('fxRevOn');
-  if (rev) rev.checked = !!p.revOn;
-  const dly = $('fxDelayOn');
-  if (dly) dly.checked = !!p.delayOn;
-  const drv = $('fxDriveOn');
-  if (drv) drv.checked = !!p.driveOn;
+  for (const [cid, ckey] of [['fxCompOn', 'compOn'], ['fxRevOn', 'revOn'], ['fxDelayOn', 'delayOn'], ['fxDriveOn', 'driveOn'], ['fxWidthOn', 'widthOn'], ['fxModOn', 'modOn'], ['fxRingOn', 'ringOn'], ['fxCrushOn', 'crushOn']]) {
+    const c = $(cid);
+    if (c) c.checked = !!p[ckey];
+  }
   for (const [inputId] of FX_SLIDERS) {
     const el = $(inputId);
     if (el) el.disabled = false;
@@ -14789,11 +15563,21 @@ async function genRunCloud() {
       setRun('第 ' + (i + 1) + '/' + count + ' 条已生成（' + Math.round(r.ms / 1000) + 's，'
         + Math.round(r.bytes / 1024) + ' KB），入库中…', 'busy');
       const files = await sb.invoke('library:scan', [r.path]);
-      await addFiles(files || [], { analyzeFirst: true });
+      const addRes = addFiles(files || [], {
+        analyzeFirst: true,
+        silent: true,
+        categoryId: batchCat ? batchCat.id : null
+      });
+      if (addRes && addRes.writePromise) await addRes.writePromise;
       for (const one of files || []) {
-        const it = state.byPath.get(String(one.path)) || state.items.find((x) => x.path === one.path);
-        if (it && batchCat) {
-          it.categoryId = batchCat.id;
+        const it = state.byPath.get(String(one.path))
+          || state.items.find((x) => x.path === one.path)
+          || (addRes && Array.isArray(addRes.fresh) ? addRes.fresh.find((x) => x.path === one.path) : null);
+        if (it) {
+          if (batchCat && it.categoryId !== batchCat.id) {
+            it.categoryId = batchCat.id;
+            pendingDirtyPaths.add(it.path);
+          }
           addedToBatch.push(it);
         }
       }
@@ -14803,12 +15587,14 @@ async function genRunCloud() {
         firstItem =
           state.byPath.get(want) ||
           state.items.find((x) => x.path === want || x.name === base) ||
+          addedToBatch[0] ||
           null;
       }
       done.push(String(r.path).split(/[\\/]/).pop());
     }
     await refreshGenBalance();
     scheduleSave();
+    if (state.megaMode) void refreshMegaStats();
     renderSidebar();
     renderGenResults(addedToBatch);
     void genFilesLoad('cloud');
@@ -15428,14 +16214,24 @@ async function sboxGenerate() {
       throw e;
     }
     sboxRunStatus('已生成，正在入库…', 'busy');
-    const files = await sb.invoke('library:scan', [r.path]);
-    await addFiles(files || [], { analyzeFirst: true });
     const batchCat = ensureSoundboxCategory();
+    const files = await sb.invoke('library:scan', [r.path]);
+    const addRes = addFiles(files || [], {
+      analyzeFirst: true,
+      silent: true,
+      categoryId: batchCat ? batchCat.id : null
+    });
+    if (addRes && addRes.writePromise) await addRes.writePromise;
     const added = [];
     for (const one of files || []) {
-      const it = state.byPath.get(String(one.path)) || state.items.find((x) => x.path === one.path);
-      if (it && batchCat) {
-        it.categoryId = batchCat.id;
+      const it = state.byPath.get(String(one.path))
+        || state.items.find((x) => x.path === one.path)
+        || (addRes && Array.isArray(addRes.fresh) ? addRes.fresh.find((x) => x.path === one.path) : null);
+      if (it) {
+        if (batchCat && it.categoryId !== batchCat.id) {
+          it.categoryId = batchCat.id;
+          pendingDirtyPaths.add(it.path);
+        }
         added.push(it);
       }
     }
@@ -15444,10 +16240,11 @@ async function sboxGenerate() {
     firstItem = state.byPath.get(want) || null;
     if (!firstItem) {
       const base = want.split(/[\\/]/).pop();
-      firstItem = state.items.find((x) => x.path === want || x.name === base) || null;
+      firstItem = state.items.find((x) => x.path === want || x.name === base) || added[0] || null;
     }
     sboxState.last = { model, prompt, seconds, seed: r.seed || null };
     scheduleSave();
+    if (state.megaMode) void refreshMegaStats();
     renderSidebar();
     renderGenResults(added);
     void loadGenLog();
@@ -15803,8 +16600,12 @@ function renderGenFiles(key) {
       dur.textContent = row.seconds ? fmtTC(row.seconds) : '—';
 
       // 点行 = 试听这一条（勾选框已经把自己那次点击拦住了）
-      line.addEventListener('click', () => {
-        const it = state.byPath.get(row.path);
+      line.addEventListener('click', async () => {
+        let it = state.byPath.get(row.path);
+        if (!it && state.megaMode) {
+          await hydratePathsFromDb([row.path]);
+          it = state.byPath.get(row.path);
+        }
         if (it) selectItem(it, { play: true });
         else toast('这条不在库里，文件还在磁盘上');
       });
@@ -15836,8 +16637,17 @@ function genFilesForgetInLibrary(paths) {
   }
 
   const remove = state.items.filter((it) => hit(it.path) || hit(it.playPath));
-  const n = remove.length;
+  let n = remove.length;
   if (n) detachItems(remove); // items / byPath / selection 一起撤
+  if (state.megaMode) {
+    for (const p of paths) {
+      const sp = String(p || '');
+      if (!sp) continue;
+      if (state.byPath.delete(sp)) n++;
+      pendingDeletedPaths.add(sp);
+      pendingDirtyPaths.delete(sp);
+    }
+  }
   for (const p of paths) state.selection.delete(String(p));
   if (state.focusPath && hit(state.focusPath)) state.focusPath = null;
   // 响度 / 频谱这些是异步算完塞进 deepCache 的，按 it.path 串键
@@ -16011,10 +16821,18 @@ async function genFromSearchResults() {
           continue;
         }
         const files = await sb.invoke('library:scan', [r.path]);
-        await addFiles(files || [], { analyzeFirst: true });
+        const addRes = addFiles(files || [], {
+          analyzeFirst: true,
+          silent: true,
+          categoryId: batchCat ? batchCat.id : null
+        });
+        if (addRes && addRes.writePromise) await addRes.writePromise;
         for (const one of files || []) {
           const got = state.byPath.get(String(one.path)) || state.items.find((x) => x.path === one.path);
-          if (got) got.categoryId = batchCat.id;
+          if (got && batchCat && got.categoryId !== batchCat.id) {
+            got.categoryId = batchCat.id;
+            pendingDirtyPaths.add(got.path);
+          }
         }
         done.push(String(r.path).split(/[\\/]/).pop());
       }
@@ -16618,6 +17436,7 @@ function applySideWidth() {
   const lim = sideLimits();
   const w = Math.max(lim.min, Math.min(lim.max, Math.round(currentSideW())));
   document.documentElement.style.setProperty('--side-w', w + 'px');
+  if (typeof wave !== 'undefined' && wave && wave.resize) requestAnimationFrame(() => wave.resize());
   return w;
 }
 
@@ -16627,6 +17446,7 @@ function setSideW(w) {
 }
 
 function setupSideSplitter() {
+  setupCategorySearchAndDrag();
   const grip = $('sideSplit');
   if (!grip) return;
   let drag = null;
@@ -16958,7 +17778,7 @@ function setupDockAndPanels() {
         const del = $('fxPresetDel');
         if (del) del.disabled = true;
         const note = $('fxPresetNote');
-        if (note) note.textContent = '内置 5 套，选择即应用';
+        if (note) note.textContent = '内置 11 套，选择即应用';
       }
     });
   }
@@ -17025,6 +17845,10 @@ function setupDockAndPanels() {
       if (key === 'revMix' && v > 0.001) state.fx.revOn = true;
       if (key === 'delayMix' && v > 0.001) state.fx.delayOn = true;
       if ((key === 'drive' || key === 'driveMix') && v > 0.001) state.fx.driveOn = true;
+      if (key === 'width' && Math.abs(v - 1) > 0.02) state.fx.widthOn = true;
+      if ((key === 'modRate' || key === 'modDepth' || key === 'modMix') && v > 0.001) state.fx.modOn = true;
+      if ((key === 'ringFreq' || key === 'ringMix') && v > 0.001) state.fx.ringOn = true;
+      if ((key === 'crushAmt' || key === 'crushMix') && v > 0.001) state.fx.crushOn = true;
       player.fx.update(state.fx);
       // 1.9.4：抽屉滑杆也写回当前素材
       if (storeFxToItem()) scheduleSave();
@@ -17039,7 +17863,10 @@ function setupDockAndPanels() {
       recordAudioFxHistory('调整效果器参数', prev, captureAudioFxSnap());
     });
   }
-  for (const [id, key, label] of [['fxCompOn', 'compOn', '压缩'], ['fxRevOn', 'revOn', '混响'], ['fxDelayOn', 'delayOn', '延时'], ['fxDriveOn', 'driveOn', '饱和']]) {
+  for (const [id, key, label] of [
+    ['fxCompOn', 'compOn', '压缩'], ['fxRevOn', 'revOn', '混响'], ['fxDelayOn', 'delayOn', '延时'], ['fxDriveOn', 'driveOn', '饱和'],
+    ['fxWidthOn', 'widthOn', '声场宽度'], ['fxModOn', 'modOn', '合唱调制'], ['fxRingOn', 'ringOn', '科幻环调'], ['fxCrushOn', 'crushOn', '比特碎裂']
+  ]) {
     const el = $(id);
     if (el) el.addEventListener('change', () => {
       const before = captureAudioFxSnap();
@@ -17055,7 +17882,7 @@ function setupDockAndPanels() {
     recordAudioFxHistory('重置效果器参数', before, captureAudioFxSnap());
     syncFxPresetUI('');
     const note = $('fxPresetNote');
-    if (note) note.textContent = '内置 5 套，选择即应用';
+    if (note) note.textContent = '内置 11 套，选择即应用';
     const old = $('fxNote');
     if (old) old.textContent = '已恢复默认参数（Ctrl+Z 可撤回）。';
   });
@@ -17303,6 +18130,9 @@ async function init() {
     }
     if (typeof savedSettings.ui.hoverAudition === 'boolean') {
       state.hoverAudition = savedSettings.ui.hoverAudition;
+    }
+    if (typeof savedSettings.ui.hoverTakeover === 'boolean') {
+      state.hoverTakeover = savedSettings.ui.hoverTakeover;
     }
     if (Number.isFinite(Number(savedSettings.ui.hoverDelay))) {
       state.hoverDelay = Math.min(3, Math.max(0.1, Number(savedSettings.ui.hoverDelay)));
@@ -17570,7 +18400,7 @@ async function init() {
       backupNow: () => createBackupNow(),
       clearCache: () => clearCacheNow(),
       getCacheSize: () => sb.invoke('cache:size').catch(() => 0),
-      getLibraryCount: () => state.items.length,
+      getLibraryCount: () => (state.megaMode ? state.megaTotal : state.items.length),
       getCurrentItem: () => state.byPath.get(state.currentPath) || null,
       getFxPresets: () => [...FX_PRESETS.map((p) => ({ id: p.id, name: p.name, user: false })), ...fxUserPresets.map((p) => ({ id: p.id, name: p.name, user: true }))],
       getActiveFxPresetId: () => ($('fxPreset') ? $('fxPreset').value : ''),
@@ -17596,7 +18426,7 @@ async function init() {
       openPitchPop: () => togglePitchPop(true),
       getPerf: () => ({ ...state.perf }),
       setPerf: (patch) => updatePerfSetting(patch),
-      getSpectralStats: () => sb.invoke('spectral:stats').catch(() => ({ indexed: 0, total: state.items.length })),
+      getSpectralStats: () => sb.invoke('spectral:stats').catch(() => ({ indexed: 0, total: state.megaMode ? state.megaTotal : state.items.length })),
       isSpectralIndexing: () => !!(studioSpectralCtl && studioSpectralCtl.isIndexing && studioSpectralCtl.isIndexing())
     },
     toast
@@ -17616,19 +18446,6 @@ async function init() {
   if (studioIconCtl && studioAppearCtl) {
     studioAppearCtl.syncFromIconColor(studioIconCtl.getParts().color);
   }
-  const hydratePathsFromDb = async (paths) => {
-    const need = (paths || []).filter((p) => p && !state.byPath.has(p));
-    if (!need.length) return;
-    const res = await sb.invoke('library:get-by-paths', need).catch(() => null);
-    const rows = (res && res.ok && Array.isArray(res.items)) ? res.items : [];
-    for (const rawStr of rows) {
-      try {
-        const raw = typeof rawStr === 'string' ? JSON.parse(rawStr) : rawStr;
-        const it = hydrateRawItem(raw);
-        if (it && !state.byPath.has(it.path)) state.byPath.set(it.path, it);
-      } catch { /* ignore */ }
-    }
-  };
   const startDragOutPaths = async (paths, e) => {
     if (e) e.preventDefault();
     const clean = (paths || []).filter(Boolean);
@@ -17925,25 +18742,47 @@ async function init() {
     });
   }
 
-  // 2.1.8 AI 面板简化交互：3 档模式 + 参考音轨胶囊 + 听感微调胶囊 + 拖入音频
+  // 2.1.8 / 3.2.0 AI 面板模式同步（顶部双引擎切换卡 + 仅云端显示标准/深度细分 + 离线自动藏模型栏）
   const aiModeSeg = $('aiModeSeg');
-  if (aiModeSeg) {
+  const aiEngineSwitch = $('aiEngineSwitch');
+  const aiModelBar = $('aiModelBar');
+  let lastCloudMode = 'smart';
+  if (aiModeSeg || aiEngineSwitch) {
     const syncAiMode = (mode) => {
+      const isOff = mode === 'offline';
+      if (!isOff) lastCloudMode = mode === 'deep' ? 'deep' : 'smart';
       const deepEl = $('aiDeep'), offEl = $('aiOffline'), keepEl = $('aiKeepLocal');
       if (deepEl) deepEl.checked = mode === 'deep';
-      if (offEl) offEl.checked = mode === 'offline';
-      state.ai.offline = mode === 'offline';
+      if (offEl) offEl.checked = isOff;
+      state.ai.offline = isOff;
       if (keepEl) keepEl.checked = false;
       state.ai.keepLocal = false;
-      for (const b of aiModeSeg.querySelectorAll('.seg-btn')) b.classList.toggle('active', b.dataset.aimode === mode);
+      if (aiModeSeg) {
+        aiModeSeg.classList.toggle('hidden', isOff);
+        for (const b of aiModeSeg.querySelectorAll('.seg-btn')) b.classList.toggle('active', b.dataset.aimode === (isOff ? lastCloudMode : mode));
+      }
+      if (aiEngineSwitch) {
+        const eng = isOff ? 'offline' : 'cloud';
+        for (const b of aiEngineSwitch.querySelectorAll('.ai-eng-btn')) b.classList.toggle('active', b.dataset.aiEng === eng);
+      }
+      if (aiModelBar) aiModelBar.classList.toggle('hidden', isOff);
       scheduleSave();
     };
     syncAiMode(state.ai.offline ? 'offline' : 'smart');
-    aiModeSeg.addEventListener('click', (e) => {
-      const b = e.target.closest('.seg-btn[data-aimode]');
-      if (!b) return;
-      syncAiMode(b.dataset.aimode);
-    });
+    if (aiModeSeg) {
+      aiModeSeg.addEventListener('click', (e) => {
+        const b = e.target.closest('.seg-btn[data-aimode]');
+        if (!b) return;
+        syncAiMode(b.dataset.aimode);
+      });
+    }
+    if (aiEngineSwitch) {
+      aiEngineSwitch.addEventListener('click', (e) => {
+        const b = e.target.closest('.ai-eng-btn[data-ai-eng]');
+        if (!b) return;
+        syncAiMode(b.dataset.aiEng === 'offline' ? 'offline' : lastCloudMode);
+      });
+    }
   }
   const btnRefClear = $('aiRefClear');
   if (btnRefClear) btnRefClear.addEventListener('click', () => clearAiRefTrack());
@@ -18212,6 +19051,19 @@ async function init() {
           label: '新建子分类…',
           run: () => { revealCategory(id); beginCategoryInput('create', null, '', id); }
         });
+        if (!pinned && typeof syncCategoryFolder === 'function') {
+          const boundDir = resolveCategoryDir(id);
+          const watched = isCategoryWatched(id);
+          actions.push({ sep: true });
+          actions.push({
+            label: boundDir ? '↻ 同步文件夹新增文件' : '绑定磁盘文件夹并同步…',
+            run: () => void syncCategoryFolder(id, { pickIfUnbound: !boundDir })
+          });
+          actions.push({
+            label: watched ? '✓ 实时监控新增文件（点击关闭）' : '◉ 开启实时监控新增文件',
+            run: () => void toggleCategoryWatch(id)
+          });
+        }
         actions.push({ sep: true });
         if (pinned) actions.push({ label: '内置分类，不能删除', muted: true });
         else actions.push({ label: '删除分类（连同音频）…', danger: true, run: () => deleteCategory(id) });
@@ -18856,6 +19708,70 @@ function vstStatus(text, kind = '') {
   el.className = 'ai-status' + (kind ? ' ' + kind : '');
 }
 
+const VST_NAMES_CACHE_KEY = 'sbVstNamesCacheV1';
+const VST_FAV_KEY = 'sbVstFavsV1';
+function loadVstNamesCache() {
+  try { return JSON.parse(localStorage.getItem(VST_NAMES_CACHE_KEY) || '{}') || {}; } catch { return {}; }
+}
+function saveVstNamesCache(map) {
+  try { localStorage.setItem(VST_NAMES_CACHE_KEY, JSON.stringify(map || {})); } catch { /* ignore */ }
+}
+function loadVstFavs() {
+  try { return JSON.parse(localStorage.getItem(VST_FAV_KEY) || '[]') || []; } catch { return []; }
+}
+function saveVstFavs(arr) {
+  try { localStorage.setItem(VST_FAV_KEY, JSON.stringify(arr || [])); } catch { /* ignore */ }
+}
+
+function renderVstFavChips() {
+  const box = document.getElementById('vstFavBar');
+  if (!box) return;
+  const favs = loadVstFavs();
+  box.textContent = '';
+  if (!favs.length) {
+    box.classList.add('hidden');
+    return;
+  }
+  box.classList.remove('hidden');
+  for (const f of favs) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn small ghost';
+    b.textContent = '★ ' + (f.name || baseName(f.plugin));
+    b.title = `${f.plugin}${f.name ? ' → ' + f.name : ''}`;
+    b.addEventListener('click', () => {
+      const idx = vst.plugins.findIndex((p) => p.path === f.plugin);
+      const sel = document.getElementById('vstPlugin');
+      if (idx >= 0 && sel) { sel.value = String(idx); vstPick(String(idx)); }
+      else vst.plugin = f.plugin;
+      vst.name = f.name || null;
+      const inp = document.getElementById('vstNameText');
+      if (inp) inp.value = vst.name || '';
+      void vstLoadParams();
+    });
+    box.appendChild(b);
+  }
+}
+
+function renderVstSubOptions(filterText = '') {
+  const sel = document.getElementById('vstName');
+  if (!sel) return;
+  const q = String(filterText || '').trim().toLowerCase();
+  const list = q ? vst.names.filter((n) => n.toLowerCase().includes(q)) : vst.names;
+  if (!list.length) {
+    sel.innerHTML = vst.names.length
+      ? '<option value="">（无匹配子插件）</option>'
+      : '<option value="">（点「列子插件」或直接手填）</option>';
+    return;
+  }
+  sel.innerHTML = list.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
+  if (vst.name && list.includes(vst.name)) sel.value = vst.name;
+  else {
+    vst.name = list[0];
+    sel.value = vst.name;
+  }
+}
+
 function ensureVstDom() {
   if (document.getElementById('vstPanel')) return;
   const scrim = document.createElement('div');
@@ -18871,8 +19787,9 @@ function ensureVstDom() {
       <button class="icon-btn" id="vstClose" title="关闭">✕</button>
     </div>
     <div class="settings-body">
-      <p class="setting-desc small">用一个 VST3 效果器处理当前选中的音频：先在下面挑插件，读到参数后调好，再点「渲染试听」。渲染结果会作为这条素材的播放/拖出版本（缓存里，不动原文件）。</p>
+      <p class="setting-desc small">调用本机标准 VST3 效果器（兼容 Waves 15 WaveShell 壳插件）处理当前选中音频。渲染结果只绑定当前单条素材，绝不改动原文件。</p>
       <div class="ai-status" id="vstStatus">还没扫描插件</div>
+      <div class="setting-row wrap hidden" id="vstFavBar" style="gap:6px; margin-top:8px"></div>
       <div class="setting-row spread" style="gap:8px; margin-top:10px">
         <select id="vstPlugin" class="vst-select"><option value="">（先点扫描）</option></select>
         <button class="btn" id="vstScan">扫描</button>
@@ -18882,15 +19799,16 @@ function ensureVstDom() {
         <button class="btn" id="vstParams">读参数</button>
       </div>
       <div class="setting-row spread" style="gap:8px; margin-top:8px">
-        <input id="vstNameText" class="vst-text" placeholder="子插件名字（壳插件用，可手填）">
-        <button class="btn" id="vstNames">列子插件</button>
+        <input id="vstNameText" class="vst-text" placeholder="搜索/手填子插件（如 Waves CLA-76 / H-Delay）">
+        <button class="btn" id="vstNames" title="列举壳插件内的全部子插件并缓存到本地">列子插件</button>
+        <button class="btn ghost" id="vstFavBtn" title="收藏 / 取消收藏当前 VST3 插件">★</button>
       </div>
       <div id="vstParamBox" class="vst-params"></div>
       <div class="setting-row wrap" style="gap:8px; margin-top:12px">
         <button class="btn primary" id="vstRender">渲染试听</button>
         <button class="btn" id="vstRestore">还原原始</button>
       </div>
-      <p class="setting-desc small" id="vstNote">纯乐器/采样器插件不接受音频输入，这里的流程只适用于效果器。</p>
+      <p class="setting-desc small" id="vstNote">提示：Pro Tools 专有 AAX 插件受宿主限制无法跨软件加载；Waves 15 请确保安装了 VST3 版本，首次点「列子插件」后会自动缓存秒开。</p>
     </div>`;
   document.body.appendChild(scrim);
   document.body.appendChild(panel);
@@ -18901,12 +19819,25 @@ function ensureVstDom() {
   document.getElementById('vstPlugin').addEventListener('change', (e) => vstPick(e.target.value));
   document.getElementById('vstName').addEventListener('change', (e) => { vst.name = e.target.value || null; });
   document.getElementById('vstParams').addEventListener('click', () => vstLoadParams());
-  document.getElementById('vstNames').addEventListener('click', () => vstListNames());
+  document.getElementById('vstNames').addEventListener('click', () => vstListNames(true));
+  document.getElementById('vstFavBtn').addEventListener('click', () => {
+    if (!vst.plugin) { toast('先选一个 VST3 插件再收藏'); return; }
+    const favs = loadVstFavs();
+    const keyMatch = (x) => x.plugin === vst.plugin && (x.name || '') === (vst.name || '');
+    const exists = favs.some(keyMatch);
+    const next = exists ? favs.filter((x) => !keyMatch(x)) : [{ plugin: vst.plugin, name: vst.name || '' }, ...favs].slice(0, 16);
+    saveVstFavs(next);
+    renderVstFavChips();
+    toast(exists ? '已取消收藏该插件' : `已收藏插件：${vst.name || baseName(vst.plugin)}`);
+  });
   document.getElementById('vstNameText').addEventListener('input', (e) => {
-    vst.name = e.target.value.trim() || null;
+    const val = e.target.value.trim();
+    if (vst.names && vst.names.length) renderVstSubOptions(val);
+    else vst.name = val || null;
   });
   document.getElementById('vstRender').addEventListener('click', () => vstRenderNow());
   document.getElementById('vstRestore').addEventListener('click', () => vstRestore());
+  renderVstFavChips();
 }
 
 function openVstPanel() {
@@ -18916,6 +19847,7 @@ function openVstPanel() {
   vst.open = true;
   document.getElementById('vstPanel').classList.remove('hidden');
   document.getElementById('vstScrim').classList.remove('hidden');
+  renderVstFavChips();
   if (!vst.plugins.length) vstScan();
 }
 
@@ -18961,20 +19893,33 @@ async function vstPick(value) {
   const nameRow = document.getElementById('vstNameRow');
   if (!vst.plugin) { nameRow.style.display = 'none'; return; }
 
-  // 壳插件要额外选子插件，但列举很可能慢（Waves 有几百个），
-  // 所以不在选中时自动发，而是点「列子插件」才发；也可以直接手填名字。
   nameRow.style.display = 'flex';
+  document.getElementById('vstNameText').value = '';
+  // 3.2.0 命中本地 WaveShell 子插件缓存时立刻秒出列表，免重复耗时扫描
+  const cache = loadVstNamesCache();
+  if (Array.isArray(cache[vst.plugin]) && cache[vst.plugin].length) {
+    vst.names = cache[vst.plugin];
+    renderVstSubOptions('');
+    vstStatus(`已从本地缓存秒载入 ${vst.names.length} 个子插件，可在下方直接搜索`);
+    return;
+  }
   vst.name = null;
   document.getElementById('vstName').innerHTML = '<option value="">（点「列子插件」或直接手填）</option>';
-  document.getElementById('vstNameText').value = '';
-  vstStatus('插件就绪：普通插件直接点「读参数」；壳插件（比如 Waves）先列子插件或手填名字');
+  vstStatus('插件就绪：普通插件直接点「读参数」；壳插件（比如 Waves 15）点「列子插件」自动缓存');
 }
 
-async function vstListNames() {
+async function vstListNames(forceRefresh = false) {
   if (!vst.plugin) { vstStatus('先选插件', 'err'); return; }
+  const cache = loadVstNamesCache();
+  if (!forceRefresh && Array.isArray(cache[vst.plugin]) && cache[vst.plugin].length) {
+    vst.names = cache[vst.plugin];
+    renderVstSubOptions(document.getElementById('vstNameText').value);
+    vstStatus(`壳插件：已载入缓存的 ${vst.names.length} 个子插件`);
+    return;
+  }
   const btn = document.getElementById('vstNames');
   btn.disabled = true;
-  vstStatus('正在列举子插件…（壳插件可能要十几秒）', 'busy');
+  vstStatus('正在列举子插件…（Waves 等壳插件首次可能需十几秒，完成后会自动缓存）', 'busy');
   const res = await sb.invoke('vst:names', { plugin: vst.plugin });
   btn.disabled = false;
   if (!res || !res.ok) {
@@ -18983,12 +19928,11 @@ async function vstListNames() {
   }
   const names = (res.names || []).filter(Boolean);
   if (!names.length) { vstStatus('这个插件没有子插件', 'err'); return; }
-  const sel = document.getElementById('vstName');
-  sel.innerHTML = names.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
+  cache[vst.plugin] = names;
+  saveVstNamesCache(cache);
   vst.names = names;
-  vst.name = names[0];
-  sel.value = vst.name;
-  vstStatus(`壳插件：${names.length} 个子插件，已选「${names[0]}」，可以点「读参数」了`);
+  renderVstSubOptions(document.getElementById('vstNameText').value);
+  vstStatus(`壳插件：已缓存 ${names.length} 个子插件，可直接搜索或点「读参数」`);
 }
 
 async function vstLoadParams() {
@@ -19646,14 +20590,22 @@ function getUcsCatOptions() {
     const lp = ucsLocalPair(e);
     if (!cats.has(key)) {
       const label = isEn() ? e.cat : (lp.cat && lp.cat !== e.cat ? `${lp.cat} (${e.cat})` : e.cat);
-      const searchStr = `${key} ${e.cat} ${e.catZh || ''} ${lp.cat || ''} ${e.id || ''}`.toLowerCase();
-      cats.set(key, { key, label, searchStr });
-    } else if (e.id) {
-      const prev = cats.get(key);
-      if (prev.searchStr.length < 180) prev.searchStr += ' ' + String(e.id).toLowerCase();
+      const locList = [e.catZh, e.catTw, e.catJa, e.catKo, lp.cat].filter(Boolean).map((x) => String(x).toLowerCase());
+      cats.set(key, {
+        key,
+        keyLo: key.toLowerCase(),
+        words: key.toLowerCase().split(/\s+/).filter(Boolean),
+        label,
+        locList: [...new Set(locList)],
+        shorts: new Set()
+      });
     }
+    const sh = String(e.short || '').trim().toLowerCase();
+    if (sh && sh.length >= 3) cats.get(key).shorts.add(sh);
   }
-  ucsCatOptionsCache = [...cats.values()].sort((a, b) => a.key.localeCompare(b.key));
+  ucsCatOptionsCache = [...cats.values()]
+    .map((o) => ({ ...o, shorts: [...o.shorts] }))
+    .sort((a, b) => a.key.localeCompare(b.key));
   return ucsCatOptionsCache;
 }
 
@@ -20231,6 +21183,9 @@ async function updatePerfSetting(patch) {
       const curCh = state.byPath.get(state.currentPath);
       if (curCh) renderWaveChannelBar(curCh);
       if (studioWorkflowCtl?.refreshUcs) studioWorkflowCtl.refreshUcs();
+      if (window.__sb?.syncSmartBtn) window.__sb.syncSmartBtn();
+      if (window.__sb?.syncScopeBtn) window.__sb.syncScopeBtn();
+      refreshFolderSyncUI();
       if (studioWorkflowCtl?.refreshSmarts) studioWorkflowCtl.refreshSmarts();
       if (typeof xySyncCorners === 'function') xySyncCorners();
       if (typeof xySyncPresetUI === 'function') xySyncPresetUI();
@@ -20350,11 +21305,8 @@ async function updatePerfSetting(patch) {
     for (const [key, id] of Object.entries(secIdFor)) {
       const sec = $(id);
       if (!sec) continue;
-      let folded = !!foldMap[key];
-      if (key === 'smart' && foldMap[key] === undefined && window.innerHeight < 740) {
-        const list = $('smartColList');
-        if (!list || !list.querySelector('.side-item')) folded = true;
-      }
+      // 3.2.0 「资料库」与「智能集合」默认折叠（上方已常驻「全部音频」），把空间优先让给「分类」；用户展开后记住偏好
+      let folded = foldMap[key] !== undefined ? !!foldMap[key] : (key === 'lib' || key === 'smart');
       sec.classList.toggle('folded', folded);
       if (!folded && hMap[id] && Number.isFinite(hMap[id])) {
         sec.style.flexBasis = Math.round(hMap[id]) + 'px';
@@ -20409,6 +21361,32 @@ async function updatePerfSetting(patch) {
     });
   }
 
+  // 3.1.0 离线多语言智能搜索模式切换（默认智能跨语言扩词 / 点击切严格字面）
+  try {
+    const savedSmart = localStorage.getItem('sbSearchSmartV1');
+    state.searchSmart = savedSmart !== '0';
+  } catch { state.searchSmart = true; }
+  const btnSmart = $('btnSearchSmart');
+  const syncSmartBtn = () => {
+    if (!btnSmart) return;
+    const on = state.searchSmart !== false;
+    btnSmart.classList.toggle('on', on);
+    btnSmart.textContent = on ? tr('⚡ 离线语义') : tr('精确');
+    btnSmart.title = on
+      ? tr('离线多语语义搜索（免 API / 不联网）：中文搜英文素材、支持 -排除词与双引号精确匹配；点击切换为严格字面搜索')
+      : tr('当前为严格字面匹配；点击开启离线多语语义检索');
+  };
+  syncSmartBtn();
+  if (btnSmart) {
+    btnSmart.addEventListener('click', () => {
+      state.searchSmart = state.searchSmart === false;
+      try { localStorage.setItem('sbSearchSmartV1', state.searchSmart ? '1' : '0'); } catch { /* ignore */ }
+      syncSmartBtn();
+      computeView();
+      scheduleRender();
+    });
+  }
+
   // 2.8.0 搜索范围切换（默认全库 / 一键切当前分类）
   const btnScope = $('btnSearchScope');
   const syncScopeBtn = () => {
@@ -20446,11 +21424,25 @@ async function updatePerfSetting(patch) {
     const all = ucsCatOptionsCache.length ? ucsCatOptionsCache : getUcsCatOptions();
     const s = String(q || '').trim().toLowerCase();
     const cur = String(state.advFilter.ucsCat || '').toUpperCase();
-    const list = [{ key: '', label: tr('全部大类'), searchStr: '' }];
-    for (const o of all) {
-      if (!s || o.key.toLowerCase().startsWith(s) || o.searchStr.includes(s)) list.push(o);
+    const list = [{ key: '', label: tr('全部大类') }];
+    if (!s) {
+      for (const o of all) list.push(o);
+    } else {
+      const scored = [];
+      for (const o of all) {
+        let sc = 0;
+        if (o.keyLo === s || o.locList.includes(s)) sc = 100;
+        else if (o.keyLo.startsWith(s) || o.locList.some((x) => x.startsWith(s))) sc = 85;
+        else if (o.words.some((w) => w.startsWith(s)) || o.shorts.some((sh) => sh.startsWith(s))) sc = 72;
+        else if (o.locList.some((x) => x.includes(s))) sc = 58;
+        else if (s.length >= 2 && o.keyLo.includes(s)) sc = 42;
+        if (sc > 0) scored.push({ o, sc });
+      }
+      scored.sort((a, b) => (b.sc - a.sc) || a.o.key.localeCompare(b.o.key));
+      for (const x of scored) list.push(x.o);
     }
     ucsFiltered = list.slice(0, 80);
+    if (s && ucsFiltered.length > 1 && ucsHot === 0) ucsHot = 1;
     ucsHot = Math.min(ucsHot, Math.max(0, ucsFiltered.length - 1));
     ucsMenu.innerHTML = '';
     ucsFiltered.forEach((o, idx) => {
@@ -20507,13 +21499,247 @@ async function updatePerfSetting(patch) {
   if (window.__sb) {
     Object.assign(window.__sb, {
       syncScopeBtn,
+      syncSmartBtn,
       reindexOfflineUcsAll,
       ensureItemUcsTags,
       isAiGeneratedItem,
       deleteAiGeneratedItems,
-      relinkFromRoot
+      relinkFromRoot,
+      syncCategoryFolder,
+      toggleCategoryWatch,
+      syncAllBoundFolders,
+      resolveCategoryDir,
+      isCategoryWatched
     });
   }
+})();
+
+// ===========================================================================
+// 3.1.0 文件夹增量同步与按需实时监控（零句柄常驻默认模式 + 单目录可选 Watch）
+// ===========================================================================
+const FOLDER_SYNC_KEY = 'sbWatchedFoldersV1';
+const AUTO_SYNC_START_KEY = 'sbAutoSyncStartV1';
+let folderSyncMap = {};
+try {
+  const parsed = JSON.parse(localStorage.getItem(FOLDER_SYNC_KEY) || '{}');
+  if (parsed && typeof parsed === 'object') folderSyncMap = parsed;
+} catch { folderSyncMap = {}; }
+
+function saveFolderSyncMap() {
+  try { localStorage.setItem(FOLDER_SYNC_KEY, JSON.stringify(folderSyncMap)); } catch { /* ignore */ }
+  refreshFolderSyncUI();
+}
+
+function isCategoryWatched(catId) {
+  return !!(catId && folderSyncMap[catId] && folderSyncMap[catId].watch);
+}
+
+function resolveCategoryDir(catId) {
+  if (!catId) return '';
+  if (folderSyncMap[catId] && folderSyncMap[catId].rootDir) return folderSyncMap[catId].rootDir;
+  const subIds = new Set(categorySubtreeIds(catId));
+  const dirs = [];
+  for (const it of state.items) {
+    if (it.categoryId && subIds.has(it.categoryId) && it.dir) dirs.push(it.dir);
+    if (dirs.length >= 256) break;
+  }
+  if (!dirs.length) return '';
+  const splitParts = dirs.map((d) => String(d).replace(/[\\/]+$/, '').split(/[\\/]/));
+  let common = splitParts[0];
+  for (let i = 1; i < splitParts.length; i++) {
+    const cur = splitParts[i];
+    let k = 0;
+    while (k < common.length && k < cur.length && common[k].toLowerCase() === cur[k].toLowerCase()) k++;
+    common = common.slice(0, k);
+    if (!common.length) break;
+  }
+  if (!common.length) return '';
+  const sep = dirs[0].includes('\\') ? '\\' : '/';
+  let joined = common.join(sep);
+  if (/^[a-zA-Z]:$/.test(joined)) joined += sep;
+  return joined;
+}
+
+function ensureChildCategoryByRel(rootCatId, relDir) {
+  let parentId = rootCatId;
+  const segs = String(relDir || '').split(/[\\/]+/).filter(Boolean);
+  for (const seg of segs) {
+    const existing = state.categories.find((c) => (c.parentId || null) === (parentId || null) && c.name.toLowerCase() === seg.toLowerCase());
+    if (existing) {
+      parentId = existing.id;
+    } else {
+      const created = createCategory(seg, null, parentId);
+      if (created && created.id) parentId = created.id;
+    }
+  }
+  return parentId;
+}
+
+async function ingestSyncedFiles(catId, files, { silent = false } = {}) {
+  const addedItems = [];
+  for (const f of (files || [])) {
+    if (!f || !f.path || state.byPath.has(f.path)) continue;
+    const targetCat = f.relDir ? ensureChildCategoryByRel(catId, f.relDir) : catId;
+    const it = makeItem({ path: f.path, name: f.name, size: f.size || 0, mtimeMs: f.mtimeMs || 0, categoryId: targetCat });
+    state.items.push(it);
+    state.byPath.set(it.path, it);
+    addedItems.push(it);
+  }
+  if (!addedItems.length) return 0;
+  computeView();
+  renderSidebar();
+  scheduleRender();
+  scheduleStats();
+  scheduleSave();
+
+  // 后台快速补读新增音频的时长/采样率/位深/声道元数据
+  const probePaths = addedItems.map((x) => x.path);
+  sb.invoke('audio:probe-batch', probePaths).then((res) => {
+    const rows = Array.isArray(res) ? res : [];
+    let changed = false;
+    for (let idx = 0; idx < rows.length; idx++) {
+      const r = rows[idx];
+      const it = addedItems[idx];
+      if (!it || !r || !r.ok) continue;
+      it.meta = {
+        format: r.format,
+        codec: r.codec,
+        duration: r.duration,
+        sampleRate: r.sampleRate,
+        bitDepth: r.bitDepth,
+        channels: r.channels,
+        bitrate: r.bitrate,
+        tags: r.tags || null,
+        tagGroups: r.tagGroups || null,
+        hasPicture: !!r.hasPicture
+      };
+      it.analysis = 'ready';
+      rebuildHaystack(it);
+      changed = true;
+    }
+    if (changed) { computeView(); scheduleRender(); scheduleStats(); scheduleSave(); }
+  }).catch(() => {});
+
+  if (!silent) toast(`已同步新增 ${addedItems.length} 条音频`);
+  return addedItems.length;
+}
+
+async function syncCategoryFolder(catId, { pickIfUnbound = false, silent = false } = {}) {
+  let rootDir = resolveCategoryDir(catId);
+  if (!rootDir && pickIfUnbound) {
+    const picked = await sb.invoke('dialog:pick-folder').catch(() => null);
+    if (!picked) return { ok: false, canceled: true };
+    rootDir = typeof picked === 'string' ? picked : (picked.path || picked[0] || '');
+  }
+  if (!rootDir) {
+    if (!silent) toast('该分类未关联磁盘文件夹');
+    return { ok: false, error: 'unbound' };
+  }
+  if (!folderSyncMap[catId]) folderSyncMap[catId] = { rootDir, watch: false };
+  else folderSyncMap[catId].rootDir = rootDir;
+  saveFolderSyncMap();
+
+  const subIds = new Set(categorySubtreeIds(catId));
+  const knownPaths = [];
+  for (const it of state.items) {
+    if (it.categoryId && subIds.has(it.categoryId)) knownPaths.push(it.path);
+  }
+  const res = await sb.invoke('folder:diff-scan', { rootDir, knownPaths }).catch(() => null);
+  if (!res || !res.ok) {
+    if (!silent) toast('目录暂不可访问（可能未挂载硬盘）');
+    return { ok: false, error: res?.error || 'scan-failed' };
+  }
+  const addedN = await ingestSyncedFiles(catId, res.added || [], { silent: true });
+  let missChanged = 0;
+  for (const mp of (res.missing || [])) {
+    const it = state.byPath.get(mp);
+    if (it && !it.missing) { it.missing = true; missChanged++; }
+  }
+  if (missChanged) { computeView(); renderSidebar(); scheduleRender(); scheduleSave(); }
+  if (!silent) {
+    if (addedN || missChanged) toast(`文件夹同步完成：新增 ${addedN} 条${missChanged ? `，标记缺失 ${missChanged} 条` : ''}`);
+    else toast('文件夹已是最新，无新增音频');
+  }
+  return { ok: true, added: addedN, missing: missChanged, rootDir };
+}
+
+async function toggleCategoryWatch(catId) {
+  if (!catId || !categoryById(catId)) return { ok: false, error: 'invalid-category' };
+  const prev = !!(folderSyncMap[catId] && folderSyncMap[catId].watch);
+  let rootDir = resolveCategoryDir(catId);
+  if (!rootDir && !prev) {
+    const picked = await sb.invoke('dialog:pick-folder').catch(() => null);
+    rootDir = typeof picked === 'string' ? picked : (picked && (picked.path || picked[0]) || '');
+  }
+  if (!rootDir) { toast('请先指定该分类对应的磁盘目录'); return { ok: false }; }
+  const next = !prev;
+  const r = await sb.invoke('folder:watch-set', { rootDir, categoryId: catId, enabled: next }).catch(() => null);
+  if (!r || !r.ok) { toast('无法开启目录实时监控：' + (r?.error || '目录不可用')); return { ok: false }; }
+  folderSyncMap[catId] = { rootDir, watch: next };
+  saveFolderSyncMap();
+  renderCategories();
+  toast(next ? `已开启实时监控：${baseName(rootDir)}（新增音频约 2 秒自动入库）` : `已关闭实时监控：${baseName(rootDir)}`);
+  if (next) void syncCategoryFolder(catId, { silent: true });
+  return { ok: true, watching: next, rootDir };
+}
+
+async function syncAllBoundFolders({ silent = false } = {}) {
+  const ids = Object.keys(folderSyncMap).filter((id) => categoryById(id) && folderSyncMap[id]?.rootDir);
+  if (!ids.length) {
+    if (!silent) toast('暂无已绑定同步的分类目录（请在左侧分类右键开启）');
+    return { ok: true, totalAdded: 0, dirs: 0 };
+  }
+  let totalAdded = 0;
+  for (const id of ids) {
+    const r = await syncCategoryFolder(id, { silent: true });
+    if (r && r.ok) totalAdded += (r.added || 0);
+  }
+  if (!silent) toast(totalAdded ? `全部目录增量同步完成：新增 ${totalAdded} 条音频` : `已同步 ${ids.length} 个目录，全部为最新`);
+  return { ok: true, totalAdded, dirs: ids.length };
+}
+
+function refreshFolderSyncUI() {
+  const el = $('folderSyncStats');
+  if (!el) return;
+  const entries = Object.entries(folderSyncMap).filter(([id, v]) => categoryById(id) && v && v.rootDir);
+  const wCount = entries.filter(([, v]) => v.watch).length;
+  el.textContent = entries.length
+    ? tr(`已绑定 ${entries.length} 个目录 · 实时监控 ${wCount} 个`)
+    : tr('未开启目录监控（可在左侧分类右键开启）');
+}
+
+(function initFolderSync() {
+  const chk = $('chkAutoSyncStart');
+  const btn = $('btnSyncAllFolders');
+  let autoOn = false;
+  try { autoOn = localStorage.getItem(AUTO_SYNC_START_KEY) === '1'; } catch { autoOn = false; }
+  if (chk) {
+    chk.checked = autoOn;
+    chk.addEventListener('change', () => {
+      try { localStorage.setItem(AUTO_SYNC_START_KEY, chk.checked ? '1' : '0'); } catch { /* ignore */ }
+    });
+  }
+  if (btn) btn.addEventListener('click', () => void syncAllBoundFolders());
+  refreshFolderSyncUI();
+
+  // 订阅主进程防抖推送的实时新增文件
+  sb.on('folder:watch-event', (ev) => {
+    if (!ev || ev.kind !== 'add' || !ev.file || !ev.categoryId) return;
+    if (!categoryById(ev.categoryId)) return;
+    void ingestSyncedFiles(ev.categoryId, [ev.file], { silent: false });
+  });
+
+  // 启动 4 秒后恢复已开启的实时监控，并在勾选「启动自动同步」时执行一次无感增量扫描
+  setTimeout(() => {
+    for (const [catId, rec] of Object.entries(folderSyncMap)) {
+      if (!rec || !rec.rootDir || !categoryById(catId)) continue;
+      if (rec.watch) {
+        sb.invoke('folder:watch-set', { rootDir: rec.rootDir, categoryId: catId, enabled: true }).catch(() => {});
+      }
+    }
+    refreshFolderSyncUI();
+    if (autoOn) void syncAllBoundFolders({ silent: true });
+  }, 4000);
 })();
 
 function isAiGeneratedItem(it) {

@@ -12,7 +12,7 @@
 > Bring scattered audio libraries from any drive into one fast workspace—search in milliseconds, audition & shape non-destructively, organize by UCS, and drag straight onto your DAW timeline.
 > **Zero-copy import. Zero modification to original files.** SoundBin always protects your master library.
 
-[![Version](https://img.shields.io/badge/version-3.0.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.2.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#installation--quick-start)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#ucs-v821-organizer--safe-export)
@@ -23,7 +23,6 @@
 
 ## Table of Contents
 
-- [Screenshots](#screenshots)
 - [Why SoundBin?](#why-soundbin)
 - [1. Library Engine, Streaming Import & Low-Spec Protection](#1-library-engine-streaming-import--low-spec-protection)
 - [2. Instant Search, Compound Filters, Spectral Match & AI](#2-instant-search-compound-filters-spectral-match--ai)
@@ -38,31 +37,18 @@
 - [Running from Source & Project Structure](#running-from-source--project-structure)
 - [FAQ](#faq)
 - [License & Third-Party Notices](#license--third-party-notices)
+- [Screenshots](#screenshots)
 
 ---
 
 ## Screenshots
 
-<table>
-  <tr>
-    <td align="center"><b>Library &amp; UCS Filter</b></td>
-    <td align="center"><b>XY Control</b></td>
-  </tr>
-  <tr>
-    <td><img src="assets/screenshots/01-library.png" alt="SoundBin 3.0 library with UCS filter"></td>
-    <td><img src="assets/screenshots/02-xy-control.png" alt="SoundBin 3.0 XY Control reverb shaping"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>5-Track Multi-Compare</b></td>
-    <td align="center"><b>AI Studio</b></td>
-  </tr>
-  <tr>
-    <td><img src="assets/screenshots/03-multi-compare.png" alt="SoundBin 3.0 five-track multi-compare"></td>
-    <td><img src="assets/screenshots/04-ai-studio.png" alt="SoundBin 3.0 AI Studio"></td>
-  </tr>
-</table>
-
----
+| Library & UCS | Multi-Compare |
+| --- | --- |
+| ![ Library & UCS ](assets/screenshots/01-library.png) | ![ Multi-Compare ](assets/screenshots/02-multi-compare.png) |
+| UCS Smart Organize | AI Studio |
+| --- | --- |
+| ![ UCS Smart Organize ](assets/screenshots/03-ucs-organize.png) | ![ AI Studio ](assets/screenshots/04-ai-studio.png) |
 
 ## Why SoundBin?
 
@@ -74,7 +60,7 @@
 
 ## 1. Library Engine, Streaming Import & Low-Spec Protection
 
-- **Multi-TB SQLite WAL + FTS5 Virtual-Paging Engine**: Built for professional multi-TB / 250,000+ asset libraries with chunked streaming load (bypassing the 512 MB V8 JSON limit), automatic SQLite virtual paging (`≥ 150k` items), 256-bucket sharded 2 ms waveform peak cache, Top-K streaming spectral search, and backpressure directory scanning.
+- **Multi-TB (6–8 TB / Million-Row) Streaming SQLite WAL + FTS5 Engine**: Built for massive SFX libraries with chunked streaming load, direct-to-SQLite ingest & automatic virtual paging (`≥ 50k` items), 128 MB cache / 512 MB mmap / composite covering indexes, two-phase ultra-fast import, live folder incremental sync & optional real-time folder watch, and 256-bucket 2 ms waveform peak cache.
 - **Sidebar-Docked Floating Orb & Quick Toolbox**:
   - Docks right next to the **Categories** sidebar edge by default (freely draggable with saved position).
   - Pulses 3 times with an auto-popping progress tip when import begins, showing a live circular progress ring, scan-stage pause, and **crash/interrupted-exit auto-recovery** (amber `!` badge to resume remaining files with one click).
@@ -89,15 +75,14 @@
 ## 2. Instant Search, Compound Filters, Spectral Match & AI
 
 - **Compound Technical Filter Bar**: Filter in milliseconds by duration range, channel count, sample rate, bit depth, file format, star rating, and UCS top category. Filters sync seamlessly with Smart Collections and AI Search (which also parses natural-language tech constraints).
-- **36-Dim Offline FFT Spectral Similarity (`Ctrl+Shift+F`)**: Silently extracts 36-dim log-band energy, centroid, rolloff, zero-crossing rate, and transient attack features into SQLite. Purely local, millisecond cosine-similarity search finds sonically matching assets even when filenames are messy.
-- **Multilingual AI Semantic Search (`Ctrl+K`)**:
-  - Connects to **DeepSeek / OpenAI / Ollama / any OpenAI-compatible endpoint** with multi-profile switching and OS `safeStorage` key encryption.
-  - **Three Modes**: `Smart` (LLM parses scene, acoustics, negations in all 5 languages, routes to the right libraries, and ranks with UCS + FFT features), `Deep` (broad re-ranking for obscure filenames), and `Offline` (100% local, zero network requests).
-  - **Zero-Typing "✦ AI Find Similar / Variants"**: Right-click any sound to attach it as a reference capsule and click one-tap acoustic tweak chips (*Deeper, Brighter, Punchier, Subtler, More Space, Drier, Shorter, Longer*).
-  - **Image-to-SFX Search**: Drop a film still or reference photo to let a vision model infer matching sounds and search your library.
+- **36-Dim Offline FFT Spectral Similarity & Dual-Seed Blend (`Ctrl+Shift+F`)**: Silently extracts 36-dim acoustic features into SQLite for millisecond offline cosine matching—plus **Dual-Seed Acoustic Blending** (mix two reference sounds with a weighted slider to find in-between textures).
+- **Prominent Offline Multilingual Search & BYO Cloud AI (`Ctrl+K`)**:
+  - **1-Click Offline Multilingual Search (`⚡ Offline Semantic`)**: Built-in cross-lingual CN/EN/JA/KO acoustic dictionary + `-exclude` negation works 100% locally with zero API key.
+  - **Open Cloud AI Endpoints**: Connects to **any OpenAI-compatible API** (DeepSeek, OpenAI, Claude gateways, local Ollama, etc.) with multi-profile switching, OS DPAPI/Keychain encrypted key vault, and automatic OS system-proxy fallback (`net.fetch`).
+  - **Zero-Typing "✦ AI Find Similar / Variants"** & **Image-to-SFX Search**.
 - **AI SFX Generation (`AI Tools → Generate`)**:
-  - **Local · SoundBox (Free & Offline)**: Bridges to local [Mirli / SoundBox](https://github.com/HamSanders/soundbox) (`127.0.0.1:17494`) with automatic GPU/model detection.
-  - **Cloud · API**: Supports **Stability AI**, **ElevenLabs**, and custom OpenAI-compatible APIs (with automatic non-English prompt translation to English when UI is not in English).
+  - **Local · SoundBox (Free & Offline)**: Bridges to local [Mirli / SoundBox](https://github.com/HamSanders/soundbox) (`127.0.0.1:17494`) with automatic GPU/model detection and seamless SQLite mega-library ingest.
+  - **Cloud · API**: Supports **Stability AI**, **ElevenLabs**, and custom OpenAI-compatible APIs (with automatic non-English prompt translation and OS proxy fallback).
 
 ---
 
@@ -114,12 +99,13 @@
 - **Multi-Channel (Quad / 5.1 / 7.1) Single-Channel Solo & Lossless Split**:
   - Multi-channel WAVs render per-channel lanes using `dwChannelMask` (`L/R/C/LFE/Ls/Rs/Lb/Rb`) and reveal a dedicated channel bar.
   - **Click** any channel pill to solo it centered in stereo (highlighting its lane); **drag** any pill straight into your DAW as a lossless mono WAV; or use **Drag All Split** / **Export Split…** to extract every channel losslessly.
-- **7-Stage FX Rack, Free-Floating XY Control, VST3 & 13-Key Sampler**:
-  - Built-in 7-stage real-time DSP chain (HPF, LPF, Mid EQ, Compressor, Convolution Reverb, Feedback Delay, Soft-Clip Saturation) with 5 studio presets + custom presets, remembered per item.
-  - **Free-Floating XY Control**: Drag anywhere in the window without blocking the waveform; 8 orthogonal axis mappings + 4 room scenes + custom presets.
-  - **64-bit VST3 Support**: Scans local `.vst3` effects (including Waves shells) and renders via an isolated Python/pedalboard sidecar so plugin crashes never take down SoundBin.
-  - **13-Key Sampler**: Pitch/fine-tune, loop, ADSR, filter, pan, playable on keyboard (`A W S E D F T G Y H U J K`) and bounceable as a new asset.
-  - **Live 20 Hz – 20 kHz Log Spectrum** overlay + **Peak-Hold OUT Meter**.
+- **11-Stage FX Rack, Per-Item XY Control, Non-PCM Trim, Format Conversion & VST3 WaveShell**:
+  - Built-in 11-module real-time DSP chain (HPF, LPF, Mid EQ, Compressor, Convolution Reverb, Feedback Delay, Soft-Clip Saturation, **Stereo Width M/S**, **Chorus/Mod**, **Sci-Fi RingMod**, **Bitcrusher/Lo-Fi** with lazy zero-idle oscillators) and **11 studio presets**, remembered independently per item with unified **`Edited`** badge sync & one-click `Reset All Edits`.
+  - **Single-Pass Unified Pre-Bake**: Combined trim + FX + fade + Varispeed renders in one fast pass (~12 ms) with idle pre-bake for instant DAW drag-out—plus seamless WebAudio trim fallback for MP3/FLAC/OGG/M4A and **one-click WAV/AIFF format & sample-rate conversion** (context menu, Inspector, and UCS Organizer export).
+  - **Free-Floating Per-Item XY Control**: Auto-closes when switching to another audio; stays cleanly above all right drawers; 11 orthogonal mappings + 4 room scenes + custom presets.
+  - **64-bit VST3 Support**: Scans local `.vst3` effects including **Waves WaveShell** with cached sub-plugin search filter & `★` favorites, rendered via isolated Python/pedalboard sidecar.
+  - **Hover Audition Takeover**: Hovering over another row seamlessly previews it even while a previous clip is playing.
+  - **13-Key Sampler**, **Live 20 Hz – 20 kHz Log Spectrum** overlay, and **Peak-Hold OUT Meter**.
 
 ---
 
@@ -147,7 +133,8 @@ Open via top-bar **UCS Organize** or `Ctrl+U`:
 
 ## 6. Interface, Themes & 5-Language i18n
 
-- **5 Languages, Live Restart-Free Switching**: Defaults to **English (`en-US`)** on fresh installs; switch anytime in `Settings → General → Interface Language` between **English / 简体中文 / 繁體中文 / 日本語 / 한국어**. User filenames, paths, custom libraries/categories, and notes remain 100% untouched.
+- **Full-Height Left Sidebar, Category Search & Anti-Misdrop Drag**: Full-height category tree with pinned **All Audio** at top, collapsible Libraries/Smart Collections, real-time category search & sort, and 3-zone anti-misdrop drag-and-drop (top/bottom 35% reorder, center 30% + 250 ms dwell to nest).
+- **5 Languages, Live Restart-Free Switching**: Defaults to **English (`en-US`)** on fresh installs; switch anytime in `Settings → General → Interface Language` between **English / 简体中文 / 繁體中文 / 日本語 / 한국어** with 100% localized UI & tooltips. User filenames, paths, custom libraries/categories, and notes remain 100% untouched.
 - **Studio Pro & Apple macOS Personalization**: **9 acoustic & Apple themes**—including **macOS Light** (Finder Vibrancy frosted sidebar, pure white list, Apple Blue `#007AFF` pills) and **macOS Dark** (Logic-inspired charcoal vibrancy & `#0A84FF` accents)—plus 7 accent colors, 5 background textures, Rack / Glass surfaces, 16 brand icons, and JSON preference import/export (auto-strips keys and library paths).
 
 ---
@@ -155,7 +142,7 @@ Open via top-bar **UCS Organize** or `Ctrl+U`:
 ## Installation & Quick Start
 
 ### Windows x64 Portable (Recommended)
-1. Download `SoundBin-3.0.0-Windows-x64.zip` from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
+1. Download `SoundBin-3.2.0-Windows-x64.zip` from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
 2. **Extract to a pure ASCII path** such as `D:\SoundBin` (non-ASCII characters in the executable path can cause Electron startup error `0xc0000005`).
 3. Double-click `SoundBin.exe`. No Node.js or external runtime installation is needed.
 
@@ -167,7 +154,7 @@ SoundBin for macOS is built cleanly via GitHub Actions with free open-source Ad-
   brew install --cask ./packaging/homebrew/soundbin.rb
   ```
 - **Option B — Direct Download (`.zip` / `.dmg` from Releases)**:
-  1. Download `SoundBin-3.0.0-macOS-arm64.zip` (M1/M2/M3/M4) or `SoundBin-3.0.0-macOS-x64.zip` (Intel) from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
+  1. Download `SoundBin-3.2.0-macOS-arm64.zip` (M1/M2/M3/M4) or `SoundBin-3.2.0-macOS-x64.zip` (Intel) from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
   2. Unzip and move `SoundBin.app` into `/Applications`.
   3. On first launch, clear the macOS Gatekeeper quarantine flag in Terminal (required once for unsigned open-source apps):
      ```bash

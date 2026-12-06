@@ -574,10 +574,17 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     });
     j.added += res.added || 0;
     j.skipped += res.skipped || 0;
-    if (Array.isArray(res.fresh) && res.fresh.length) {
-      for (const it of res.fresh) j.probeQueue.push(it);
-      j.probeTotal += res.fresh.length;
-      if (!j.paused) pumpProbe();
+    // 3.2.0 两段式极速入库：大库（>2万条或已切流式直写）限制前景探针队列上限 2000 条，
+    // 保证百万级文件瞬间进库可搜且渲染内存平稳，剩余元数据在滚动/点选时按需懒加载
+    const PROBE_QUEUE_CAP = 2000;
+    if (!res.streamedToDb && Array.isArray(res.fresh) && res.fresh.length) {
+      const room = Math.max(0, PROBE_QUEUE_CAP - j.probeQueue.length);
+      if (room > 0) {
+        const take = res.fresh.length <= room ? res.fresh : res.fresh.slice(0, room);
+        for (const it of take) j.probeQueue.push(it);
+        j.probeTotal += take.length;
+        if (!j.paused) pumpProbe();
+      }
     }
     scheduleViewFlush(wasEmpty && j.added > 0);
     scheduleDbCheckpoint(false);

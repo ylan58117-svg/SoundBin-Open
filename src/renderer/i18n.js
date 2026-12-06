@@ -15,9 +15,11 @@ import { EN_RULES_B } from '../locales/en-patterns-b.js';
 import { toZhTw } from '../locales/zh-tw.js';
 import { JA_A } from '../locales/ja-a.js';
 import { JA_B } from '../locales/ja-b.js';
+import { JA_C } from '../locales/ja-c.js';
 import { JA_PATTERNS } from '../locales/ja-patterns.js';
 import { KO_A } from '../locales/ko-a.js';
 import { KO_B } from '../locales/ko-b.js';
+import { KO_C } from '../locales/ko-c.js';
 import { KO_PATTERNS } from '../locales/ko-patterns.js';
 
 export const LANG_KEY = 'sbLangV1';
@@ -30,6 +32,7 @@ export const LANG_META = {
   'ko-KR': { label: '한국어', llmName: 'Korean' }
 };
 const ZH_RE = /[\u4e00-\u9fff]/;
+const NON_ZH_CJK_RE = /[\u3040-\u30ff\uac00-\ud7af]/;
 
 const EN_EXACT = Object.assign(
   Object.create(null),
@@ -37,8 +40,24 @@ const EN_EXACT = Object.assign(
   EN_HTML_ATTRS, EN_STUDIO, EN_STUDIO_B, EN_APP_A, EN_APP_B
 );
 const EN_RULES = [...EN_RULES_A, ...EN_RULES_B];
-const JA_EXACT = Object.assign(Object.create(null), JA_A, JA_B);
-const KO_EXACT = Object.assign(Object.create(null), KO_A, KO_B);
+const JA_EXACT = Object.assign(Object.create(null), JA_A, JA_B, JA_C);
+const KO_EXACT = Object.assign(Object.create(null), KO_A, KO_B, KO_C);
+const JA_VAL_SET = new Set(Object.values(JA_EXACT));
+const KO_VAL_SET = new Set(Object.values(KO_EXACT));
+
+/** 3.2.0 严格区分中文源键与日/韩已译文（防日语汉字被误认作新中文源键导致跨语串语） */
+function isLikelyZhSource(s) {
+  if (!s || !ZH_RE.test(s)) return false;
+  if (NON_ZH_CJK_RE.test(s)) return false;
+  const trimmed = s.trim();
+  if (currentLang === 'ja-JP' && JA_VAL_SET.has(trimmed)) return false;
+  if (currentLang === 'ko-KR' && KO_VAL_SET.has(trimmed)) return false;
+  if (currentLang === 'zh-TW' && toZhTw(trimmed) === trimmed && trimmed !== '') {
+    // 繁中模式下已转换的繁体串不再回写为简中源键
+    if (/[設檢離搜點選開關鎖讀寫檔資類刪還]/.test(trimmed)) return false;
+  }
+  return true;
+}
 
 // Selectors holding user-authored data (filenames, paths, notes, custom folder/category names)
 const USER_DATA_SKIP_SEL = [
@@ -141,8 +160,8 @@ function translateAttrs(el) {
   for (const attr of ATTRS) {
     if (!el.hasAttribute(attr)) continue;
     const cur = el.getAttribute(attr) || '';
-    if (!map && ZH_RE.test(cur)) { map = {}; origAttrMap.set(el, map); }
-    if (map && !(attr in map) && ZH_RE.test(cur)) map[attr] = cur;
+    if (!map && isLikelyZhSource(cur)) { map = {}; origAttrMap.set(el, map); }
+    if (map && !(attr in map) && isLikelyZhSource(cur)) map[attr] = cur;
     if (!map || !(attr in map)) continue;
     const orig = map[attr];
     const target = currentLang !== 'zh-CN' ? tr(orig) : orig;
@@ -156,7 +175,7 @@ function translateTextNode(node) {
   if (!parent || isSkippedEl(parent)) return;
   const cur = node.nodeValue || '';
   if (!origTextMap.has(node)) {
-    if (!ZH_RE.test(cur)) return;
+    if (!isLikelyZhSource(cur)) return;
     origTextMap.set(node, cur);
   }
   const orig = origTextMap.get(node);
@@ -199,7 +218,7 @@ function syncObserver() {
           if (r.type === 'characterData' && r.target) {
             const val = r.target.nodeValue || '';
             if (origTextMap.has(r.target) && val === tr(origTextMap.get(r.target))) continue;
-            if (ZH_RE.test(val)) {
+            if (isLikelyZhSource(val)) {
               origTextMap.set(r.target, val);
               mutQueue.add(r.target);
             }
@@ -207,7 +226,7 @@ function syncObserver() {
             const val = r.target.getAttribute(r.attributeName) || '';
             const curMap = origAttrMap.get(r.target);
             if (curMap && r.attributeName in curMap && val === tr(curMap[r.attributeName])) continue;
-            if (ZH_RE.test(val)) {
+            if (isLikelyZhSource(val)) {
               let map = curMap;
               if (!map) { map = {}; origAttrMap.set(r.target, map); }
               map[r.attributeName] = val;

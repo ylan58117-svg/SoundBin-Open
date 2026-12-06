@@ -5,7 +5,20 @@ if (!process.env.UV_THREADPOOL_SIZE || Number(process.env.UV_THREADPOOL_SIZE) < 
   process.env.UV_THREADPOOL_SIZE = '12';
 }
 
-const { app, BrowserWindow, ipcMain, protocol, dialog, shell, Menu, screen, globalShortcut, safeStorage, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, dialog, shell, Menu, screen, globalShortcut, safeStorage, nativeImage, net } = require('electron');
+
+// 3.2.0 云端请求代理兼容：优先直连 Node fetch，网络失败（如系统代理/Clash 非 TUN 模式）自动回退 Electron Chromium net.fetch
+async function cloudFetch(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw err;
+    if (net && typeof net.fetch === 'function') {
+      return await net.fetch(url, init);
+    }
+    throw err;
+  }
+}
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
@@ -1361,7 +1374,7 @@ ipcMain.handle('app:open-repo', async (_e, target = 'repo') => {
 ipcMain.handle('app:check-update', async () => {
   const current = app.getVersion();
   try {
-    const resp = await fetch('https://api.github.com/repos/ylan58117-svg/SoundBin-Open/releases/latest', {
+    const resp = await cloudFetch('https://api.github.com/repos/ylan58117-svg/SoundBin-Open/releases/latest', {
       headers: { 'User-Agent': `SoundBin/${current}`, Accept: 'application/vnd.github+json' },
       signal: AbortSignal.timeout(6000)
     });
@@ -1635,6 +1648,37 @@ ipcMain.handle('spectral:search', async (_e, opts) => {
     };
   } catch (err) { return { ok: false, error: String(err), results: [] }; }
 });
+ipcMain.handle('spectral:search-blend', async (_e, opts) => {
+  try {
+    const pathA = String(opts?.pathA || '');
+    const pathB = String(opts?.pathB || '');
+    if (!pathA || !pathB) return { ok: false, error: 'missing-paths', results: [] };
+    const ensureOne = async (p) => {
+      let t = libDb.getSpectral(p);
+      if (!t) {
+        const ex = await extractOneSpectral(p);
+        if (!ex.ok) return { err: { ok: false, needBrowserDecode: !!ex.needBrowserDecode, decodePath: p, reason: ex.reason || 'extract-failed', results: [] } };
+        t = libDb.getSpectral(p);
+      }
+      return { t };
+    };
+    const a = await ensureOne(pathA);
+    if (a.err) return a.err;
+    const b = await ensureOne(pathB);
+    if (b.err) return b.err;
+    const blended = libDb.searchSpectralBlend(a.t, b.t, opts || {});
+    const stats = libDb.spectralStats();
+    const slim = (t) => ({ path: t.path, duration: t.duration, centroid: t.centroid, flatness: t.flatness, transient: t.transient, bands: t.bands, tags: t.tags });
+    return {
+      ok: true,
+      targetA: slim(a.t),
+      targetB: slim(b.t),
+      blended: { bands: blended.bands, tags: blended.tags },
+      results: blended.results,
+      stats
+    };
+  } catch (err) { return { ok: false, error: String(err), results: [] }; }
+});
 ipcMain.handle('spectral:profile-match', (_e, opts) => {
   try { return { ok: true, map: libDb.matchSpectralProfile(opts?.profile, opts?.paths) }; }
   catch (err) { return { ok: false, map: {}, error: String(err) }; }
@@ -1735,7 +1779,8 @@ ipcMain.handle('basket:export', async (_e, payload) => {
       while (fs.existsSync(dest)) {
         dest = path.join(outDir, `${stem}_${String(idx++).padStart(2, '0')}${ext}`);
       }
-      await fsp.copyFile(src, dest);
+      const copySrc = (ent.convertedSrc && fs.existsSync(ent.convertedSrc)) ? ent.convertedSrc : src;
+      await fsp.copyFile(copySrc, dest);
       copied++;
       manifest.push({ status: 'ok', src, dest, originalName: path.basename(src), exportedName: path.basename(dest), catId: ent.catId || '', notes: ent.notes || '' });
     } catch (err) {
@@ -2348,14 +2393,16 @@ ipcMain.handle('audio:fx-wav', async (_e, payload) => {
     const bytes = Buffer.isBuffer(src) ? src : Buffer.from(new Uint8Array(src));
     if (bytes.length < 44) return { ok: false, reason: 'too-short' };
     if (bytes.length > 400 * 1024 * 1024) return { ok: false, reason: 'too-big' };
-    if (bytes.toString('latin1', 0, 4) !== 'RIFF') return { ok: false, reason: 'not-wav' };
+    const head = bytes.toString('latin1', 0, 4);
+    if (head !== 'RIFF' && head !== 'FORM') return { ok: false, reason: 'not-wav' };
+    const ext = head === 'FORM' ? '.aiff' : '.wav';
 
     const sig = String(payload.sig || 'default').replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || 'default';
     const rawBase = String(payload.base || 'audio').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 80) || 'audio';
     const suffix = typeof payload.suffix === 'string' ? payload.suffix.replace(/[\\/:*?"<>|]/g, '_').slice(0, 24) : ' (fx)';
     const dir = fxCacheDir(sig);
     await fsp.mkdir(dir, { recursive: true });
-    const dest = path.join(dir, `${rawBase}${suffix}.wav`);
+    const dest = path.join(dir, `${rawBase}${suffix}${ext}`);
     await fsp.writeFile(dest, bytes);
     noteDerived({
       child: dest,
@@ -2366,6 +2413,41 @@ ipcMain.handle('audio:fx-wav', async (_e, payload) => {
     return { ok: true, path: dest, name: path.basename(dest), bytes: bytes.length };
   } catch (err) {
     return { ok: false, reason: 'error', message: String(err && err.message) };
+  }
+});
+
+// 3.2.0 另存格式转换成品（支持 WAV / AIFF，自动避重名绝不覆盖原文件）
+ipcMain.handle('audio:save-converted', async (_e, payload) => {
+  try {
+    const src = payload && payload.buffer;
+    if (!src) return { ok: false, error: 'no-buffer' };
+    const bytes = Buffer.isBuffer(src) ? src : Buffer.from(new Uint8Array(src));
+    if (bytes.length < 44) return { ok: false, error: 'too-short' };
+    if (bytes.length > 512 * 1024 * 1024) return { ok: false, error: 'too-big' };
+    const head = bytes.toString('latin1', 0, 4);
+    if (head !== 'RIFF' && head !== 'FORM') return { ok: false, error: 'bad-header' };
+
+    const outDir = String(payload.destDir || '').trim();
+    if (!outDir) return { ok: false, error: 'no-dir' };
+    await fsp.mkdir(outDir, { recursive: true });
+
+    const ext = String(payload.ext || '.wav').startsWith('.') ? String(payload.ext || '.wav') : ('.' + String(payload.ext || 'wav'));
+    const rawBase = String(payload.base || 'audio').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 120) || 'audio';
+    let dest = path.join(outDir, `${rawBase}${ext}`);
+    let idx = 1;
+    while (fs.existsSync(dest)) {
+      dest = path.join(outDir, `${rawBase}_${String(idx++).padStart(2, '0')}${ext}`);
+    }
+    await fsp.writeFile(dest, bytes);
+    noteDerived({
+      child: dest,
+      parent: payload.parent || '',
+      kind: 'convert',
+      params: payload.params || null
+    });
+    return { ok: true, path: dest, name: path.basename(dest), bytes: bytes.length };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
   }
 });
 
@@ -3651,7 +3733,162 @@ function curtainToggle() {
   return { ok: true, enabled: true, collapsed: false, edge: curtainState.edge, offsetRatio: curtainState.offsetRatio, bounds: exp };
 }
 
+// ===========================================================================
+// 3.1.0 文件夹增量同步（folder:diff-scan）+ 单目录可选防抖实时监控（folder:watch-set）
+// ===========================================================================
+const activeFolderWatchers = new Map(); // normRoot -> { watcher, rootDir, categoryId, timers: Map }
+
+function normDirKey(p) {
+  return path.resolve(String(p || '')).replace(/[\\/]+$/, '').toLowerCase();
+}
+
+function isWatchableAudioFile(name) {
+  if (!name || name.startsWith('._') || name.startsWith('.')) return false;
+  return AUDIO_EXT_SET.has(path.extname(name).toLowerCase());
+}
+
+async function walkFolderAudioDiff(rootDir, knownLowerSet, maxFiles = 50000) {
+  const added = [];
+  const diskLowerSet = new Set();
+  const stack = [rootDir];
+  while (stack.length && added.length < maxFiles) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); }
+    catch { continue; }
+    for (const ent of entries) {
+      if (!ent || !ent.name || ent.name.startsWith('.') || ent.name.startsWith('._')) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (ent.isFile() && isWatchableAudioFile(ent.name)) {
+        const key = full.toLowerCase();
+        diskLowerSet.add(key);
+        if (!knownLowerSet.has(key)) {
+          try {
+            const st = await fs.promises.stat(full);
+            if (st.isFile() && st.size > 0) {
+              const relDir = path.relative(rootDir, dir);
+              added.push({
+                path: full,
+                name: ent.name,
+                dir,
+                relDir: relDir && relDir !== '.' ? relDir : '',
+                size: st.size,
+                mtimeMs: st.mtimeMs
+              });
+            }
+          } catch { /* skip unreadable */ }
+        }
+      }
+    }
+  }
+  return { added, diskLowerSet };
+}
+
+function closeFolderWatcher(normKey) {
+  const rec = activeFolderWatchers.get(normKey);
+  if (!rec) return;
+  for (const t of rec.timers.values()) clearTimeout(t);
+  rec.timers.clear();
+  try { rec.watcher.close(); } catch { /* ignore */ }
+  activeFolderWatchers.delete(normKey);
+}
+
+ipcMain.handle('folder:diff-scan', async (_e, opts) => {
+  try {
+    const rootDir = String(opts?.rootDir || '').trim();
+    if (!rootDir) return { ok: false, error: 'missing-root' };
+    try {
+      const st = await fs.promises.stat(rootDir);
+      if (!st.isDirectory()) return { ok: false, error: 'not-directory' };
+    } catch {
+      return { ok: false, error: 'folder-unavailable' };
+    }
+    const knownPaths = Array.isArray(opts?.knownPaths) ? opts.knownPaths : [];
+    const knownLower = new Set(knownPaths.map((p) => String(p || '').toLowerCase()));
+    const { added, diskLowerSet } = await walkFolderAudioDiff(rootDir, knownLower, Number(opts?.maxFiles) || 50000);
+    const missing = [];
+    for (const kp of knownPaths) {
+      if (kp && !diskLowerSet.has(String(kp).toLowerCase())) missing.push(kp);
+    }
+    return { ok: true, rootDir, added, missing };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+ipcMain.handle('folder:watch-set', async (_e, opts) => {
+  try {
+    const rootDir = String(opts?.rootDir || '').trim();
+    const categoryId = String(opts?.categoryId || '').trim();
+    const enabled = !!opts?.enabled;
+    if (!rootDir) return { ok: false, error: 'missing-root' };
+    const key = normDirKey(rootDir);
+    closeFolderWatcher(key);
+    if (!enabled) return { ok: true, watching: false, rootDir };
+    try {
+      const st = await fs.promises.stat(rootDir);
+      if (!st.isDirectory()) return { ok: false, error: 'not-directory' };
+    } catch {
+      return { ok: false, error: 'folder-unavailable' };
+    }
+    const timers = new Map();
+    const scheduleVerify = (fullPath) => {
+      const fpKey = fullPath.toLowerCase();
+      const prev = timers.get(fpKey);
+      if (prev) clearTimeout(prev);
+      timers.set(fpKey, setTimeout(async () => {
+        timers.delete(fpKey);
+        try {
+          const st1 = await fs.promises.stat(fullPath);
+          if (!st1.isFile() || st1.size <= 0) return;
+          // 等 250ms 二次确认文件大小稳定，避免拷盘写到一半就入库
+          await new Promise((r) => setTimeout(r, 250));
+          const st2 = await fs.promises.stat(fullPath);
+          if (!st2.isFile() || st2.size !== st1.size) { scheduleVerify(fullPath); return; }
+          const dir = path.dirname(fullPath);
+          const relDir = path.relative(rootDir, dir);
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('folder:watch-event', {
+              kind: 'add',
+              rootDir,
+              categoryId,
+              file: {
+                path: fullPath,
+                name: path.basename(fullPath),
+                dir,
+                relDir: relDir && relDir !== '.' ? relDir : '',
+                size: st2.size,
+                mtimeMs: st2.mtimeMs
+              }
+            });
+          }
+        } catch { /* file vanished or locked, skip */ }
+      }, 1400));
+    };
+    const watcher = fs.watch(rootDir, { recursive: true, persistent: false }, (_ev, relName) => {
+      if (!relName) return;
+      const str = String(relName);
+      const base = path.basename(str);
+      if (!isWatchableAudioFile(base)) return;
+      scheduleVerify(path.join(rootDir, str));
+    });
+    watcher.on('error', () => { closeFolderWatcher(key); });
+    activeFolderWatchers.set(key, { watcher, rootDir, categoryId, timers });
+    return { ok: true, watching: true, rootDir, categoryId };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+ipcMain.handle('folder:watch-list', () => ({
+  ok: true,
+  list: [...activeFolderWatchers.values()].map((r) => ({ rootDir: r.rootDir, categoryId: r.categoryId }))
+}));
+
 app.on('will-quit', () => {
+  for (const k of [...activeFolderWatchers.keys()]) closeFolderWatcher(k);
   try { if (curtainBarWin && !curtainBarWin.isDestroyed()) curtainBarWin.destroy(); } catch { /* ignore */ }
   try { libDb.close(); } catch { /* ignore */ }
 });
@@ -4494,7 +4731,7 @@ ipcMain.handle('gen:generate', async (_e, payload) => {
       body = JSON.stringify({ prompt, seconds, model: cfg.model || undefined, duration: seconds });
     }
 
-    const res = await fetch(url, { method: 'POST', headers, body, signal: ctrl.signal });
+    const res = await cloudFetch(url, { method: 'POST', headers, body, signal: ctrl.signal });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       let hint = '';
@@ -4546,7 +4783,7 @@ ipcMain.handle('gen:balance', async () => {
     if (cfg.provider === 'elevenlabs') {
       // ElevenLabs 没有「积分」，订阅接口回的是字符额度（本月已用 / 上限）
       const base = String(cfg.endpoint || GEN_DEFAULTS.elevenlabs.endpoint).replace(/\/+$/, '');
-      const res = await fetch(base + '/v1/user/subscription', {
+      const res = await cloudFetch(base + '/v1/user/subscription', {
         headers: { 'xi-api-key': cfg.key, Accept: 'application/json' }
       });
       const text = await res.text();
@@ -4565,7 +4802,7 @@ ipcMain.handle('gen:balance', async () => {
     }
     if (cfg.provider !== 'stability') return mainErr('ERR_GEN_BALANCE_UNSUPPORTED');
     const base = String(cfg.endpoint || GEN_DEFAULTS.stability.endpoint).replace(/\/+$/, '');
-    const res = await fetch(base + '/v1/user/balance', { headers: { Authorization: 'Bearer ' + cfg.key } });
+    const res = await cloudFetch(base + '/v1/user/balance', { headers: { Authorization: 'Bearer ' + cfg.key } });
     const text = await res.text();
     if (!res.ok) return { ok: false, error: `HTTP ${res.status} ${text.slice(0, 200)}` };
     let credits = null;
@@ -5075,7 +5312,7 @@ async function agentRequest(messages, opts = {}) {
   const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 60000);
   const started = Date.now();
   try {
-    const res = await fetch(url, {
+    const res = await cloudFetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),

@@ -1,6 +1,6 @@
 # Third-Party Notices & License Boundaries
 
-SoundBin's own source code is licensed under the [GNU General Public License v3.0](LICENSE).
+SoundBin's own source code is licensed under the [GNU GPL v3.0](LICENSE).
 The project builds upon or optionally integrates with the following open standards, runtimes, and third-party tools. Each component remains governed by its own license terms:
 
 ## 1. Universal Category System (UCS v8.2.1)

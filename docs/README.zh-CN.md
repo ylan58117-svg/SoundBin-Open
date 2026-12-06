@@ -12,7 +12,7 @@
 > 把散落在各块硬盘里的海量音效收入同一座高速工作台——毫秒级检索、非破坏性实时调制、按 UCS 规范归档，选中后直接拖进 DAW 时间线。
 > **导入绝不复制文件，编辑绝不改写原文件**——SoundBin 始终保护你的原始素材库。
 
-[![Version](https://img.shields.io/badge/version-3.0.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.2.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#安装与快速上手)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-五语种智能整理与安全导出)
@@ -23,7 +23,6 @@
 
 ## 目录
 
-- [界面预览](#界面预览)
 - [核心设计理念](#核心设计理念)
 - [1. 万级大库引擎、流式导入与低配防卡顿保护](#1-万级大库引擎流式导入与低配防卡顿保护)
 - [2. 极速搜索、组合筛选、频谱相似与多语种 AI](#2-极速搜索组合筛选频谱相似与多语种-ai)
@@ -38,31 +37,18 @@
 - [从源码运行与项目结构](#从源码运行与项目结构)
 - [常见问题](#常见问题)
 - [License 与第三方声明](#license-与第三方声明)
+- [界面预览](#界面预览)
 
 ---
 
 ## 界面预览
 
-<table>
-  <tr>
-    <td align="center"><b>素材库与 UCS 筛选</b></td>
-    <td align="center"><b>XY Control 实时调制</b></td>
-  </tr>
-  <tr>
-    <td><img src="../assets/screenshots/01-library.png" alt="SoundBin 3.0 素材库与 UCS 筛选"></td>
-    <td><img src="../assets/screenshots/02-xy-control.png" alt="SoundBin 3.0 XY Control 混响调制"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>5 轨多重比较</b></td>
-    <td align="center"><b>AI Studio 智能检索</b></td>
-  </tr>
-  <tr>
-    <td><img src="../assets/screenshots/03-multi-compare.png" alt="SoundBin 3.0 五轨多重比较"></td>
-    <td><img src="../assets/screenshots/04-ai-studio.png" alt="SoundBin 3.0 AI Studio"></td>
-  </tr>
-</table>
-
----
+| 素材库与 UCS | 多轨对比 |
+| --- | --- |
+| ![ 素材库与 UCS ](../assets/screenshots/01-library.png) | ![ 多轨对比 ](../assets/screenshots/02-multi-compare.png) |
+| UCS 智能整理 | AI Studio |
+| --- | --- |
+| ![ UCS 智能整理 ](../assets/screenshots/03-ucs-organize.png) | ![ AI Studio ](../assets/screenshots/04-ai-studio.png) |
 
 ## 核心设计理念
 
@@ -74,7 +60,7 @@
 
 ## 1. 万级大库引擎、流式导入与低配防卡顿保护
 
-- **多 TB 级 SQLite WAL + FTS5 虚拟分页引擎**：专为专业录音师数十万条 / 多 TB 级素材库打造，支持分块流式加载（彻底突破 V8 512MB 字符串上限）、`≥15 万`条自动开启 SQLite 虚拟分页、256 分桶 2ms 波形峰值 LRU 缓存、Top-K 流式频谱相似检索与背压流式扫描。
+- **多 TB（6–8 TB / 百万级）流式 SQLite WAL + FTS5 引擎**：专为超大规模专业素材库打造，支持分块流式加载、`≥5 万`条自动开启 SQLite 虚拟分页与流式直写、128MB 缓存 + 512MB mmap + 复合覆盖索引、两阶段极速导入、文件夹增量同步与可选实时监控，以及 256 分桶 2ms 波形峰值 LRU 缓存。
 - **分类侧栏常驻悬浮球 & 快捷工具箱**：
   - 默认停靠在「分类」侧栏右缘正旁边，一眼可见且不遮挡文字（支持全窗自由拖动记忆位置）。
   - 开始导入时自动触发 **3 次高亮呼吸脉冲 + 3.2 秒进度气泡提示**，导入期展示实时圆环进度、扫描期真暂停与**意外退出 / 闪退续传**（重启后亮起琥珀 `!` 徽章一键续导）。
@@ -89,15 +75,14 @@
 ## 2. 极速搜索、组合筛选、频谱相似与多语种 AI
 
 - **组合式高级技术筛选条**：按时长区间、声道数、采样率、位深、格式、星级评分与 UCS 大类毫秒级组合过滤，自动联动智能集合与 AI 检索（同步支持自然语言技术参数解析）。
-- **36 维离线 FFT 频谱相似（`Ctrl+Shift+F`）**：后台静默提取 36 维对数频带能量、质心、滚降、过零率与瞬态冲击特征写入 SQLite，纯本地毫秒级余弦相似度匹配，文件名再乱也能按听感找同款。
-- **多语种 AI 语义检索（`Ctrl+K`）**：
-  - 支持 **DeepSeek / OpenAI / Ollama / 任意 OpenAI 兼容接口**，支持多套 Profile 切换，密钥由系统 `safeStorage` 加密存储。
-  - **三档模式**：`智能检索`（五语种精准解析场景、声学要求与否定词，自动路由最相关资料库并结合 UCS + FFT 特征精选）、`深度翻库`（大范围深度重排，适合生僻英文命名包）、`纯本地离线`（零网络请求）。
-  - **零打字「✦ AI 找同款 / 变体」**：右键任意素材带入参考音频胶囊，点选 *更低沉 / 更清亮 / 冲击更猛 / 更克制 / 空间更大 / 更干贴近 / 更短促 / 更长铺底* 等 8 个一键听感微调标签。
-  - **看图找声音**：导入剧照或场景参考图，由视觉模型推理画面声音并自动回库检索。
+- **36 维离线 FFT 频谱相似 & 双源声学融合（`Ctrl+Shift+F`）**：后台静默提取 36 维声学特征写入 SQLite，毫秒级离线余弦匹配；支持**双源参考融合（Dual-Seed Blend）**，滑动混合两条音频寻找居中过渡听感。
+- **醒目离线语义检索 & 开放云端 AI（`Ctrl+K`）**：
+  - **一键纯本地离线语义（`⚡ 离线语义`）**：内置中英日韩跨语种声学词典与 `-排除词` 语法，零 API Key、零网络请求毫秒搜遍英文大库。
+  - **开放 OpenAI 兼容云端接口**：支持任意兼容 API（DeepSeek / OpenAI / Claude 网关 / 本地 Ollama 等），支持多套 Profile、系统 DPAPI/Keychain 加密密钥保险库与系统代理自动兼容（`net.fetch` 回退）。
+  - **零打字「✦ AI 找同款 / 变体」** 与 **看图找声音**。
 - **AI 音效生成（`AI 工具 → 生成`）**：
-  - **本地 · SoundBox（离线免费）**：对接本机 [Mirli / SoundBox](https://github.com/HamSanders/soundbox)（`127.0.0.1:17494`），自动检测显存与模型。
-  - **云端 · API**：支持 **Stability AI**、**ElevenLabs** 与自定义 OpenAI 兼容接口，非英语模式下自动将中/繁/日/韩描述转写为英文 SFX 提示词。
+  - **本地 · SoundBox（离线免费）**：对接本机 [Mirli / SoundBox](https://github.com/HamSanders/soundbox)（`127.0.0.1:17494`），自动检测显存与模型，完整兼容百万级 SQLite 分页模式自动入库与试听。
+  - **云端 · API**：支持 **Stability AI**、**ElevenLabs** 与自定义 OpenAI 兼容接口，非英语模式自动翻成英文 SFX 提示词，并支持系统代理自动回退。
 
 ---
 
@@ -114,12 +99,13 @@
 - **多声道（Quad / 5.1 / 7.1）单声道独听与无损拆轨**：
   - 按 `dwChannelMask` 分泳道绘制（`L/R/C/LFE/Ls/Rs/Lb/Rb`），自动显示声道控制条。
   - **单击**任意声道胶囊居中单声道独听并高亮泳道；**按住拖拽**任意胶囊直接无损拆出单声道 WAV 进 DAW；支持一键 **拖出全拆轨** 与 **拆轨导出…**。
-- **7 段内置效果链、自由悬浮 XY Control、VST3 与 13 键采样器**：
-  - 7 段实时 DSP（低切 / 高切 / 中频 EQ / 压缩 / 卷积混响 / 反馈延时 / 软削波饱和）含 5 套预设与自定义保存，按素材独立记忆。
-  - **自由悬浮 XY Control**：全窗口任意拖动绝不挡波形，8 套正交双轴映射 + 4 套空间场景预设。
-  - **64 位 VST3 效果器**：支持扫描 `.vst3`（含 Waves 外壳），通过隔离 Python/pedalboard 旁路渲染，插件异常不影响主程序。
-  - **13 键采样器**：支持起止点、循环、变调微调、ADSR、滤波与声像，`A W S E D F T G Y H U J K` 弹奏试听并渲染为新素材。
-  - **实时对数频谱仪（20 Hz – 20 kHz）** + **总输出峰值保持电平表（OUT）**。
+- **11 模块内置效果器、单条独立 XY Control、非 PCM 裁剪与一键转格式、VST3 WaveShell**：
+  - 11 模块实时 DSP（低切 / 高切 / 中频 EQ / 压缩 / 卷积混响 / 反馈延时 / 软削波饱和 + **立体声宽度 M/S / 合唱调制 / 科幻环形调制 / 比特压碎 Lo-Fi**，振荡器按需惰性启停零空转），内置 **11 套预设**，逐条独立记忆，统一 `已更改` 徽章跨列表实时同步，右键支持 `还原所有更改`。
+  - **单通道合并离线预烘焙**：裁剪 + 效果器 + 淡入淡出 + Varispeed 合并一次离线渲染（~12ms）并支持空闲静默预烘焙秒拖进 DAW；MP3/FLAC/OGG/M4A 等非 PCM 音频自动 WebAudio 裁剪兜底，右键/信息栏/UCS 整理导出全面支持**一键无损转换 WAV（24/16/32F）/ AIFF 24-bit 与重采样**。
+  - **单条独立 XY Control**：切换音频自动收起面板防误调，稳定悬浮在所有右侧抽屉之上；内置 11 套正交映射 + 4 套空间预设。
+  - **64 位 VST3 效果器**：支持扫描 `.vst3`（针对 **Waves WaveShell** 提供子插件缓存、实时搜索过滤与 `★` 收藏栏），隔离 Python/pedalboard 旁路渲染。
+  - **悬停无缝接管试听**：播放中把鼠标移到其它行直接切换试听，不再需要手动停播；左侧全高通栏分类树 + 置顶「全部音频」+ 分类实时搜索/排序 + 防误触三区拖拽。
+  - **13 键采样器**、**实时对数频谱仪（20 Hz – 20 kHz）** 与 **总输出峰值保持电平表（OUT）**。
 
 ---
 
@@ -155,7 +141,7 @@
 ## 安装与快速上手
 
 ### Windows 64 位便携版（推荐）
-1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.0.0-Windows-x64.zip`。
+1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.2.0-Windows-x64.zip`。
 2. **解压到纯英文（ASCII）路径**，如 `D:\SoundBin`（路径含中文可能导致 Electron 启动报错 `0xc0000005`）。
 3. 双击 `SoundBin.exe` 即可运行，无需安装 Node.js 或任何系统依赖。
 
@@ -167,7 +153,7 @@ macOS 版本通过 GitHub Actions 免费构建并执行 Ad-hoc 自签名（零�
   brew install --cask ./packaging/homebrew/soundbin.rb
   ```
 - **方式二：下载压缩包 / DMG 手动安装**：
-  1. 从 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.0.0-macOS-arm64.zip`（M1/M2/M3/M4）或 `SoundBin-3.0.0-macOS-x64.zip`（Intel）。
+  1. 从 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.2.0-macOS-arm64.zip`（M1/M2/M3/M4）或 `SoundBin-3.2.0-macOS-x64.zip`（Intel）。
   2. 解压后将 `SoundBin.app` 拖入「应用程序（`/Applications`）」。
   3. 首次启动前在终端执行一次解除 macOS 隔离标记命令：
      ```bash
