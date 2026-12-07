@@ -12,7 +12,7 @@
 > 複数のドライブに散らばった膨大な効果音をひとつの高速ワークスペースに集約——ミリ秒検索、非破壊リアルタイム加工、UCS 準拠リネーム、そのまま DAW タイムラインへドラッグ＆ドロップ。
 > **コピーなしのインデックス取り込み。元ファイルは 1 バイトも変更しません。**
 
-[![Version](https://img.shields.io/badge/version-3.2.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.3.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#インストールとクイックスタート)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-5言語整理と安全なコピー書き出し)
@@ -37,18 +37,8 @@
 - [ソースからの実行と構成](#ソースからの実行と構成)
 - [よくある質問（FAQ）](#よくある質問faq)
 - [ライセンスとサードパーティ表記](#ライセンスとサードパーティ表記)
-- [スクリーンショット](#スクリーンショット)
 
 ---
-
-## スクリーンショット
-
-| ライブラリ & UCS | マルチ比較 |
-| --- | --- |
-| ![ ライブラリ & UCS ](../assets/screenshots/01-library.png) | ![ マルチ比較 ](../assets/screenshots/02-multi-compare.png) |
-| UCS スマート整理 | AI Studio |
-| --- | --- |
-| ![ UCS スマート整理 ](../assets/screenshots/03-ucs-organize.png) | ![ AI Studio ](../assets/screenshots/04-ai-studio.png) |
 
 ## SoundBin が選ばれる理由
 
@@ -139,13 +129,13 @@
 ## インストールとクイックスタート
 
 ### Windows x64 ポータブル版
-1. [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) から `SoundBin-3.2.0-Windows-x64.zip` をダウンロード。
+1. [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) から `SoundBin-3.3.0-Windows-x64.zip` をダウンロード。
 2. **`D:\SoundBin` のような半角英数字（ASCII）のみのパスへ解凍**（日本語文字を含むパスでは Electron 起動エラー `0xc0000005` が発生する場合があります）。
 3. `SoundBin.exe` をダブルクリックして起動（Node.js 等の事前導入は不要）。
 
 ### macOS 版（Apple Silicon `arm64` / Intel `x64`）
 - **Homebrew Cask**：`brew install --cask ./packaging/homebrew/soundbin.rb`（自動隔離解除）
-- **直接ダウンロード**：`SoundBin-3.2.0-macOS-arm64.zip`（または `x64`）を `/Applications` へ移動後、初回のみターミナルで `xattr -cr /Applications/SoundBin.app` を実行して起動。
+- **直接ダウンロード**：`SoundBin-3.3.0-macOS-arm64.zip`（または `x64`）を `/Applications` へ移動後、初回のみターミナルで `xattr -cr /Applications/SoundBin.app` を実行して起動。
 
 - **動作環境**：64-bit Windows 10 / 11、または macOS 12+（Apple Silicon / Intel）、RAM 8 GB 以上推奨（4 GB / 4 コア以下は低スペック保護、25 万件 / マルチ TB ライブラリは SQLite 仮想ページングが自動有効化）。
 

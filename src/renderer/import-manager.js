@@ -171,17 +171,19 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
 
   function placeAtSidebarDefault() {
     if (root.classList.contains('custom-pos')) { syncTipSide(); return; }
-    // 3.0.0 默认停靠在主列表左下角（紧贴左侧「分类」栏右边缘、严格位于波形台上方，既第一时间可见又绝不遮挡侧栏计数与格式）
+    // 3.2.1 默认停靠在主列表左下角，与左侧栏右缘保持 >=16px 安全间距，绝不贴边或压住左侧「全部音频」计数角标
     const listEl = document.querySelector('.list-body') || document.querySelector('.content');
+    const sideEl = document.querySelector('.sidebar');
+    const sideRight = sideEl ? sideEl.getBoundingClientRect().right : 230;
     const waveEl = document.getElementById('wavePanel');
     const waveTop = waveEl ? waveEl.getBoundingClientRect().top : (window.innerHeight - 280);
-    let left = 240;
-    let top = Math.max(54, Math.round(waveTop - 56));
+    let left = Math.round(sideRight + 16);
+    let top = Math.max(54, Math.round(waveTop - 58));
     if (listEl) {
       const lr = listEl.getBoundingClientRect();
       if (lr.width > 120 && lr.height > 70) {
-        left = Math.round(lr.left + 12);
-        top = Math.round(Math.min(lr.bottom, waveTop) - 54);
+        left = Math.max(Math.round(lr.left + 16), Math.round(sideRight + 16));
+        top = Math.round(Math.min(lr.bottom, waveTop) - 56);
       }
     }
     const p = clampPos(left, top);
@@ -207,8 +209,8 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     const savedPos = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
     const sideEl = document.querySelector('.sidebar');
     const sideRight = sideEl ? sideEl.getBoundingClientRect().right : 230;
-    // 2.9.0 若旧版缓存的悬浮球坐标压在左侧栏底部统计区上，自动迁回列表右下角默认位
-    if (savedPos && Number.isFinite(savedPos.left) && savedPos.left < sideRight + 6 && savedPos.top > window.innerHeight * 0.45) {
+    // 3.2.1 若缓存的悬浮球坐标压在左侧栏或贴边角标区上，自动迁回列表安全位
+    if (savedPos && Number.isFinite(savedPos.left) && savedPos.left < sideRight + 10) {
       try { localStorage.removeItem(POS_KEY); } catch { /* ignore */ }
     } else if (savedPos) {
       applyCustomPos(savedPos);
@@ -368,13 +370,15 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     const stKey = j.canceled ? 'cancel' : (j.done ? 'done' : (j.paused ? 'paused' : 'run'));
     const stageText = j.canceled ? t('已取消')
       : j.done ? (j.errors.length ? t('导入完成（含部分跳过）') : t('导入完成'))
+      : j.finishing ? t('正在落盘索引与分类统计…')
       : j.paused ? t('已暂停')
       : j.scanDone ? t('阶段 3/3 · 后台读取元数据')
       : (j.added > 0 ? t('阶段 2/3 · 边扫边入库（已可试听）') : t('阶段 1/3 · 正在扫描目录'));
 
     let pct = 0;
     if (j.done) pct = 100;
-    else if (j.scanDone) pct = j.probeTotal > 0 ? Math.min(99, Math.round((j.probed / j.probeTotal) * 100)) : 99;
+    else if (j.finishing) pct = 99;
+    else if (j.scanDone) pct = j.probeTotal > 0 ? Math.min(98, Math.round((j.probed / j.probeTotal) * 98)) : 98;
     else pct = j.found > 0 ? Math.min(62, 10 + Math.round(Math.log10(j.found + 1) * 12)) : Math.min(18, 4 + Math.round(Math.log10(j.dirs + 1) * 5));
 
     const curHint = (!j.scanDone && j.currentDir) ? `${t('扫描')}: ${j.currentDir.slice(0, 18)}` : null;
@@ -420,36 +424,36 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     if (j.logs.length > 300) j.logs.splice(0, j.logs.length - 300);
   }
 
-  function scheduleViewFlush(force = false) {
+  function scheduleViewFlush(force = false, opts = null) {
     if (typeof flushView !== 'function') return;
     const now = performance.now();
     if (force || (now - lastViewFlush >= 1100)) {
       if (viewFlushTimer) { clearTimeout(viewFlushTimer); viewFlushTimer = 0; }
       lastViewFlush = now;
-      requestAnimationFrame(() => flushView());
+      requestAnimationFrame(() => { void flushView(opts || {}); });
       return;
     }
     if (!viewFlushTimer) {
       viewFlushTimer = setTimeout(() => {
         viewFlushTimer = 0;
         lastViewFlush = performance.now();
-        requestAnimationFrame(() => flushView());
+        requestAnimationFrame(() => { void flushView(opts || {}); });
       }, 1100);
     }
   }
 
   function scheduleDbCheckpoint(drainAll = false) {
-    if (typeof flushDbChunk !== 'function') return;
+    if (typeof flushDbChunk !== 'function') return Promise.resolve();
     if (drainAll) {
       if (dbFlushTimer) { clearTimeout(dbFlushTimer); dbFlushTimer = 0; }
-      void flushDbChunk(true);
-      return;
+      return Promise.resolve(flushDbChunk(true));
     }
-    if (dbFlushTimer) return;
+    if (dbFlushTimer) return Promise.resolve();
     dbFlushTimer = setTimeout(() => {
       dbFlushTimer = 0;
       void flushDbChunk(false);
     }, 600);
+    return Promise.resolve();
   }
 
   function pumpProbe() {
@@ -532,16 +536,32 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     if (j.scanDone && j.probeQueue.length === 0 && j.pumpActive === 0) finishJob(j);
   }
 
-  function finishJob(j) {
-    if (j.done) return;
-    j.done = true;
+  async function finishJob(j) {
+    if (j.done || j.finishing) return;
+    j.finishing = true;
+    scheduleDockRender(true);
+    try {
+      // 3.3.1 必须先等待所有已接收批次落盘 + 全量脏数据与最终完整分类树 kv 写入 SQLite + 刷新侧栏真实计数，
+      // 之后再将悬浮球置为 ✓ 并弹出「导入完成」提示，彻底杜绝提前报完成与分类显示 0。
+      if (j.batchChain) {
+        try { await j.batchChain; } catch { /* ignore */ }
+      }
+      if (viewFlushTimer) { clearTimeout(viewFlushTimer); viewFlushTimer = 0; }
+      if (typeof flushDbChunk === 'function') {
+        try { await scheduleDbCheckpoint(true); } catch { /* ignore */ }
+      }
+      if (typeof flushView === 'function') {
+        try { await flushView({ final: true }); } catch { /* ignore */ }
+      }
+    } finally {
+      j.finishing = false;
+      j.done = true;
+    }
     if (typeof onImportStateChange === 'function') onImportStateChange(false);
     if (j.canceled) persistSession('canceled', true);
     else clearSavedSession();
     const ms = Math.max(1, Math.round(performance.now() - j.startedAt));
     logLine(j, `${j.canceled ? '任务已取消' : '导入完成'}：新增 ${j.added}，跳过 ${j.skipped}，元数据 ${j.probed}/${j.probeTotal}，失败 ${j.errors.length}（耗时 ${(ms / 1000).toFixed(1)}s）`);
-    scheduleViewFlush(true);
-    scheduleDbCheckpoint(true);
     scheduleDockRender(true);
     if (toast) {
       if (j.canceled) toast(`导入已取消（已保留 ${j.added} 条，可随时点「继续导入」续传剩余）`);
@@ -562,62 +582,76 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
   sb.on('import:scan-batch', (ev) => {
     if (!active || ev.jobId !== active.id || active.canceled) { sb.send('import:batch-ack', ev.jobId); return; }
     const j = active;
-    j.found = ev.found || j.found;
-    j.dirs = ev.dirs || j.dirs;
-    const wasEmpty = j.added === 0;
-    const res = addFilesChunk(ev.files || [], {
-      collectionId: j.collectionId,
-      categoryId: j.categoryId,
-      buildCategoryTree: j.buildCategoryTree,
-      rootPaths: j.rootPaths,
-      catCache: j.catCache
-    });
-    j.added += res.added || 0;
-    j.skipped += res.skipped || 0;
-    // 3.2.0 两段式极速入库：大库（>2万条或已切流式直写）限制前景探针队列上限 2000 条，
-    // 保证百万级文件瞬间进库可搜且渲染内存平稳，剩余元数据在滚动/点选时按需懒加载
-    const PROBE_QUEUE_CAP = 2000;
-    if (!res.streamedToDb && Array.isArray(res.fresh) && res.fresh.length) {
-      const room = Math.max(0, PROBE_QUEUE_CAP - j.probeQueue.length);
-      if (room > 0) {
-        const take = res.fresh.length <= room ? res.fresh : res.fresh.slice(0, room);
-        for (const it of take) j.probeQueue.push(it);
-        j.probeTotal += take.length;
-        if (!j.paused) pumpProbe();
+    j.batchChain = (j.batchChain || Promise.resolve()).then(async () => {
+      if (active !== j || j.canceled) { sb.send('import:batch-ack', ev.jobId); return; }
+      j.found = Math.max(j.found, ev.found || 0);
+      j.dirs = Math.max(j.dirs, ev.dirs || 0);
+      const wasEmpty = j.added === 0;
+      const res = await Promise.resolve(addFilesChunk(ev.files || [], {
+        collectionId: j.collectionId,
+        categoryId: j.categoryId,
+        buildCategoryTree: j.buildCategoryTree,
+        rootPaths: j.rootPaths,
+        catCache: j.catCache
+      }));
+      j.added += (res && res.added) || 0;
+      j.skipped += (res && res.skipped) || 0;
+      // 3.2.0 两段式极速入库：前景探针队列上限 2000 条，
+      // 保证百万级文件瞬间进库可搜且渲染内存平稳，剩余元数据在滚动/点选时按需懒加载
+      const PROBE_QUEUE_CAP = 2000;
+      if (res && !res.streamedToDb && Array.isArray(res.fresh) && res.fresh.length) {
+        const room = Math.max(0, PROBE_QUEUE_CAP - j.probeQueue.length);
+        if (room > 0) {
+          const take = res.fresh.length <= room ? res.fresh : res.fresh.slice(0, room);
+          for (const it of take) j.probeQueue.push(it);
+          j.probeTotal += take.length;
+          if (!j.paused) pumpProbe();
+        }
       }
-    }
-    scheduleViewFlush(wasEmpty && j.added > 0);
-    scheduleDbCheckpoint(false);
-    persistSession('running', false);
-    scheduleDockRender(false);
-    if (j.paused) {
-      j.pendingAckJobId = ev.jobId;
-    } else {
-      setTimeout(() => sb.send('import:batch-ack', ev.jobId), 0);
-    }
+      const isInitial = wasEmpty && j.added > 0;
+      scheduleViewFlush(isInitial, { initial: isInitial });
+      if (!res || !res.streamedToDb) scheduleDbCheckpoint(false);
+      persistSession('running', false);
+      scheduleDockRender(false);
+      if (j.paused) {
+        j.pendingAckJobId = ev.jobId;
+      } else {
+        setTimeout(() => sb.send('import:batch-ack', ev.jobId), 0);
+      }
+    }).catch((err) => {
+      logLine(j, `批次入库异常: ${err?.message || err}`);
+      sb.send('import:batch-ack', ev.jobId);
+    });
   });
 
   sb.on('import:scan-done', (ev) => {
     if (!active || ev.jobId !== active.id) return;
     const j = active;
-    j.scanDone = true;
-    j.found = ev.found || j.found;
-    j.dirs = ev.dirs || j.dirs;
-    if (Array.isArray(ev.errors) && ev.errors.length) {
-      for (const e of ev.errors) { j.errors.push(e); logLine(j, `扫描跳过: ${e.path} (${e.error})`); }
-    }
-    if (ev.canceled) j.canceled = true;
-    logLine(j, `扫描完成：共扫描 ${j.dirs} 个目录，发现 ${j.found} 个音频文件`);
-    scheduleViewFlush(true);
-    scheduleDbCheckpoint(false);
-    scheduleDockRender(true);
-    if (j.canceled || (j.probeQueue.length === 0 && j.pumpActive === 0)) finishJob(j);
-    else if (!j.paused) pumpProbe();
+    j.batchChain = (j.batchChain || Promise.resolve()).then(() => {
+      if (active !== j) return;
+      j.scanDone = true;
+      j.found = Math.max(j.found, ev.found || 0);
+      j.dirs = Math.max(j.dirs, ev.dirs || 0);
+      if (Array.isArray(ev.errors) && ev.errors.length) {
+        for (const e of ev.errors) { j.errors.push(e); logLine(j, `扫描跳过: ${e.path} (${e.error})`); }
+      }
+      if (ev.canceled) j.canceled = true;
+      logLine(j, `扫描完成：共扫描 ${j.dirs} 个目录，发现 ${j.found} 个音频文件`);
+      scheduleDockRender(true);
+      if (j.canceled || (j.probeQueue.length === 0 && j.pumpActive === 0)) {
+        void finishJob(j);
+      } else {
+        scheduleViewFlush(true);
+        scheduleDbCheckpoint(false);
+        if (!j.paused) pumpProbe();
+      }
+    });
   });
 
   ui.pause.addEventListener('click', () => {
-    if (!active || active.done) return;
+    if (!active || active.done || active.finishing) return;
     active.paused = !active.paused;
+    sb.invoke('import:scan-pause', { jobId: active.id, paused: active.paused }).catch(() => {});
     logLine(active, active.paused ? '用户暂停了导入（扫描与元数据读取均已暂停）' : '继续导入');
     scheduleDockRender(true);
     if (!active.paused) {
@@ -639,7 +673,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     }
     active.probeQueue.length = 0;
     sb.invoke('import:scan-cancel', active.id).catch(() => {});
-    finishJob(active);
+    void finishJob(active);
     setExpanded(true);
   });
   async function resumeImport() {
@@ -690,7 +724,8 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
       probeTotal: 0, probed: 0, pumpActive: 0, probeQueue: [],
       failedItems: [], errors: [], logs: [],
       pendingAckJobId: null,
-      scanDone: false, paused: false, canceled: false, done: false
+      batchChain: Promise.resolve(),
+      scanDone: false, paused: false, canceled: false, finishing: false, done: false
     };
     persistSession('running', true);
     logLine(active, resumeNote || `开始导入 ${targets.length} 个路径…`);

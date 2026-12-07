@@ -17,7 +17,7 @@ jobs:
           - arch: arm64
             runner: macos-latest
           - arch: x64
-            runner: macos-latest
+            runner: macos-13
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
@@ -72,7 +72,7 @@ jobs:
           robocopy "src" "$stage\resources\app\src" /E /NFL /NDL /NJH /NJS /NP | Out-Null
           Remove-Item "$stage\resources\default_app.asar" -Force -ErrorAction SilentlyContinue
           Rename-Item "$stage\electron.exe" "SoundBin.exe" -Force
-          if (Test-Path "set_exe_icon.ps1") { powershell -ExecutionPolicy Bypass -File .\set_exe_icon.ps1 -ExePath "$stage\SoundBin.exe" -IcoPath "src\assets\app.ico" }
+          if (Test-Path "set_exe_icon.ps1") { powershell -ExecutionPolicy Bypass -File .\set_exe_icon.ps1 -ExePath "$stage\SoundBin.exe" }
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\SoundBin-$appVer-Windows-x64.zip" -Force
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4

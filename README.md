@@ -12,7 +12,7 @@
 > Bring scattered audio libraries from any drive into one fast workspace—search in milliseconds, audition & shape non-destructively, organize by UCS, and drag straight onto your DAW timeline.
 > **Zero-copy import. Zero modification to original files.** SoundBin always protects your master library.
 
-[![Version](https://img.shields.io/badge/version-3.2.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.3.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#installation--quick-start)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#ucs-v821-organizer--safe-export)
@@ -37,18 +37,8 @@
 - [Running from Source & Project Structure](#running-from-source--project-structure)
 - [FAQ](#faq)
 - [License & Third-Party Notices](#license--third-party-notices)
-- [Screenshots](#screenshots)
 
 ---
-
-## Screenshots
-
-| Library & UCS | Multi-Compare |
-| --- | --- |
-| ![ Library & UCS ](assets/screenshots/01-library.png) | ![ Multi-Compare ](assets/screenshots/02-multi-compare.png) |
-| UCS Smart Organize | AI Studio |
-| --- | --- |
-| ![ UCS Smart Organize ](assets/screenshots/03-ucs-organize.png) | ![ AI Studio ](assets/screenshots/04-ai-studio.png) |
 
 ## Why SoundBin?
 
@@ -142,7 +132,7 @@ Open via top-bar **UCS Organize** or `Ctrl+U`:
 ## Installation & Quick Start
 
 ### Windows x64 Portable (Recommended)
-1. Download `SoundBin-3.2.0-Windows-x64.zip` from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
+1. Download `SoundBin-3.3.0-Windows-x64.zip` from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
 2. **Extract to a pure ASCII path** such as `D:\SoundBin` (non-ASCII characters in the executable path can cause Electron startup error `0xc0000005`).
 3. Double-click `SoundBin.exe`. No Node.js or external runtime installation is needed.
 
@@ -154,7 +144,7 @@ SoundBin for macOS is built cleanly via GitHub Actions with free open-source Ad-
   brew install --cask ./packaging/homebrew/soundbin.rb
   ```
 - **Option B — Direct Download (`.zip` / `.dmg` from Releases)**:
-  1. Download `SoundBin-3.2.0-macOS-arm64.zip` (M1/M2/M3/M4) or `SoundBin-3.2.0-macOS-x64.zip` (Intel) from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
+  1. Download `SoundBin-3.3.0-macOS-arm64.zip` (M1/M2/M3/M4) or `SoundBin-3.3.0-macOS-x64.zip` (Intel) from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
   2. Unzip and move `SoundBin.app` into `/Applications`.
   3. On first launch, clear the macOS Gatekeeper quarantine flag in Terminal (required once for unsigned open-source apps):
      ```bash

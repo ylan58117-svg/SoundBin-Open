@@ -12,7 +12,7 @@
 > 將散落在各顆硬碟中的海量音檔納入同一座高速工作台——毫秒級檢索、非破壞性即時調變、依 UCS 標準歸檔，選取後直接拖進 DAW 時間軸。
 > **匯入絕不複製檔案，編輯絕不改寫原始音檔**——SoundBin 始終守護你的母帶素材庫。
 
-[![Version](https://img.shields.io/badge/version-3.2.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.3.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#安裝與快速上手)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-五語系智慧整理與安全匯出)
@@ -37,18 +37,8 @@
 - [從原始碼執行與專案結構](#從原始碼執行與專案結構)
 - [常見問題](#常見問題)
 - [授權條款與第三方聲明](#授權條款與第三方聲明)
-- [介面預覽](#介面預覽)
 
 ---
-
-## 介面預覽
-
-| 素材庫與 UCS | 多軌對比 |
-| --- | --- |
-| ![ 素材庫與 UCS ](../assets/screenshots/01-library.png) | ![ 多軌對比 ](../assets/screenshots/02-multi-compare.png) |
-| UCS 智慧整理 | AI Studio |
-| --- | --- |
-| ![ UCS 智慧整理 ](../assets/screenshots/03-ucs-organize.png) | ![ AI Studio ](../assets/screenshots/04-ai-studio.png) |
 
 ## 核心設計理念
 
@@ -141,13 +131,13 @@
 ## 安裝與快速上手
 
 ### Windows 可攜版（推薦）
-1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下載 `SoundBin-3.2.0-Windows-x64.zip`。
+1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下載 `SoundBin-3.3.0-Windows-x64.zip`。
 2. **解壓縮至純英文（ASCII）路徑**，例如 `D:\SoundBin`（路徑含中文可能導致 Electron 啟動錯誤 `0xc0000005`）。
 3. 雙擊 `SoundBin.exe` 即可使用，無需安裝 Node.js 或其他系統執行環境。
 
 ### macOS 版（Apple Silicon `arm64` / Intel `x64`）
 - **Homebrew Cask（自動解除隔離）**：`brew install --cask ./packaging/homebrew/soundbin.rb`
-- **下載壓縮包**：下載 `SoundBin-3.2.0-macOS-arm64.zip`（或 `x64`），拖入 `/Applications` 後於終端機執行一次 `xattr -cr /Applications/SoundBin.app` 即可啟動。
+- **下載壓縮包**：下載 `SoundBin-3.3.0-macOS-arm64.zip`（或 `x64`），拖入 `/Applications` 後於終端機執行一次 `xattr -cr /Applications/SoundBin.app` 即可啟動。
 
 ### 系統需求
 - **作業系統**：64 位元 Windows 10 / 11，或 macOS 12+（Apple Silicon / Intel）。

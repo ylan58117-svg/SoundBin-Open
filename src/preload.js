@@ -8,6 +8,9 @@ const INVOKE = new Set([
   'app:set-lang',
   'app:open-repo',
   'app:check-update',
+  'update:check',
+  'update:download',
+  'update:apply',
   'library:load',
   'library:load-meta',
   'library:load-chunk',
@@ -15,6 +18,12 @@ const INVOKE = new Set([
   'library:sidebar-stats',
   'library:get-by-paths',
   'library:item-detail',
+  'library:ai-candidates',
+  'library:sample-catalog',
+  'library:sample-items',
+  'library:unindexed-spectral',
+  'library:missing-items',
+  'library:batch-op',
   'library:save',
   'library:save-delta',
   'library:fts-search',
@@ -120,6 +129,7 @@ const INVOKE = new Set([
   'window:curtain-bar-drag-move',
   'window:curtain-bar-drag-end',
   'import:scan-start',
+  'import:scan-pause',
   'import:scan-cancel',
   'import:session-get',
   'import:session-save',
@@ -193,7 +203,8 @@ const EVENTS = new Set([
   'import:scan-done',
   'spectral:progress',
   'soundbox:progress',
-  'folder:watch-event'
+  'folder:watch-event',
+  'update:progress'
 ]);
 
 contextBridge.exposeInMainWorld('sb', {

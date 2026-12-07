@@ -43,6 +43,12 @@ function extractTagsText(it) {
 function createLibraryDb(getUserDataDir) {
   let db = null;
   let dbFile = '';
+  const queryIdCache = new Map();
+  const QUERY_CACHE_MAX = 4;
+
+  function invalidateQueryCache() {
+    queryIdCache.clear();
+  }
 
   function open() {
     const dir = getUserDataDir();
@@ -52,6 +58,7 @@ function createLibraryDb(getUserDataDir) {
       try { db.close(); } catch { /* ignore */ }
       db = null;
     }
+    invalidateQueryCache();
     fs.mkdirSync(dir, { recursive: true });
     db = new DatabaseSync(target);
     dbFile = target;
@@ -189,6 +196,29 @@ function createLibraryDb(getUserDataDir) {
       colStr,
       now: Date.now()
     };
+  }
+
+  function insertNewBatch(d, list) {
+    if (!list || !list.length) return { inserted: 0, skipped: 0 };
+    const stItem = d.prepare(`
+      INSERT OR IGNORE INTO items (path, name, dir, ext, size, mtime, duration, sr, ch, bits, category_id, rating, fav, notes, tags_text, payload_json, missing, ucs_cat_id, ucs_cat, added_at, collections_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    let inserted = 0;
+    let skipped = 0;
+    for (const entry of list) {
+      const it = entry && entry.item ? entry.item : entry;
+      if (!it || !it.path) continue;
+      const r = rowParams(it, entry && entry.json);
+      const info = stItem.run(
+        r.p, r.name, r.dir, r.ext, r.size, r.mtime, r.duration, r.sr, r.ch, r.bits,
+        r.category_id, r.rating, r.fav, r.notes, r.tagsText, r.jsonStr,
+        r.missing, r.ucsCatId, r.ucsCat, r.addedAt, r.colStr, r.now
+      );
+      if (info && info.changes > 0) inserted++;
+      else skipped++;
+    }
+    return { inserted, skipped };
   }
 
   function upsertBatch(d, list) {
@@ -378,12 +408,134 @@ function createLibraryDb(getUserDataDir) {
     };
   }
 
-  /** 2.9.0 第二阶段多 TB 级 SQLite 分页检索与排序引擎（FTS5 + 索引列过滤 + LIMIT/OFFSET） */
+  function splitSearchAlts(rawAlts, exact = false) {
+    const fts = [];
+    const likes = [];
+    const seenFts = new Set();
+    const seenLike = new Set();
+    for (const raw of (rawAlts || [])) {
+      const s = String(raw || '').trim();
+      if (!s) continue;
+      if (!/[^\x00-\x7f]/.test(s) && /[a-z0-9]/i.test(s) && s.length >= 2) {
+        const clean = s.replace(/["'()*^:]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!clean) continue;
+        let expr;
+        if (exact || clean.includes(' ')) {
+          expr = `"${clean}"`;
+        } else if (clean.length >= 3 && /^[a-z0-9]+$/.test(clean)) {
+          expr = `"${clean}"*`;
+        } else {
+          expr = `"${clean}"`;
+        }
+        if (!seenFts.has(expr)) { seenFts.add(expr); fts.push(expr); }
+      } else {
+        const lo = s.toLowerCase();
+        if (!seenLike.has(lo)) { seenLike.add(lo); likes.push(lo); }
+      }
+    }
+    return { fts, likes };
+  }
+
+  function applyAdvFilterSql(adv, where, params) {
+    if (!adv) return;
+    const dp = String(adv.durPreset || '');
+    if (dp === '0-2') where.push('(i.duration > 0 AND i.duration <= 2)');
+    else if (dp === '2-10') where.push('(i.duration > 2 AND i.duration <= 10)');
+    else if (dp === '10-60') where.push('(i.duration > 10 AND i.duration <= 60)');
+    else if (dp === '60-') where.push('(i.duration > 60)');
+    else if (dp === 'custom') {
+      if (Number.isFinite(Number(adv.durMin)) && adv.durMin !== '') { where.push('i.duration >= ?'); params.push(Number(adv.durMin)); }
+      if (Number.isFinite(Number(adv.durMax)) && adv.durMax !== '') { where.push('i.duration <= ?'); params.push(Number(adv.durMax)); }
+    }
+    if (adv.channels === '1') where.push('i.ch = 1');
+    else if (adv.channels === '2') where.push('i.ch = 2');
+    else if (adv.channels === '3+') where.push('i.ch >= 3');
+    if (adv.sampleRate === '44100') where.push('i.sr = 44100');
+    else if (adv.sampleRate === '48000') where.push('i.sr = 48000');
+    else if (adv.sampleRate === '96000+') where.push('i.sr >= 96000');
+    if (adv.bitDepth === '16' || adv.bitDepth === '24' || adv.bitDepth === '32') { where.push('i.bits = ?'); params.push(Number(adv.bitDepth)); }
+    if (adv.format) { where.push('UPPER(i.ext) = ?'); params.push(String(adv.format).toUpperCase()); }
+    if (adv.rating === '5') where.push('i.rating = 5');
+    else if (adv.rating === '4+') where.push('i.rating >= 4');
+    else if (adv.rating === '3+') where.push('i.rating >= 3');
+    else if (adv.rating === '1+') where.push('i.rating >= 1');
+    else if (adv.rating === '0') where.push('i.rating = 0');
+    if (adv.ucsCat) {
+      const u = String(adv.ucsCat).toUpperCase();
+      where.push('(UPPER(i.ucs_cat) = ? OR UPPER(i.ucs_cat_id) LIKE ? OR UPPER(i.name) LIKE ?)');
+      params.push(u, `${u}%`, `%${u}%`);
+    }
+  }
+
+  function fetchRowsByOrderedIds(d, idSlice) {
+    if (!idSlice || !idSlice.length) return [];
+    const qs = Array.from({ length: idSlice.length }, () => '?').join(',');
+    const fetched = d.prepare(`SELECT id, payload_json FROM items WHERE id IN (${qs})`).all(...idSlice);
+    const byId = new Map();
+    for (const r of fetched) byId.set(r.id, r.payload_json);
+    const out = [];
+    for (let i = 0; i < idSlice.length; i++) {
+      const p = byId.get(idSlice[i]);
+      if (p !== undefined) out.push(p);
+    }
+    return out;
+  }
+
+  function populateGroupTempIds(d, tableName, group) {
+    d.exec(`DELETE FROM ${tableName};`);
+    if (group.fts.length) {
+      const matchExpr = group.fts.join(' OR ');
+      try {
+        d.prepare(`INSERT OR IGNORE INTO ${tableName}(id) SELECT rowid FROM items_fts WHERE items_fts MATCH ?`).run(matchExpr);
+      } catch { /* fallback below if malformed */ }
+    }
+    if (group.likes.length) {
+      const clauses = [];
+      const lp = [];
+      for (const t of group.likes.slice(0, 6)) {
+        const pat = `%${t}%`;
+        clauses.push('(name LIKE ? OR dir LIKE ? OR notes LIKE ? OR tags_text LIKE ?)');
+        lp.push(pat, pat, pat, pat);
+      }
+      if (clauses.length) {
+        d.prepare(`INSERT OR IGNORE INTO ${tableName}(id) SELECT id FROM items WHERE ${clauses.join(' OR ')}`).run(...lp);
+      }
+    }
+  }
+
+  /** 3.2.1 多 TB 级 SQLite 分页检索与排序引擎（FTS5 优先 + 活跃查询有序 Int32Array LRU 缓存，深翻 1~2ms） */
   function queryPage(opts = {}) {
     const d = open();
+    const off = Math.max(0, opts.offset | 0);
+    const lim = Math.max(1, Math.min(1000, Number(opts.limit) || 200));
+
+    const cacheKey = JSON.stringify({
+      f: opts.filter || null,
+      ai: opts.aiCatIds || null,
+      cat: opts.catIds || null,
+      un: !!opts.wantUncat,
+      col: opts.colIds || null,
+      q: String(opts.search || '').trim(),
+      sg: opts.searchGlobal !== false,
+      sp: opts.searchPlan || null,
+      adv: opts.advFilter || null,
+      ap: opts.aiPaths || null,
+      sort: opts.sort || null
+    });
+
+    const cached = queryIdCache.get(cacheKey);
+    if (cached) {
+      queryIdCache.delete(cacheKey);
+      queryIdCache.set(cacheKey, cached);
+      const total = cached.length;
+      const slice = cached.subarray(off, Math.min(off + lim, total));
+      return { total, offset: off, limit: lim, rows: fetchRowsByOrderedIds(d, slice) };
+    }
+
     const where = [];
     const params = [];
     let joinFts = false;
+    let joinTemp = false;
 
     const search = String(opts.search || '').trim();
     const terms = search ? search.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8) : [];
@@ -399,7 +551,7 @@ function createLibraryDb(getUserDataDir) {
           where.push(`i.category_id IN (${ids.map(() => '?').join(',')})`);
           params.push(...ids);
         } else {
-          return { total: 0, rows: [], offset: 0, limit: Number(opts.limit) || 200 };
+          return { total: 0, rows: [], offset: off, limit: lim };
         }
       } else if (filter.type === 'category') {
         const catIds = Array.isArray(opts.catIds) ? opts.catIds.filter(Boolean) : [];
@@ -425,15 +577,27 @@ function createLibraryDb(getUserDataDir) {
 
     const plan = opts.searchPlan && Array.isArray(opts.searchPlan.groups) && opts.searchPlan.groups.length ? opts.searchPlan : null;
     if (plan) {
-      for (const g of plan.groups.slice(0, 8)) {
-        const alts = Array.isArray(g.alts) && g.alts.length ? g.alts.slice(0, 14) : [g.raw];
-        const orClauses = [];
-        for (const alt of alts) {
-          const pat = `%${String(alt).toLowerCase()}%`;
-          orClauses.push('(LOWER(i.name) LIKE ? OR LOWER(i.dir) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(i.tags_text) LIKE ? OR LOWER(i.ucs_cat_id) LIKE ?)');
-          params.push(pat, pat, pat, pat, pat);
+      const parsedGroups = plan.groups.slice(0, 8).map((g) => {
+        const alts = Array.isArray(g.alts) && g.alts.length ? g.alts.slice(0, 16) : [g.raw];
+        return splitSearchAlts(alts, !!g.exact);
+      }).filter((g) => g.fts.length || g.likes.length);
+
+      if (parsedGroups.length) {
+        const allPureFts = parsedGroups.every((g) => g.fts.length > 0 && g.likes.length === 0);
+        if (allPureFts) {
+          joinFts = true;
+          const expr = parsedGroups.map((g) => `(${g.fts.join(' OR ')})`).join(' AND ');
+          where.push('items_fts MATCH ?');
+          params.push(expr);
+        } else {
+          d.exec('CREATE TEMP TABLE IF NOT EXISTS _q_ids (id INTEGER PRIMARY KEY); CREATE TEMP TABLE IF NOT EXISTS _q_ids2 (id INTEGER PRIMARY KEY);');
+          populateGroupTempIds(d, '_q_ids', parsedGroups[0]);
+          for (let gi = 1; gi < parsedGroups.length; gi++) {
+            populateGroupTempIds(d, '_q_ids2', parsedGroups[gi]);
+            d.exec('DELETE FROM _q_ids WHERE id NOT IN (SELECT id FROM _q_ids2);');
+          }
+          joinTemp = true;
         }
-        if (orClauses.length) where.push('(' + orClauses.join(' OR ') + ')');
       }
       for (const ex of (plan.excludes || []).slice(0, 12)) {
         const pat = `%${String(ex).toLowerCase()}%`;
@@ -441,50 +605,23 @@ function createLibraryDb(getUserDataDir) {
         params.push(pat, pat, pat);
       }
     } else if (terms.length) {
-      const ftsSafe = terms.every((t) => /^[a-z0-9_\-]{2,}$/i.test(t));
-      if (ftsSafe) {
+      const parsedGroups = terms.map((t) => splitSearchAlts([t], false)).filter((g) => g.fts.length || g.likes.length);
+      if (parsedGroups.length && parsedGroups.every((g) => g.fts.length > 0 && g.likes.length === 0)) {
         joinFts = true;
         where.push('items_fts MATCH ?');
-        params.push(terms.map((t) => `"${t.replace(/"/g, '')}"*`).join(' '));
-      } else {
-        for (const t of terms) {
-          const pat = `%${t}%`;
-          where.push('(LOWER(i.name) LIKE ? OR LOWER(i.dir) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(i.tags_text) LIKE ? OR LOWER(i.ucs_cat_id) LIKE ?)');
-          params.push(pat, pat, pat, pat, pat);
+        params.push(parsedGroups.map((g) => g.fts[0]).join(' '));
+      } else if (parsedGroups.length) {
+        d.exec('CREATE TEMP TABLE IF NOT EXISTS _q_ids (id INTEGER PRIMARY KEY); CREATE TEMP TABLE IF NOT EXISTS _q_ids2 (id INTEGER PRIMARY KEY);');
+        populateGroupTempIds(d, '_q_ids', parsedGroups[0]);
+        for (let gi = 1; gi < parsedGroups.length; gi++) {
+          populateGroupTempIds(d, '_q_ids2', parsedGroups[gi]);
+          d.exec('DELETE FROM _q_ids WHERE id NOT IN (SELECT id FROM _q_ids2);');
         }
+        joinTemp = true;
       }
     }
 
-    const adv = opts.advFilter || null;
-    if (adv) {
-      const dp = String(adv.durPreset || '');
-      if (dp === '0-2') where.push('(i.duration > 0 AND i.duration <= 2)');
-      else if (dp === '2-10') where.push('(i.duration > 2 AND i.duration <= 10)');
-      else if (dp === '10-60') where.push('(i.duration > 10 AND i.duration <= 60)');
-      else if (dp === '60-') where.push('(i.duration > 60)');
-      else if (dp === 'custom') {
-        if (Number.isFinite(Number(adv.durMin)) && adv.durMin !== '') { where.push('i.duration >= ?'); params.push(Number(adv.durMin)); }
-        if (Number.isFinite(Number(adv.durMax)) && adv.durMax !== '') { where.push('i.duration <= ?'); params.push(Number(adv.durMax)); }
-      }
-      if (adv.channels === '1') where.push('i.ch = 1');
-      else if (adv.channels === '2') where.push('i.ch = 2');
-      else if (adv.channels === '3+') where.push('i.ch >= 3');
-      if (adv.sampleRate === '44100') where.push('i.sr = 44100');
-      else if (adv.sampleRate === '48000') where.push('i.sr = 48000');
-      else if (adv.sampleRate === '96000+') where.push('i.sr >= 96000');
-      if (adv.bitDepth === '16' || adv.bitDepth === '24' || adv.bitDepth === '32') { where.push('i.bits = ?'); params.push(Number(adv.bitDepth)); }
-      if (adv.format) { where.push('UPPER(i.ext) = ?'); params.push(String(adv.format).toUpperCase()); }
-      if (adv.rating === '5') where.push('i.rating = 5');
-      else if (adv.rating === '4+') where.push('i.rating >= 4');
-      else if (adv.rating === '3+') where.push('i.rating >= 3');
-      else if (adv.rating === '1+') where.push('i.rating >= 1');
-      else if (adv.rating === '0') where.push('i.rating = 0');
-      if (adv.ucsCat) {
-        const u = String(adv.ucsCat).toUpperCase();
-        where.push('(UPPER(i.ucs_cat) = ? OR UPPER(i.ucs_cat_id) LIKE ? OR UPPER(i.name) LIKE ?)');
-        params.push(u, `${u}%`, `%${u}%`);
-      }
-    }
+    applyAdvFilterSql(opts.advFilter || null, where, params);
 
     const aiPaths = Array.isArray(opts.aiPaths) && opts.aiPaths.length ? opts.aiPaths.slice(0, 400) : null;
     if (aiPaths) {
@@ -492,7 +629,9 @@ function createLibraryDb(getUserDataDir) {
       params.push(...aiPaths);
     }
 
-    const fromSql = joinFts ? 'FROM items_fts f JOIN items i ON i.id = f.rowid' : 'FROM items i';
+    const fromSql = joinTemp
+      ? 'FROM _q_ids q JOIN items i ON i.id = q.id'
+      : (joinFts ? 'FROM items_fts f JOIN items i ON i.id = f.rowid' : 'FROM items i');
     const whereSql = where.length ? ('WHERE ' + where.join(' AND ')) : '';
 
     const sortKey = String((opts.sort && opts.sort.key) || 'addedAt');
@@ -510,16 +649,331 @@ function createLibraryDb(getUserDataDir) {
     };
     const orderSql = orderMap[sortKey] || orderMap.addedAt;
 
-    const total = Number(d.prepare(`SELECT COUNT(*) AS c ${fromSql} ${whereSql}`).get(...params).c) || 0;
-    const off = Math.max(0, opts.offset | 0);
-    const lim = Math.max(1, Math.min(1000, Number(opts.limit) || 200));
-    const rows = d.prepare(`SELECT i.payload_json ${fromSql} ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`).all(...params, lim, off);
+    let idRows;
+    try {
+      idRows = d.prepare(`SELECT i.id ${fromSql} ${whereSql} ORDER BY ${orderSql}`).all(...params);
+    } catch {
+      return { total: 0, offset: off, limit: lim, rows: [] };
+    }
+
+    const total = idRows.length;
+    const ids = new Int32Array(total);
+    for (let i = 0; i < total; i++) ids[i] = idRows[i].id;
+
+    if (queryIdCache.size >= QUERY_CACHE_MAX) {
+      const oldest = queryIdCache.keys().next().value;
+      if (oldest !== undefined) queryIdCache.delete(oldest);
+    }
+    queryIdCache.set(cacheKey, ids);
+
+    const slice = ids.subarray(off, Math.min(off + lim, total));
     return {
       total,
       offset: off,
       limit: lim,
-      rows: rows.map((r) => r.payload_json)
+      rows: fetchRowsByOrderedIds(d, slice)
     };
+  }
+
+  /** 3.2.1 大库 AI 检索与 UCS 整理多路候选召回（FTS5 + UCS 索引 + 中文回退 + 目标库定向抽样） */
+  function aiCandidates(opts = {}) {
+    const d = open();
+    const limit = Math.max(20, Math.min(800, Number(opts.limit) || 450));
+    const query = String(opts.query || '').trim();
+    const rawTerms = [
+      ...(query ? query.split(/[\s,，、;；]+/) : []),
+      ...(Array.isArray(opts.keywords) ? opts.keywords : []),
+      ...(Array.isArray(opts.terms) ? opts.terms : [])
+    ];
+    const ucsCatIds = Array.isArray(opts.ucsCatIds) ? opts.ucsCatIds.filter(Boolean).slice(0, 12) : [];
+    const targetLibs = Array.isArray(opts.targetLibs) ? opts.targetLibs.filter(Boolean).slice(0, 12) : [];
+    const avoid = Array.isArray(opts.avoid) ? opts.avoid.filter(Boolean).slice(0, 12) : [];
+
+    d.exec('CREATE TEMP TABLE IF NOT EXISTS _ai_ids (id INTEGER PRIMARY KEY, prio INTEGER DEFAULT 10); DELETE FROM _ai_ids;');
+
+    const { fts, likes } = splitSearchAlts(rawTerms.slice(0, 48), false);
+
+    // 1) UCS CatID 索引召回
+    if (ucsCatIds.length) {
+      const st = d.prepare('INSERT OR IGNORE INTO _ai_ids(id, prio) SELECT id, 1 FROM items WHERE missing = 0 AND (ucs_cat_id = ? OR ucs_cat_id LIKE ?) LIMIT ?');
+      for (const cid of ucsCatIds) {
+        const up = String(cid).toUpperCase();
+        st.run(up, `${up}%`, Math.ceil(limit / 2));
+      }
+    }
+
+    // 2) FTS5 高速多词召回（分批避免过长 MATCH 表达式）
+    if (fts.length) {
+      const stFts = d.prepare('INSERT OR IGNORE INTO _ai_ids(id, prio) SELECT rowid, 2 FROM items_fts WHERE items_fts MATCH ? LIMIT ?');
+      for (let i = 0; i < Math.min(fts.length, 36); i += 12) {
+        const expr = fts.slice(i, i + 12).join(' OR ');
+        try { stFts.run(expr, limit * 2); } catch { /* ignore malformed token */ }
+      }
+    }
+
+    // 3) 非 ASCII（中/日/韩）精准回退
+    if (likes.length) {
+      const cjk = likes.filter((t) => /[^\x00-\x7f]/.test(t)).slice(0, 8);
+      if (cjk.length) {
+        const clauses = [];
+        const lp = [];
+        for (const t of cjk) {
+          const pat = `%${t}%`;
+          clauses.push('(name LIKE ? OR dir LIKE ? OR notes LIKE ? OR tags_text LIKE ?)');
+          lp.push(pat, pat, pat, pat);
+        }
+        d.prepare(`INSERT OR IGNORE INTO _ai_ids(id, prio) SELECT id, 2 FROM items WHERE missing = 0 AND (${clauses.join(' OR ')}) LIMIT ?`).run(...lp, limit * 2);
+      }
+    }
+
+    // 4) 若选定了目标库，补抽目标库代表素材（确保定向翻库有候选）
+    if (targetLibs.length) {
+      const cnt = d.prepare('SELECT COUNT(*) AS c FROM _ai_ids').get().c;
+      if (cnt < limit) {
+        const clauses = [];
+        const lp = [];
+        for (const lib of targetLibs.slice(0, 6)) {
+          const seg = String(lib).split('/').pop().trim();
+          if (seg) { clauses.push('dir LIKE ?'); lp.push(`%${seg}%`); }
+        }
+        if (clauses.length) {
+          d.prepare(`INSERT OR IGNORE INTO _ai_ids(id, prio) SELECT id, 3 FROM items WHERE missing = 0 AND (${clauses.join(' OR ')}) LIMIT ?`).run(...lp, limit);
+        }
+      }
+    }
+
+    const where = ['i.missing = 0'];
+    const params = [];
+    applyAdvFilterSql(opts.advFilter || null, where, params);
+    for (const ex of avoid) {
+      const pat = `%${String(ex).toLowerCase()}%`;
+      where.push('NOT (LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(i.tags_text) LIKE ?)');
+      params.push(pat, pat, pat);
+    }
+
+    const rows = d.prepare(`
+      SELECT i.payload_json
+      FROM _ai_ids a
+      JOIN items i ON i.id = a.id
+      WHERE ${where.join(' AND ')}
+      ORDER BY a.prio ASC, i.rating DESC, i.id ASC
+      LIMIT ?
+    `).all(...params, limit);
+
+    const total = Number(d.prepare('SELECT COUNT(*) AS c FROM items WHERE missing = 0').get().c) || 0;
+    return { total, items: rows.map((r) => r.payload_json) };
+  }
+
+  /** 3.2.1 大库目录聚合清单（供 AI 智能选库路由 buildLibraryCatalog 使用） */
+  function sampleCatalog(maxDirs = 60) {
+    const d = open();
+    const rows = d.prepare('SELECT dir, COUNT(*) AS c FROM items WHERE missing = 0 AND dir != \'\' GROUP BY dir ORDER BY c DESC LIMIT ?').all(Math.max(10, Math.min(400, Number(maxDirs) * 4 || 240)));
+    return rows.map((r) => ({ dir: r.dir, count: Number(r.c) || 0 }));
+  }
+
+  /** 3.2.1 大库流式抽样条目（供 AI 定向翻库 / 深度翻库使用） */
+  function sampleItems(opts = {}) {
+    const d = open();
+    const limit = Math.max(1, Math.min(500, Number(opts.limit) || 160));
+    const offset = Math.max(0, opts.offset | 0);
+    const targetLibs = Array.isArray(opts.targetLibs) ? opts.targetLibs.filter(Boolean).slice(0, 8) : [];
+    const where = ['missing = 0'];
+    const params = [];
+    if (targetLibs.length) {
+      const clauses = [];
+      for (const lib of targetLibs) {
+        const seg = String(lib).split('/').pop().trim();
+        if (seg) { clauses.push('dir LIKE ?'); params.push(`%${seg}%`); }
+      }
+      if (clauses.length) where.push('(' + clauses.join(' OR ') + ')');
+    }
+    const whereSql = 'WHERE ' + where.join(' AND ');
+    const total = Number(d.prepare(`SELECT COUNT(*) AS c FROM items ${whereSql}`).get(...params).c) || 0;
+    const rows = d.prepare(`SELECT payload_json FROM items ${whereSql} ORDER BY id ASC LIMIT ? OFFSET ?`).all(...params, limit, offset);
+    return { total, offset, items: rows.map((r) => r.payload_json) };
+  }
+
+  /** 3.2.1 大库未建频谱索引的路径按批读取（供后台自动学习与全库索引使用） */
+  function getUnindexedSpectralPaths(limit = 600) {
+    const d = open();
+    const lim = Math.max(1, Math.min(50000, Number(limit) || 600));
+    const rows = d.prepare(`
+      SELECT i.path
+      FROM items i
+      LEFT JOIN spectral_features s ON s.path = i.path AND s.algo_ver = 2
+      WHERE i.missing = 0 AND s.path IS NULL
+      ORDER BY i.id ASC
+      LIMIT ?
+    `).all(lim);
+    return rows.map((r) => r.path);
+  }
+
+  /** 3.2.1 大库按批取丢失条目（供找回/重定位使用） */
+  function getMissingItems(limit = 10000) {
+    const d = open();
+    const lim = Math.max(1, Math.min(50000, Number(limit) || 10000));
+    const rows = d.prepare('SELECT payload_json FROM items WHERE missing != 0 ORDER BY id ASC LIMIT ?').all(lim);
+    return rows.map((r) => r.payload_json);
+  }
+
+  /** 3.2.1 大库侧栏分类/资料库/缺失批量 SQLite 事务操作 */
+  function batchOp(op = {}) {
+    const d = open();
+    const type = String(op.type || '');
+    let affected = 0;
+    d.exec('BEGIN');
+    try {
+      if (type === 'purgeMissing') {
+        const r = d.prepare('DELETE FROM items WHERE missing != 0').run();
+        affected = Number(r.changes) || 0;
+      } else if (type === 'clearCategory') {
+        const ids = Array.isArray(op.catIds) ? op.catIds.filter(Boolean) : [];
+        if (ids.length) {
+          const qs = ids.map(() => '?').join(',');
+          const rows = d.prepare(`SELECT id, payload_json FROM items WHERE category_id IN (${qs})`).all(...ids);
+          const upd = d.prepare("UPDATE items SET category_id = '', payload_json = ?, updated_at = ? WHERE id = ?");
+          const now = Date.now();
+          for (const row of rows) {
+            try {
+              const obj = JSON.parse(row.payload_json);
+              obj.categoryId = null;
+              upd.run(JSON.stringify(obj), now, row.id);
+              affected++;
+            } catch { /* ignore */ }
+          }
+        }
+      } else if (type === 'deleteCategoryItems') {
+        const ids = Array.isArray(op.catIds) ? op.catIds.filter(Boolean) : [];
+        if (ids.length) {
+          const qs = ids.map(() => '?').join(',');
+          const r = d.prepare(`DELETE FROM items WHERE category_id IN (${qs})`).run(...ids);
+          affected = Number(r.changes) || 0;
+        }
+      } else if (type === 'mergeCategories') {
+        const fromIds = Array.isArray(op.fromIds) ? op.fromIds.filter(Boolean) : [];
+        const toId = String(op.toId || '');
+        if (fromIds.length && toId) {
+          const qs = fromIds.map(() => '?').join(',');
+          const rows = d.prepare(`SELECT id, payload_json FROM items WHERE category_id IN (${qs})`).all(...fromIds);
+          const upd = d.prepare('UPDATE items SET category_id = ?, payload_json = ?, updated_at = ? WHERE id = ?');
+          const now = Date.now();
+          for (const row of rows) {
+            try {
+              const obj = JSON.parse(row.payload_json);
+              obj.categoryId = toId;
+              upd.run(toId, JSON.stringify(obj), now, row.id);
+              affected++;
+            } catch { /* ignore */ }
+          }
+        }
+      } else if (type === 'mergeCollections') {
+        const fromIds = Array.isArray(op.fromIds) ? op.fromIds.filter(Boolean) : [];
+        const toId = String(op.toId || '');
+        if (fromIds.length && toId) {
+          const fromSet = new Set(fromIds);
+          const where = fromIds.map(() => 'collections_json LIKE ?').join(' OR ');
+          const params = fromIds.map((id) => `%|${id}|%`);
+          const rows = d.prepare(`SELECT id, payload_json FROM items WHERE ${where}`).all(...params);
+          const upd = d.prepare('UPDATE items SET collections_json = ?, payload_json = ?, updated_at = ? WHERE id = ?');
+          const now = Date.now();
+          for (const row of rows) {
+            try {
+              const obj = JSON.parse(row.payload_json);
+              const next = (Array.isArray(obj.collections) ? obj.collections : []).filter((x) => !fromSet.has(x));
+              if (!next.includes(toId)) next.push(toId);
+              obj.collections = next;
+              const colStr = next.length ? ('|' + next.join('|') + '|') : '';
+              upd.run(colStr, JSON.stringify(obj), now, row.id);
+              affected++;
+            } catch { /* ignore */ }
+          }
+        }
+      } else if (type === 'deleteCollections') {
+        const ids = Array.isArray(op.colIds) ? op.colIds.filter(Boolean) : [];
+        const detachOnlyHere = !!op.detachOnlyHere;
+        if (ids.length) {
+          const remSet = new Set(ids);
+          const where = ids.map(() => 'collections_json LIKE ?').join(' OR ');
+          const params = ids.map((id) => `%|${id}|%`);
+          const rows = d.prepare(`SELECT id, payload_json FROM items WHERE ${where}`).all(...params);
+          const del = d.prepare('DELETE FROM items WHERE id = ?');
+          const upd = d.prepare('UPDATE items SET collections_json = ?, payload_json = ?, updated_at = ? WHERE id = ?');
+          const now = Date.now();
+          let detached = 0;
+          let kept = 0;
+          for (const row of rows) {
+            try {
+              const obj = JSON.parse(row.payload_json);
+              const prev = Array.isArray(obj.collections) ? obj.collections : [];
+              const next = prev.filter((x) => !remSet.has(x));
+              if (detachOnlyHere && prev.length > 0 && next.length === 0) {
+                del.run(row.id);
+                detached++;
+              } else {
+                obj.collections = next;
+                const colStr = next.length ? ('|' + next.join('|') + '|') : '';
+                upd.run(colStr, JSON.stringify(obj), now, row.id);
+                kept++;
+              }
+              affected++;
+            } catch { /* ignore */ }
+          }
+          d.exec('COMMIT');
+          invalidateQueryCache();
+          return { ok: true, affected, detached, kept };
+        }
+      } else if (type === 'markFound') {
+        const paths = Array.isArray(op.paths) ? op.paths.filter(Boolean) : [];
+        if (paths.length) {
+          const sel = d.prepare('SELECT id, payload_json FROM items WHERE path = ?');
+          const upd = d.prepare('UPDATE items SET missing = 0, payload_json = ?, updated_at = ? WHERE id = ?');
+          const now = Date.now();
+          for (const p of paths) {
+            const row = sel.get(p);
+            if (!row) continue;
+            try {
+              const obj = JSON.parse(row.payload_json);
+              obj.missing = false;
+              upd.run(JSON.stringify(obj), now, row.id);
+              affected++;
+            } catch { /* ignore */ }
+          }
+        }
+      } else if (type === 'relinkPaths') {
+        const pairs = Array.isArray(op.pairs) ? op.pairs : [];
+        if (pairs.length) {
+          const sel = d.prepare('SELECT id, payload_json FROM items WHERE path = ?');
+          const existsNew = d.prepare('SELECT id FROM items WHERE path = ?');
+          const upd = d.prepare('UPDATE items SET path = ?, name = ?, dir = ?, missing = 0, payload_json = ?, updated_at = ? WHERE id = ?');
+          const now = Date.now();
+          for (const pair of pairs) {
+            const oldP = String(pair?.oldPath || '');
+            const newP = String(pair?.newPath || '');
+            if (!oldP || !newP || oldP === newP) continue;
+            if (existsNew.get(newP)) continue;
+            const row = sel.get(oldP);
+            if (!row) continue;
+            try {
+              const obj = JSON.parse(row.payload_json);
+              const nName = path.basename(newP);
+              const nDir = path.dirname(newP);
+              obj.path = newP;
+              obj.name = nName;
+              obj.dir = nDir;
+              obj.missing = false;
+              upd.run(newP, nName, nDir, JSON.stringify(obj), now, row.id);
+              affected++;
+            } catch { /* ignore */ }
+          }
+        }
+      }
+      d.exec('COMMIT');
+      invalidateQueryCache();
+      return { ok: true, affected };
+    } catch (err) {
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
   }
 
   function saveDelta(payload) {
@@ -528,12 +982,15 @@ function createLibraryDb(getUserDataDir) {
     const deletes = Array.isArray(payload?.deletes) ? payload.deletes : [];
     const kv = payload?.kv && typeof payload.kv === 'object' ? payload.kv : null;
     const allowEmpty = payload?.allowEmpty === true;
+    const insertOnly = payload?.insertOnly === true;
 
     const prevCount = d.prepare('SELECT COUNT(*) AS c FROM items').get().c;
     if (deletes.length && deletes.length >= prevCount && upserts.length === 0 && prevCount > 0 && !allowEmpty) {
       return { ok: false, refused: 'empty-guard', prevCount };
     }
 
+    let inserted = 0;
+    let skipped = 0;
     d.exec('BEGIN');
     try {
       if (deletes.length) {
@@ -542,15 +999,24 @@ function createLibraryDb(getUserDataDir) {
           if (p) delItem.run(p);
         }
       }
-      if (upserts.length) upsertBatch(d, upserts);
+      if (upserts.length) {
+        if (insertOnly) {
+          const r = insertNewBatch(d, upserts);
+          inserted = r.inserted;
+          skipped = r.skipped;
+        } else {
+          inserted = upsertBatch(d, upserts);
+        }
+      }
       if (kv) writeKv(d, kv);
       d.exec('COMMIT');
     } catch (err) {
       d.exec('ROLLBACK');
       throw err;
     }
+    if ((insertOnly ? inserted > 0 : upserts.length > 0) || deletes.length) invalidateQueryCache();
     const nextCount = d.prepare('SELECT COUNT(*) AS c FROM items').get().c;
-    return { ok: true, count: nextCount, upserted: upserts.length, deleted: deletes.length };
+    return { ok: true, count: nextCount, upserted: inserted, inserted, skipped, deleted: deletes.length };
   }
 
   function saveFullFromJson(jsonStr, allowEmpty = false) {
@@ -575,6 +1041,7 @@ function createLibraryDb(getUserDataDir) {
       d.exec('ROLLBACK');
       throw err;
     }
+    invalidateQueryCache();
     return { ok: true, count: items.length };
   }
 
@@ -912,6 +1379,7 @@ function createLibraryDb(getUserDataDir) {
   return {
     open, migrateFromLegacyJsonIfNeeded, loadRawJson, loadMeta, loadChunk,
     getByPaths, getItemDetail, getSidebarStats, queryPage,
+    aiCandidates, sampleCatalog, sampleItems, getUnindexedSpectralPaths, getMissingItems, batchOp, invalidateQueryCache,
     saveDelta, saveFullFromJson,
     ftsSearch, stats, vacuum, exportJsonBackup, close,
     saveSpectralBatch, getSpectral, getSpectralPathSet, spectralStats,

@@ -502,6 +502,9 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
   const handle = document.getElementById('curtainHandle');
   const dockExitBtn = document.getElementById('dockExitBtn');
 
+  let savedListScrollTop = 0;
+  let wasCurtainCollapsed = false;
+
   const sync = () => {
     const docked = !!(getDockEnabled && getDockEnabled());
     const mode = docked ? 'dock' : (curtainEnabled ? 'float' : 'normal');
@@ -511,16 +514,35 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
     const cActive = curtainEnabled && !docked;
+    const nowCollapsed = cActive && curtainCollapsed;
+    const listBody = document.getElementById('listBody');
+    if (nowCollapsed && !wasCurtainCollapsed && listBody) {
+      savedListScrollTop = listBody.scrollTop || 0;
+    }
     document.body.classList.toggle('win-float-pinned', cActive);
     document.body.classList.toggle('curtain-mode', cActive);
-    document.body.classList.toggle('curtain-collapsed', cActive && curtainCollapsed);
+    document.body.classList.toggle('curtain-collapsed', nowCollapsed);
     document.body.dataset.curtainEdge = curtainEdge;
-    if (pill) pill.classList.toggle('hidden', !(cActive && curtainCollapsed));
+    if (pill) pill.classList.toggle('hidden', !nowCollapsed);
     if (handle) {
       handle.classList.toggle('hidden', !(cActive && !curtainCollapsed));
       const arrow = curtainEdge === 'bottom' ? '▼' : curtainEdge === 'left' ? '◀' : curtainEdge === 'right' ? '▶' : '▲';
       handle.textContent = `${arrow} 收起窗帘`;
     }
+    if (wasCurtainCollapsed && !nowCollapsed) {
+      const restore = () => {
+        const lb = document.getElementById('listBody');
+        if (lb && savedListScrollTop > 0 && lb.clientHeight > 0) {
+          lb.scrollTop = savedListScrollTop;
+        }
+        window.dispatchEvent(new CustomEvent('sb:curtain-expanded', { detail: { scrollTop: savedListScrollTop } }));
+      };
+      requestAnimationFrame(() => {
+        restore();
+        setTimeout(restore, 80);
+      });
+    }
+    wasCurtainCollapsed = nowCollapsed;
     return mode;
   };
 

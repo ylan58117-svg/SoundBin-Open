@@ -1,5 +1,7 @@
 'use strict';
 
+import { tr } from './i18n.js';
+
 /* ==========================================================================
    spectral-studio.js — 2.1.7 频谱相似检索引擎前端面板 + 压缩格式浏览器 FFT 提取器
    - PCM (WAV/AIFF/RF64) 由主进程 peaks-worker.js 直接 16×1024-pt FFT 并持久化到 SQLite
@@ -198,13 +200,17 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
   function scheduleIdleIndex(paths, delayMs = 4500) {
     if (idleTimer) clearTimeout(idleTimer);
     if (typeof canAutoIndex === 'function' && !canAutoIndex()) return;
-    idleTimer = setTimeout(() => {
+    idleTimer = setTimeout(async () => {
       idleTimer = 0;
       if (indexing) return;
       if (typeof canAutoIndex === 'function' && !canAutoIndex()) return;
-      const list = Array.isArray(paths) && paths.length ? paths : state.items.map((x) => x.path);
-      if (!list.length) return;
       const lim = typeof getBatchLimit === 'function' ? Math.max(50, Number(getBatchLimit()) || 600) : 600;
+      let list = Array.isArray(paths) && paths.length ? paths : state.items.map((x) => x.path);
+      if (!list.length && state.megaMode && sb) {
+        const r = await sb.invoke('library:unindexed-spectral', lim).catch(() => null);
+        if (r && r.ok && Array.isArray(r.paths)) list = r.paths;
+      }
+      if (!list.length) return;
       void startIndex(list.slice(0, lim), '后台静默', { silent: true });
     }, delayMs);
   }
@@ -268,10 +274,14 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
 
     const stats = res?.stats || await sb.invoke('spectral:stats').catch(() => ({ indexed: 0, total: state.items.length }));
     const indexed = stats?.indexed || 0;
-    const totalItems = state.items.length || stats?.total || 0;
+    const totalItems = (state.megaMode ? (stats?.total || state.megaTotal || 0) : state.items.length) || stats?.total || 0;
     if (!opts.noAutoKick && !indexing && indexed < Math.min(totalItems, 260)) {
-      const scope = (state.view.length ? state.view : state.items).slice(0, 260).map((x) => x.path);
-      void startIndex(scope, '当前列表', { silent: true });
+      let scope = (state.view.length ? state.view : state.items).slice(0, 260).map((x) => x.path);
+      if (state.megaMode && scope.length < 40 && sb) {
+        const uRes = await sb.invoke('library:unindexed-spectral', 260).catch(() => null);
+        if (uRes && uRes.ok && Array.isArray(uRes.paths) && uRes.paths.length) scope = uRes.paths;
+      }
+      if (scope.length) void startIndex(scope, '当前列表', { silent: true });
     }
 
     body.textContent = '';
@@ -280,7 +290,7 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
     const head = document.createElement('div');
     head.className = 'sim-head spec-head-card';
     const tagsList = (blendInfo?.tags || tInfo?.tags || []);
-    const tagsHtml = tagsList.map((tg) => `<span class="spec-tag">${tg}</span>`).join('');
+    const tagsHtml = tagsList.map((tg) => `<span class="spec-tag">${tr(tg)}</span>`).join('');
     const progPct = lastProgress?.total ? Math.round((lastProgress.done / lastProgress.total) * 100) : 15;
     const pctA = Math.round((1 - blendAlpha) * 100);
     const pctB = 100 - pctA;
@@ -306,7 +316,7 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
     head.innerHTML = [
       `<div class="spec-target-top">`,
       `  <div class="spec-target-info"><div class="sim-target" title="${target.path.replace(/"/g, '&quot;')}">${blendOpen ? '<span class="spec-blend-badge a">A</span> ' : ''}${target.name}</div>`,
-      `  <div class="setting-desc">时长 ${fmtTC(tInfo?.duration || target.meta?.duration || 0)}${target.ucsCatId ? ` · UCS ${target.ucsCatId}` : ''}</div></div>`,
+      `  <div class="setting-desc">${tr('时长')} ${fmtTC(tInfo?.duration || target.meta?.duration || 0)}${target.ucsCatId ? ` · UCS ${target.ucsCatId}` : ''}</div></div>`,
       `  <div class="spec-target-bars">${miniSpecBarsHtml(blendInfo?.bands || tInfo?.bands, 24)}</div>`,
       `</div>`,
       blendCardHtml,
@@ -389,14 +399,15 @@ export function initSpectralStudio({ sb, state, dom, selectItem, startDragOut, h
       row.className = 'sim-row spec-row' + (pct >= 90 ? ' close' : '');
       row.dataset.path = m.it.path;
       row.draggable = true;
-      row.title = `${m.it.path}\n音色 ${Math.round(m.timbre * 100)}% · 包络 ${Math.round(m.env * 100)}% · 声学 ${(m.tags || []).join('/')}\n点一下试听；直接按住拖入 DAW（自动带修剪/淡入淡出/变调/FX）`;
+      const locTags = (m.tags || []).map((tg) => tr(tg));
+      row.title = `${m.it.path}\n${tr('音色')} ${Math.round(m.timbre * 100)}% · ${tr('包络')} ${Math.round(m.env * 100)}% · ${tr('声学')} ${locTags.join('/')}\n${tr('点一下试听；直接按住拖入 DAW（自动带修剪/淡入淡出/变调/FX）')}`;
       const editInfo = (typeof window.__sbGetItemEditInfo === 'function') ? window.__sbGetItemEditInfo(m.it) : null;
       const editBadgeHtml = editInfo && editInfo.modified
         ? `<span class="badge-trim badge-side-edited" title="${String(editInfo.title || '').replace(/"/g, '&quot;')}">${editInfo.label}</span>`
         : '';
       row.innerHTML = [
         `<span class="sim-rank">${i + 1}</span>`,
-        `<div class="spec-row-main"><div class="sim-name">${m.it.name}${editBadgeHtml}</div><div class="spec-row-sub">${(m.tags || []).slice(0, 2).join(' · ')} · ${fmtDur(m.it.meta?.duration || 0)}</div></div>`,
+        `<div class="spec-row-main"><div class="sim-name">${m.it.name}${editBadgeHtml}</div><div class="spec-row-sub">${locTags.slice(0, 2).join(' · ')} · ${fmtDur(m.it.meta?.duration || 0)}</div></div>`,
         `<div class="spec-row-bars">${miniSpecBarsHtml(m.bands, 15)}</div>`,
         `<span class="sim-bar"><i style="width:${pct}%"></i></span>`,
         `<span class="sim-score">${pct}%</span>`,

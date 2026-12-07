@@ -122,10 +122,12 @@ import {
   planSmartRelink
 } from './studio-enhancements.js';
 import { initAbCompare } from './ab-compare.js';
+import { initAudioOutput, AUDIO_OUT_KEY } from './audio-output.js';
 import { initI18n, getLang, setLang, isEn, tr, tPair, localizeErr, onLangChange, applyDomI18n, LANG_META } from './i18n.js';
 
 import { SYNTH_DEFAULTS, clampSynth, decodeBuffer, buildBed, buildTexture, clampTexture } from './synth.js';
 let studioAbCtl = null;
+let studioAudioOutCtl = null;
 
 const sb = window.sb;
 
@@ -542,9 +544,13 @@ function scheduleSave() {
 
 const lastSavedItemJson = new Map(); // 2.9.0 仅存短签名 itemSaveSig（非整条 JSON），内存直降 95%
 const pendingDirtyPaths = new Set();
+const pendingDirtyItems = new Map(); // 3.3.1 跨 megaMode 切换保底引用，防止已探针元数据因 byPath.clear 丢失
 const pendingDeletedPaths = new Set();
 let dbBaselineSynced = false;
 let dbFlushInFlight = false;
+let dbFlushPromise = null;
+let kvCategoriesDirty = false;
+let megaImportBatchNo = 0;
 
 function buildUpsertEntry(it) {
   const str = serializeItemCached(it);
@@ -581,44 +587,97 @@ function buildLibraryKv() {
 }
 
 /**
- * 2.1.4 分片 SQLite 增量落盘：每次最多写 1000 行（~8ms），大库导入期间绝不阻塞主进程音频流与界面帧率。
+ * 2.1.4 / 3.3.1 分片 SQLite 无损增量落盘：
+ * - 非 drain 模式每次最多写 2000 行，绝不阻塞主进程音频流与界面帧率；
+ * - drainAll 模式严格等待前序写盘完成，将所有脏条目（及可选全量 state.items）顺序 100% 写入 SQLite，
+ *   并在最后一批落盘最新完整 kv（categories/collections/settings），杜绝丢行与孤儿分类。
  */
-async function flushDirtyDbChunk(drainAll = false) {
-  if (!libraryReady || dbFlushInFlight) return;
-  if (!pendingDirtyPaths.size && !drainAll) return;
-  dbFlushInFlight = true;
-  try {
-    do {
-      const batchPaths = [];
-      for (const p of pendingDirtyPaths) {
-        batchPaths.push(p);
-        pendingDirtyPaths.delete(p);
-        if (batchPaths.length >= 1000) break;
-      }
-      if (!batchPaths.length) break;
-      const upserts = [];
-      for (const p of batchPaths) {
-        const it = state.byPath.get(p);
-        if (!it) continue;
-        const sig = itemSaveSig(it);
-        if (!dbBaselineSynced || lastSavedItemJson.get(p) !== sig) {
-          upserts.push(buildUpsertEntry(it));
-        }
-      }
-      if (upserts.length) {
-        const res = await sb.invoke('library:save-delta', { upserts, deletes: [], kv: buildLibraryKv(), allowEmpty: false });
-        if (res && res.ok) {
-          for (const u of upserts) lastSavedItemJson.set(u.item.path, u.sig);
-          if (state.items.length) emptyByUser = false;
-        }
-      }
-      if (drainAll && pendingDirtyPaths.size > 0) {
-        await new Promise((r) => setTimeout(r, 16));
-      }
-    } while (drainAll && pendingDirtyPaths.size > 0);
-  } catch { /* retry on next save */ } finally {
-    dbFlushInFlight = false;
+async function flushDirtyDbChunk(drainAll = false, { forceAllItems = false, writeKv = drainAll } = {}) {
+  if (!libraryReady) return { ok: false, written: 0, count: 0 };
+  if (dbFlushInFlight) {
+    if (!drainAll && !forceAllItems) return { ok: true, written: 0, count: 0, skippedBusy: true };
+    if (dbFlushPromise) {
+      try { await dbFlushPromise; } catch { /* ignore */ }
+    }
   }
+  if (forceAllItems && !state.megaMode) {
+    for (let i = 0; i < state.items.length; i++) {
+      const it = state.items[i];
+      if (!it || !it.path) continue;
+      const sig = itemSaveSig(it);
+      if (!dbBaselineSynced || lastSavedItemJson.get(it.path) !== sig) {
+        pendingDirtyPaths.add(it.path);
+      }
+    }
+  }
+  if (!pendingDirtyPaths.size && !writeKv) return { ok: true, written: 0, count: state.megaTotal || 0 };
+
+  let written = 0;
+  let lastCount = state.megaTotal || 0;
+  let okAll = true;
+  dbFlushInFlight = true;
+  const run = (async () => {
+    try {
+      const CHUNK = 2000;
+      let chunks = 0;
+      do {
+        const batchPaths = [];
+        for (const p of pendingDirtyPaths) {
+          batchPaths.push(p);
+          pendingDirtyPaths.delete(p);
+          if (batchPaths.length >= CHUNK) break;
+        }
+        const upserts = [];
+        for (const p of batchPaths) {
+          const it = state.byPath.get(p) || pendingDirtyItems.get(p);
+          if (!it) { pendingDirtyItems.delete(p); continue; }
+          const sig = itemSaveSig(it);
+          if (forceAllItems || !dbBaselineSynced || lastSavedItemJson.get(p) !== sig) {
+            upserts.push(buildUpsertEntry(it));
+          } else {
+            pendingDirtyItems.delete(p);
+          }
+        }
+        const moreLeft = drainAll && pendingDirtyPaths.size > 0;
+        const shouldWriteKv = !moreLeft && (writeKv || kvCategoriesDirty);
+        if (upserts.length || shouldWriteKv) {
+          const res = await sb.invoke('library:save-delta', {
+            upserts,
+            deletes: [],
+            kv: shouldWriteKv ? buildLibraryKv() : null,
+            allowEmpty: false
+          });
+          if (res && res.ok) {
+            for (const u of upserts) {
+              lastSavedItemJson.set(u.item.path, u.sig);
+              pendingDirtyItems.delete(u.item.path);
+            }
+            if (shouldWriteKv) kvCategoriesDirty = false;
+            written += upserts.length;
+            if (Number.isFinite(Number(res.count))) lastCount = Number(res.count);
+            if (state.items.length || lastCount > 0) emptyByUser = false;
+          } else {
+            // 落盘失败：放回脏集合，绝不默默丢失
+            for (const u of upserts) pendingDirtyPaths.add(u.item.path);
+            okAll = false;
+            break;
+          }
+        }
+        chunks++;
+        if (moreLeft) {
+          await new Promise((r) => setTimeout(r, chunks % 4 === 0 ? 12 : 0));
+        }
+      } while (drainAll && pendingDirtyPaths.size > 0);
+    } catch {
+      okAll = false;
+    } finally {
+      dbFlushInFlight = false;
+      dbFlushPromise = null;
+    }
+    return { ok: okAll, written, count: lastCount };
+  })();
+  dbFlushPromise = run;
+  return run;
 }
 
 async function saveLibraryNow() {
@@ -1178,8 +1237,8 @@ function getItemEditInfo(it) {
   return {
     modified: true,
     parts,
-    label: '已更改',
-    title: `已更改：${parts.join(' · ')}（拖入 DAW 自动生效）`
+    label: tr('已更改'),
+    title: tr(`已更改：${parts.join(' · ')}（拖入 DAW 自动生效）`)
   };
 }
 window.__sbGetItemEditInfo = getItemEditInfo;
@@ -2398,6 +2457,8 @@ const MEGA_PAGE_SIZE = 200;
 const MEGA_CACHE_MAX_PAGES = 20;
 const megaPageCache = new Map();
 const megaPageInflight = new Set();
+let megaDesiredPages = [];
+let megaPumpRunning = false;
 let megaQuerySeq = 0;
 let megaViewKey = '';
 
@@ -2472,18 +2533,62 @@ function buildMegaQueryOpts(offset = 0, limit = MEGA_PAGE_SIZE) {
 function clearMegaPageCache() {
   megaPageCache.clear();
   megaPageInflight.clear();
+  megaDesiredPages = [];
 }
 
+let _megaStatsInflight = null;
 async function refreshMegaStats() {
   if (!state.megaMode) return null;
+  if (_megaStatsInflight) return _megaStatsInflight;
   const aiCatIds = [AI_ROOT_ID, ...categoryDescendantIds(AI_ROOT_ID)];
-  const res = await sb.invoke('library:sidebar-stats', { aiCatIds }).catch(() => null);
-  if (res && res.ok) {
-    state.megaStats = res;
-    renderSidebar();
-    scheduleStats();
+  _megaStatsInflight = sb.invoke('library:sidebar-stats', { aiCatIds })
+    .catch(() => null)
+    .then((res) => {
+      if (res && res.ok) {
+        state.megaStats = res;
+        if (state.filter && state.filter.type === 'all' && !state.search.trim() && countActiveAdvFilters(state.advFilter) === 0 && !aiRankMap()) {
+          state.megaTotal = Number(res.total) || 0;
+        }
+        renderSidebar();
+        scheduleStats();
+      }
+      return res;
+    })
+    .finally(() => { _megaStatsInflight = null; });
+  return _megaStatsInflight;
+}
+
+/** 3.2.1 仅拉取最新可见页 + 前后 1 页预取，快速拖滚动条自动丢弃沿途过期页防 IPC 堵车 */
+function requestMegaPages(pages) {
+  if (!state.megaMode) return;
+  const maxPage = state.megaTotal > 0 ? Math.max(0, Math.ceil(state.megaTotal / MEGA_PAGE_SIZE) - 1) : 0;
+  const next = [];
+  for (const p of pages) {
+    if (!Number.isInteger(p) || p < 0) continue;
+    if (state.megaTotal > 0 && p > maxPage) continue;
+    const key = `${megaViewKey}|${p}`;
+    if (megaPageCache.has(key) || next.includes(p)) continue;
+    next.push(p);
   }
-  return res;
+  megaDesiredPages = next;
+  if (!megaPumpRunning && megaDesiredPages.length) void pumpMegaPages();
+}
+
+async function pumpMegaPages() {
+  if (megaPumpRunning) return;
+  megaPumpRunning = true;
+  try {
+    while (state.megaMode && megaDesiredPages.length) {
+      const seq = megaQuerySeq;
+      const pageIdx = megaDesiredPages.shift();
+      const cacheKey = `${megaViewKey}|${pageIdx}`;
+      if (megaPageCache.has(cacheKey) || megaPageInflight.has(cacheKey)) continue;
+      await ensureMegaPage(pageIdx, { seq });
+    }
+  } finally {
+    megaPumpRunning = false;
+    if (state.megaMode && megaDesiredPages.length) void pumpMegaPages();
+  }
 }
 
 async function ensureMegaPage(pageIdx, { seq = megaQuerySeq } = {}) {
@@ -2552,12 +2657,40 @@ async function hydratePathsFromDb(paths) {
   }
 }
 
+function hydrateJsonRowsIntoCache(jsonRows) {
+  const out = [];
+  for (const rawStr of (jsonRows || [])) {
+    try {
+      const raw = typeof rawStr === 'string' ? JSON.parse(rawStr) : rawStr;
+      if (!raw || !raw.path) continue;
+      let it = state.byPath.get(raw.path);
+      if (!it) {
+        it = hydrateRawItem(raw);
+        if (it) {
+          state.byPath.set(it.path, it);
+          lastSavedItemJson.set(it.path, itemSaveSig(it));
+        }
+      }
+      if (it) out.push(it);
+    } catch { /* skip malformed */ }
+  }
+  return out;
+}
+
+async function fetchMegaAiCandidates(opts = {}) {
+  const res = await sb.invoke('library:ai-candidates', opts).catch(() => null);
+  if (!res || !res.ok) return { total: Number(state.megaStats?.total) || 0, items: [] };
+  return {
+    total: Number(res.total) || Number(state.megaStats?.total) || 0,
+    items: hydrateJsonRowsIntoCache(res.items || [])
+  };
+}
+
 function getMegaRow(idx) {
   const pageIdx = Math.floor(idx / MEGA_PAGE_SIZE);
   const cacheKey = `${megaViewKey}|${pageIdx}`;
   const page = megaPageCache.get(cacheKey);
   if (page) return page[idx - pageIdx * MEGA_PAGE_SIZE] || null;
-  void ensureMegaPage(pageIdx);
   return null;
 }
 
@@ -2815,12 +2948,45 @@ function categoryOf(it) {
   return c ? c.name : UNCATEGORIZED;
 }
 
+let _catIdSeq = 0;
 function newCategoryId() {
-  return 'cat_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  _catIdSeq = (_catIdSeq + 1) & 0xfffff;
+  return 'cat_' + Date.now().toString(36) + _catIdSeq.toString(36) + Math.random().toString(36).slice(2, 5);
+}
+
+let _catByIdMap = new Map();
+let _catByIdRef = null;
+let _catByIdLen = -1;
+let _catByIdFirst = null;
+let _catByIdLast = null;
+
+function _ensureCatByIdMap() {
+  const arr = state.categories;
+  const len = arr.length;
+  const first = len ? arr[0] : null;
+  const last = len ? arr[len - 1] : null;
+  if (_catByIdRef === arr && _catByIdLen === len && _catByIdFirst === first && _catByIdLast === last) {
+    return _catByIdMap;
+  }
+  const m = new Map();
+  for (let i = 0; i < len; i++) {
+    const c = arr[i];
+    if (c && c.id) m.set(c.id, c);
+  }
+  _catByIdMap = m;
+  _catByIdRef = arr;
+  _catByIdLen = len;
+  _catByIdFirst = first;
+  _catByIdLast = last;
+  return m;
 }
 
 function categoryById(id) {
-  return state.categories.find((c) => c.id === id) || null;
+  if (!id) return null;
+  const m = _ensureCatByIdMap();
+  const hit = m.get(id);
+  if (hit) return hit;
+  return null;
 }
 
 function categoryName(id) {
@@ -2978,14 +3144,36 @@ function repairCategoryTree() {
   }
 }
 
+let _collapsedSet = new Set();
+let _collapsedRef = null;
+let _collapsedLen = -1;
+
+function _ensureCollapsedSet() {
+  const arr = state.collapsedCats;
+  const len = arr ? arr.length : 0;
+  if (_collapsedRef === arr && _collapsedLen === len) return _collapsedSet;
+  _collapsedSet = new Set(arr || []);
+  _collapsedRef = arr;
+  _collapsedLen = len;
+  return _collapsedSet;
+}
+
 function isCatCollapsed(id) {
-  return state.collapsedCats.includes(id);
+  return _ensureCollapsedSet().has(id);
 }
 
 function setCatCollapsed(id, on) {
-  const i = state.collapsedCats.indexOf(id);
-  if (on && i < 0) state.collapsedCats.push(id);
-  if (!on && i >= 0) state.collapsedCats.splice(i, 1);
+  const set = _ensureCollapsedSet();
+  if (on && !set.has(id)) {
+    state.collapsedCats.push(id);
+    set.add(id);
+    _collapsedLen = state.collapsedCats.length;
+  } else if (!on && set.has(id)) {
+    const i = state.collapsedCats.indexOf(id);
+    if (i >= 0) state.collapsedCats.splice(i, 1);
+    set.delete(id);
+    _collapsedLen = state.collapsedCats.length;
+  }
 }
 
 /** 让某个分类可见：把它的祖先都展开。 */
@@ -3277,6 +3465,16 @@ function doDeleteCategory(id, opts = {}) {
   for (const it of state.items) {
     if (it.categoryId === id) it.categoryId = null;
   }
+  if (state.megaMode) {
+    for (const it of state.byPath.values()) {
+      if (it && it.categoryId === id) it.categoryId = null;
+    }
+    if (!opts.skipDbOp) {
+      sb.invoke('library:batch-op', { type: 'clearCategory', catIds: [id] })
+        .then(() => { void refreshMegaStats(); computeView(); scheduleRender(); })
+        .catch(() => {});
+    }
+  }
   if (state.filter.type === 'category' && state.filter.value === id) {
     state.filter = { type: 'all', value: null };
     computeView();
@@ -3294,6 +3492,7 @@ function doDeleteCategory(id, opts = {}) {
 // 空分类的判定看子树计数：父分类自己没音频、子分类也全空，就一起算空。
 
 function missingItemCount() {
+  if (state.megaMode && state.megaStats) return Number(state.megaStats.missing) || 0;
   let n = 0;
   for (const it of state.items) if (it.missing) n++;
   return n;
@@ -3589,6 +3788,26 @@ function applyHoverAudition() {
 
 /** 把 missing 的条目从清单里摘掉（不删磁盘文件，可撤销）。 */
 function purgeMissingItems(opts = {}) {
+  if (state.megaMode) {
+    const cnt = missingItemCount();
+    if (!cnt) {
+      if (!opts.quiet) toast('没有已丢失的音频');
+      return { count: 0, undo: null };
+    }
+    sb.invoke('library:batch-op', { type: 'purgeMissing' }).then((r) => {
+      const removed = (r && r.ok) ? (Number(r.affected) || cnt) : 0;
+      for (const [p, it] of state.byPath.entries()) {
+        if (it && it.missing) state.byPath.delete(p);
+      }
+      clearMegaPageCache();
+      void refreshMegaStats();
+      computeView();
+      scheduleRender();
+      renderCleanupStats();
+      if (!opts.quiet) toast(`已清除 ${removed} 条已丢失的音频`);
+    }).catch(() => {});
+    return { count: cnt, undo: null };
+  }
   const targets = state.items.filter((it) => it.missing);
   if (!targets.length) {
     if (!opts.quiet) toast('没有已丢失的音频');
@@ -3840,10 +4059,20 @@ function clipCacheKeysDrop(oldPath) {
   }
 }
 
-/** 重新 stat 一遍丢失的素材；还存在的就地恢复（2.8.0 分块全量扫完，插盘一次恢复全部）。 */
+async function getMissingItemsForRelink(scopeItems = null) {
+  if (Array.isArray(scopeItems)) return scopeItems.filter((it) => it && it.missing);
+  if (state.megaMode) {
+    const r = await sb.invoke('library:missing-items', 10000).catch(() => null);
+    if (r && r.ok && Array.isArray(r.items)) return hydrateJsonRowsIntoCache(r.items).filter((it) => it && it.missing);
+    return [];
+  }
+  return missingItems();
+}
+
+/** 重新 stat 一遍丢失的素材；还存在的就地恢复（2.8.0 分块全量扫完，插盘一次恢复全部；3.2.1 适配大库）。 */
 async function relinkMissing({ silent = false, limit = 0 } = {}) {
   if (relinkBusy) return 0;
-  const miss = missingItems();
+  const miss = await getMissingItemsForRelink();
   if (!miss.length) {
     if (!silent) toast('没有丢失的素材');
     return 0;
@@ -3852,6 +4081,7 @@ async function relinkMissing({ silent = false, limit = 0 } = {}) {
   try {
     const todo = limit > 0 ? miss.slice(0, limit) : miss;
     let found = 0;
+    const foundPaths = [];
     const CHUNK = 1000;
     for (let off = 0; off < todo.length; off += CHUNK) {
       const slice = todo.slice(off, off + CHUNK);
@@ -3859,18 +4089,23 @@ async function relinkMissing({ silent = false, limit = 0 } = {}) {
       for (let i = 0; i < slice.length; i++) {
         if (flags && flags[i]) {
           slice[i].missing = false;
+          foundPaths.push(slice[i].path);
           found++;
         }
       }
       if (off + CHUNK < todo.length) await new Promise((r) => setTimeout(r, 4));
     }
     if (found) {
+      if (state.megaMode) {
+        await sb.invoke('library:batch-op', { type: 'markFound', paths: foundPaths }).catch(() => {});
+        await refreshMegaStats();
+      }
       computeView();
       renderSidebar();
       scheduleRender();
       scheduleSave();
       if (!silent) {
-        const left = missingItems().length;
+        const left = missingItemCount();
         toast(`找回了 ${found} 条${left ? `，还剩 ${left} 条没找到` : '，全部齐了'}`);
       }
     } else if (!silent) {
@@ -3887,7 +4122,7 @@ async function relinkMissing({ silent = false, limit = 0 } = {}) {
  * 找不到再按同名+同大小兜底；同时迁移 SQLite 频谱索引、派生记录与收集篮路径。
  */
 async function relinkFromFolder(scopeItems = null, scopeLabel = '') {
-  const miss = Array.isArray(scopeItems) ? scopeItems.filter((it) => it && it.missing) : missingItems();
+  const miss = await getMissingItemsForRelink(scopeItems);
   if (!miss.length) {
     toast(scopeLabel ? `「${scopeLabel}」里没有丢失的素材` : '没有丢失的素材');
     return;
@@ -3901,7 +4136,7 @@ async function relinkFromFolder(scopeItems = null, scopeLabel = '') {
 async function relinkFromRoot(rootOrRoots, scopeMissing = null) {
   const roots = (Array.isArray(rootOrRoots) ? rootOrRoots : [rootOrRoots]).filter((r) => typeof r === 'string' && r);
   if (!roots.length) return { matched: 0, total: 0 };
-  const miss = Array.isArray(scopeMissing) ? scopeMissing.filter((it) => it && it.missing) : missingItems();
+  const miss = await getMissingItemsForRelink(scopeMissing);
   if (!miss.length) {
     toast('没有丢失的素材');
     return { matched: 0, total: 0 };
@@ -3955,6 +4190,11 @@ function applyRelinkPairs(pairs, nameOnly = 0) {
     }
   }
   if (movedPairs.length) {
+    if (state.megaMode) {
+      sb.invoke('library:batch-op', { type: 'relinkPaths', pairs: movedPairs })
+        .then(() => { void refreshMegaStats(); computeView(); scheduleRender(); })
+        .catch(() => {});
+    }
     sb.invoke('db:relink-paths', movedPairs).catch(() => {});
     if (studioWorkflowCtl && typeof studioWorkflowCtl.relinkPaths === 'function') {
       studioWorkflowCtl.relinkPaths(movedPairs);
@@ -4423,8 +4663,8 @@ function categoryRow(id, name, n, color, opts = {}) {
 let catSortMode = (() => { try { return localStorage.getItem('sbCatSortV1') || 'custom'; } catch { return 'custom'; } })();
 let catSearchQuery = '';
 
-function sortCatSiblings(list, totalMap) {
-  const idxMap = new Map(state.categories.map((c, i) => [c.id, i]));
+function sortCatSiblings(list, totalMap, idxMap) {
+  const orderMap = idxMap || new Map(state.categories.map((c, i) => [c.id, i]));
   return list.slice().sort((a, b) => {
     const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
     if (pinDiff) return pinDiff;
@@ -4433,8 +4673,8 @@ function sortCatSiblings(list, totalMap) {
       const d = (totalMap.get(b.id) || 0) - (totalMap.get(a.id) || 0);
       if (d) return d;
     }
-    const oa = Number.isFinite(a.order) ? a.order : (idxMap.get(a.id) ?? 0) * 10;
-    const ob = Number.isFinite(b.order) ? b.order : (idxMap.get(b.id) ?? 0) * 10;
+    const oa = Number.isFinite(a.order) ? a.order : (orderMap.get(a.id) ?? 0) * 10;
+    const ob = Number.isFinite(b.order) ? b.order : (orderMap.get(b.id) ?? 0) * 10;
     return oa - ob;
   });
 }
@@ -4458,6 +4698,8 @@ function renderCategories() {
 
   const frag = document.createDocumentFragment();
   const ix = categoryTreeIndex();
+  const idxMap = new Map();
+  for (let i = 0; i < state.categories.length; i++) idxMap.set(state.categories[i].id, i);
   const q = catSearchQuery.trim().toLowerCase();
 
   // 搜索过滤：命中任意子分类时自动保留并展开其全部祖先路径
@@ -4478,12 +4720,12 @@ function renderCategories() {
     }
   }
 
-  const roots = sortCatSiblings(ix.roots, ix.total);
+  const roots = sortCatSiblings(ix.roots, ix.total, idxMap);
 
   const walk = (cat, depth) => {
     if (visibleSet && !visibleSet.has(cat.id)) return;
     const rawKids = ix.kidsOf.get(cat.id) || [];
-    const kids = sortCatSiblings(visibleSet ? rawKids.filter((k) => visibleSet.has(k.id)) : rawKids, ix.total);
+    const kids = sortCatSiblings(visibleSet ? rawKids.filter((k) => visibleSet.has(k.id)) : rawKids, ix.total, idxMap);
     const collapsed = !q && kids.length > 0 && isCatCollapsed(cat.id);
     frag.appendChild(categoryRow(cat.id, cat.name, ix.total.get(cat.id) || 0, colorForCategory(cat.name), {
       depth,
@@ -4816,6 +5058,24 @@ function mergeCollections(ids) {
   const at = state.collections.indexOf(merged);
   if (at > 0) { state.collections.splice(at, 1); state.collections.unshift(merged); }
 
+  if (state.megaMode) {
+    for (const it of state.byPath.values()) {
+      if (!it || !Array.isArray(it.collections)) continue;
+      if (ids.some((id) => it.collections.includes(id))) {
+        it.collections = it.collections.filter((id) => !ids.includes(id));
+        if (!it.collections.includes(merged.id)) it.collections.push(merged.id);
+      }
+    }
+    sb.invoke('library:batch-op', { type: 'mergeCollections', fromIds: ids, toId: merged.id }).then((r) => {
+      const cnt = (r && r.ok) ? (Number(r.affected) || 0) : 0;
+      clearMegaPageCache();
+      void refreshMegaStats();
+      computeView();
+      scheduleRender();
+      toast(`合并 ${cols.length} 个资料库为「${name}」，共 ${cnt} 个音频`);
+    }).catch(() => {});
+  }
+
   clearSideSelection();
   state.filter = { type: 'collection', value: merged.id };
   computeView();
@@ -4823,7 +5083,7 @@ function mergeCollections(ids) {
   renderSidebar();
   scheduleRender();
   scheduleSave();
-  toast(`合并 ${cols.length} 个资料库为「${name}」，共 ${members.length} 个音频`);
+  if (!state.megaMode) toast(`合并 ${cols.length} 个资料库为「${name}」，共 ${members.length} 个音频`);
 }
 
 function deleteCollections(ids) {
@@ -4839,6 +5099,30 @@ function deleteCollections(ids) {
   if (!snaps.length) return;
 
   const removedIds = new Set(snaps.map((s) => s.col.id));
+  if (state.megaMode) {
+    for (const s of snaps) doDeleteCollection(s.col.id, { quiet: true, skipDbOp: true });
+    sb.invoke('library:batch-op', { type: 'deleteCollections', colIds: [...removedIds], detachOnlyHere: true }).then((r) => {
+      clearMegaPageCache();
+      void refreshMegaStats();
+      computeView();
+      renderSidebar();
+      scheduleRender();
+      const det = (r && r.ok) ? (Number(r.detached) || 0) : 0;
+      const kept = (r && r.ok) ? (Number(r.kept) || 0) : 0;
+      const parts = [];
+      if (det) parts.push(`${det} 个音频一并移除`);
+      if (kept > 0) parts.push(`${kept} 个仍在其他资料库`);
+      toast(`已删除 ${snaps.length} 个资料库${parts.length ? `，${parts.join('，')}` : ''}`);
+    }).catch(() => {});
+    clearSideSelection();
+    state.filter = { type: 'all', value: null };
+    computeView();
+    renderSidebar();
+    scheduleRender();
+    scheduleSave();
+    return;
+  }
+
   const losing = state.items.filter((it) => it.collections.some((id) => removedIds.has(id)));
   const onlyHere = losing.filter((it) => it.collections.every((id) => removedIds.has(id)));
   const snap = detachItems(onlyHere);
@@ -4894,6 +5178,20 @@ function mergeCategories(ids) {
   const at = state.categories.indexOf(merged);
   if (at > 0) { state.categories.splice(at, 1); state.categories.unshift(merged); }
 
+  if (state.megaMode) {
+    for (const it of state.byPath.values()) {
+      if (it && allowed.includes(it.categoryId)) it.categoryId = merged.id;
+    }
+    sb.invoke('library:batch-op', { type: 'mergeCategories', fromIds: allowed, toId: merged.id }).then((r) => {
+      const cnt = (r && r.ok) ? (Number(r.affected) || 0) : 0;
+      clearMegaPageCache();
+      void refreshMegaStats();
+      computeView();
+      scheduleRender();
+      toast(`合并 ${cats.length} 个分类为「${name}」，共 ${cnt} 个音频`);
+    }).catch(() => {});
+  }
+
   clearSideSelection();
   state.filter = { type: 'category', value: merged.id };
   computeView();
@@ -4901,7 +5199,7 @@ function mergeCategories(ids) {
   renderSidebar();
   scheduleRender();
   scheduleSave();
-  toast(`合并 ${cats.length} 个分类为「${name}」，共 ${members.length} 个音频`);
+  if (!state.megaMode) toast(`合并 ${cats.length} 个分类为「${name}」，共 ${members.length} 个音频`);
 }
 
 function deleteCategories(ids) {
@@ -4920,6 +5218,29 @@ function deleteCategories(ids) {
   if (!snaps.length) return;
 
   const removedIds = new Set(snaps.map((s) => s.cat.id));
+  if (state.megaMode) {
+    for (const s of snaps) doDeleteCategory(s.cat.id, { quiet: true, skipDbOp: true });
+    sb.invoke('library:batch-op', { type: 'deleteCategoryItems', catIds: [...removedIds] }).then((r) => {
+      for (const [p, it] of state.byPath.entries()) {
+        if (it && removedIds.has(it.categoryId)) state.byPath.delete(p);
+      }
+      clearMegaPageCache();
+      void refreshMegaStats();
+      computeView();
+      renderSidebar();
+      scheduleRender();
+      const cnt = (r && r.ok) ? (Number(r.affected) || 0) : 0;
+      toast(`已删除 ${snaps.length} 个分类${cnt ? `，${cnt} 个音频一并移除` : ''}`);
+    }).catch(() => {});
+    clearSideSelection();
+    state.filter = { type: 'all', value: null };
+    computeView();
+    renderSidebar();
+    scheduleRender();
+    scheduleSave();
+    return;
+  }
+
   const snap = detachItems(state.items.filter((it) => removedIds.has(it.categoryId)));
   for (const s of snaps) doDeleteCategory(s.cat.id, { quiet: true });
 
@@ -5070,6 +5391,18 @@ function doDeleteCollection(id, opts = {}) {
   for (const it of state.items) {
     const i = it.collections.indexOf(id);
     if (i >= 0) it.collections.splice(i, 1);
+  }
+  if (state.megaMode) {
+    for (const it of state.byPath.values()) {
+      if (!it || !Array.isArray(it.collections)) continue;
+      const i = it.collections.indexOf(id);
+      if (i >= 0) it.collections.splice(i, 1);
+    }
+    if (!opts.skipDbOp) {
+      sb.invoke('library:batch-op', { type: 'deleteCollections', colIds: [id], detachOnlyHere: false })
+        .then(() => { clearMegaPageCache(); void refreshMegaStats(); computeView(); scheduleRender(); })
+        .catch(() => {});
+    }
   }
   if (state.filter.type === 'collection' && state.filter.value === id) {
     state.filter = { type: 'all', value: null };
@@ -5641,6 +5974,12 @@ function renderList() {
   }
 
   dom.listRows.style.transform = `translateY(${offsetY}px)`;
+
+  if (mega) {
+    const visStartPage = Math.floor(first / MEGA_PAGE_SIZE);
+    const visEndPage = Math.floor(Math.max(first, last - 1) / MEGA_PAGE_SIZE);
+    requestMegaPages([visStartPage, visEndPage, visEndPage + 1, visStartPage - 1]);
+  }
 
   for (let k = 0; k < needed; k++) {
     const idx = first + k;
@@ -6872,6 +7211,7 @@ function togglePitchPop(force) {
   if (!dom.pitchPop) return;
   const open = typeof force === 'boolean' ? force : dom.pitchPop.classList.contains('hidden');
   if (open && typeof toggleFadePop === 'function') toggleFadePop(false);
+  if (open && studioAudioOutCtl && studioAudioOutCtl.isPopOpen()) studioAudioOutCtl.togglePop(false);
   dom.pitchPop.classList.toggle('hidden', !open);
   syncTransportPopBodyClass();
   if (open) {
@@ -7442,7 +7782,7 @@ function tickPlayhead() {
 // ---------------------------------------------------------------------------
 // Library import
 // ---------------------------------------------------------------------------
-// 2.1.5 流式文件夹层级子分类树：按真实目录结构（主文件夹 → 子文件夹 → 子子文件夹）自动建立嵌套分类
+// 2.1.5 / 3.3.1 流式文件夹层级子分类树：O(1) 哈希索引按真实目录结构建立嵌套分类（消除 3700+ 分类时的 O(N^2) 卡顿）
 function resolveFolderTreeCategoryId(filePath, rootPaths, baseParentId, catCache) {
   if (!filePath || !Array.isArray(rootPaths) || !rootPaths.length) return null;
   const norm = (p) => String(p).replace(/[/\\]+$/, '').replace(/\//g, '\\');
@@ -7471,20 +7811,38 @@ function resolveFolderTreeCategoryId(filePath, rootPaths, baseParentId, catCache
   if (!chain.length) return baseParentId || null;
 
   const cache = catCache || new Map();
+  if (!cache._seeded) {
+    const byId = _ensureCatByIdMap();
+    for (let i = 0; i < state.categories.length; i++) {
+      const c = state.categories[i];
+      if (!c || !c.id) continue;
+      const p = c.parentId && byId.has(c.parentId) && c.parentId !== c.id ? c.parentId : null;
+      const k = `${p || ''}\0${c.name}`;
+      if (!cache.has(k)) cache.set(k, c);
+    }
+    cache._seeded = true;
+  }
+
+  const byId = _ensureCatByIdMap();
+  const colSet = _ensureCollapsedSet();
   let pid = baseParentId || null;
   for (let depth = 0; depth < chain.length; depth++) {
     const seg = chain[depth];
     const key = `${pid || ''}\0${seg}`;
     let cat = cache.get(key);
     if (!cat) {
-      cat = state.categories.find((c) => c.name === seg && catParentId(c) === pid);
-      if (!cat) {
-        cat = { id: newCategoryId(), name: seg, parentId: pid, auto: null };
-        state.categories.push(cat);
-        // 大目录导入时自动折叠深层子目录，保持侧栏整洁不卡顿；浅层目录保持展开方便一眼看到子树
-        if (depth >= 1 && state.categories.length > 24 && !state.collapsedCats.includes(cat.id)) {
-          state.collapsedCats.push(cat.id);
-        }
+      cat = { id: newCategoryId(), name: seg, parentId: pid, auto: null };
+      state.categories.push(cat);
+      byId.set(cat.id, cat);
+      _catByIdLen = state.categories.length;
+      _catByIdLast = cat;
+      if (_catByIdLen === 1) _catByIdFirst = cat;
+      kvCategoriesDirty = true;
+      // 大目录导入时自动折叠深层子目录，保持侧栏整洁不卡顿；浅层目录保持展开方便一眼看到子树
+      if (depth >= 1 && state.categories.length > 24 && !colSet.has(cat.id)) {
+        state.collapsedCats.push(cat.id);
+        colSet.add(cat.id);
+        _collapsedLen = state.collapsedCats.length;
       }
       cache.set(key, cat);
     }
@@ -7493,28 +7851,41 @@ function resolveFolderTreeCategoryId(filePath, rootPaths, baseParentId, catCache
   return pid;
 }
 
-let _megaPromoting = false;
+let _megaPromoting = null;
 async function promoteToMegaModeIfNeeded() {
-  if (_megaPromoting || state.megaMode || !libraryReady) return;
+  if (_megaPromoting) return _megaPromoting;
+  if (state.megaMode || !libraryReady) return false;
   const megaPref = (() => { try { return localStorage.getItem('sbMegaModeV1') || 'auto'; } catch { return 'auto'; } })();
-  if (megaPref === 'off') return;
-  if (state.items.length < MEGA_THRESHOLD) return;
-  _megaPromoting = true;
-  try {
-    await saveLibraryNow();
-    state.megaMode = true;
-    // 释放渲染层全量内存数组，只保留当前选中项，后续全走 SQLite 虚拟分页（支持 6–8 TB / 百万级）
-    const keep = new Set([state.currentPath, state.focusPath, ...state.selection].filter(Boolean));
-    const keptItems = state.items.filter((it) => keep.has(it.path));
-    state.items = keptItems;
-    state.byPath.clear();
-    for (const it of keptItems) state.byPath.set(it.path, it);
-    await refreshMegaStats();
-    computeView();
-    toast(`音库已超过 ${MEGA_THRESHOLD.toLocaleString()} 条，已自动切换 6–8 TB SQLite 流式虚拟分页引擎（低内存运行）`, 5000);
-  } catch { /* ignore */ } finally {
-    _megaPromoting = false;
-  }
+  if (megaPref === 'off') return false;
+  if (state.items.length < MEGA_THRESHOLD) return false;
+
+  _megaPromoting = (async () => {
+    try {
+      // 3.3.1 无损切换核心：必须把内存中的全部待落盘条目 + 完整分类树 100% 写入 SQLite 并校验成功，
+      // 严禁在落盘未完成前清空 state.items / state.byPath（彻底修复 9W 导入丢 3~4W 条的致命 BUG）。
+      const drained = await flushDirtyDbChunk(true, { forceAllItems: true, writeKv: true });
+      if (!drained || !drained.ok || pendingDirtyPaths.size > 0) {
+        return false;
+      }
+      state.megaMode = true;
+      // 释放渲染层全量内存数组，只保留当前选中/播放项，后续全走 SQLite 虚拟分页（支持 6–8 TB / 百万级）
+      const keep = new Set([state.currentPath, state.focusPath, ...state.selection].filter(Boolean));
+      const keptItems = state.items.filter((it) => keep.has(it.path));
+      state.items = keptItems;
+      state.byPath.clear();
+      for (const it of keptItems) state.byPath.set(it.path, it);
+      const stRes = await refreshMegaStats();
+      state.megaTotal = (stRes && stRes.ok) ? (Number(stRes.total) || drained.count || 0) : (drained.count || state.megaTotal);
+      computeView();
+      toast(`音库已超过 ${MEGA_THRESHOLD.toLocaleString()} 条，已自动切换 6–8 TB SQLite 流式虚拟分页引擎（低内存运行）`, 5000);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      _megaPromoting = null;
+    }
+  })();
+  return _megaPromoting;
 }
 
 function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionId = null, categoryId = null, deferRender = false, deferSave = false, buildCategoryTree = false, rootPaths = null, catCache = null } = {}) {
@@ -7523,46 +7894,65 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
   let skipped = 0;
   const fresh = [];
   const treeCache = buildCategoryTree ? (catCache || new Map()) : null;
+  const validCatId = categoryId && categoryById(categoryId) ? categoryId : null;
+  const validColId = collectionId && collectionById(collectionId) ? collectionId : null;
 
-  // 3.2.0 大库流式直写模式：已处于 megaMode 时直接分批落盘 SQLite，不往渲染层常驻内存堆叠
+  // 3.2.0 / 3.3.1 大库流式直写模式：已处于 megaMode 时严格串行分批落盘 SQLite + 数据库唯一索引精准去重
   if (state.megaMode && libraryReady) {
     const upserts = [];
     const keepInCache = !deferRender && fileInfos.length <= 64;
+    const catCountBefore = state.categories.length;
     for (const f of fileInfos) {
       const p = f && f.path;
       if (!p) continue;
       const it = makeItem(f);
-      const treeCatId = buildCategoryTree ? resolveFolderTreeCategoryId(p, rootPaths, categoryId, treeCache) : null;
-      if (treeCatId && categoryById(treeCatId)) it.categoryId = treeCatId;
-      else if (categoryId && categoryById(categoryId)) it.categoryId = categoryId;
+      const treeCatId = buildCategoryTree ? resolveFolderTreeCategoryId(p, rootPaths, validCatId, treeCache) : null;
+      if (treeCatId) it.categoryId = treeCatId;
+      else if (validCatId) it.categoryId = validCatId;
       else if (!buildCategoryTree) ensureCategory(it);
-      if (collectionId && collectionById(collectionId) && !it.collections.includes(collectionId)) {
-        it.collections.push(collectionId);
+      if (validColId && !it.collections.includes(validColId)) {
+        it.collections.push(validColId);
       }
       if (keepInCache) state.byPath.set(p, it);
       upserts.push(buildUpsertEntry(it));
       added++;
       if (fresh.length < 32) fresh.push(it);
     }
-    let writePromise = Promise.resolve({ ok: true });
+    const catsGrew = state.categories.length !== catCountBefore;
+    if (catsGrew) kvCategoriesDirty = true;
+    megaImportBatchNo++;
+    // 非强制改归属的普通扫描使用 INSERT OR IGNORE：百万级零内存精准去重，且重复拖入绝不覆盖已有元数据/星级/备注
+    const canInsertOnly = !(validColId || (validCatId && !buildCategoryTree));
+    const shouldWriteKv = !deferSave || (kvCategoriesDirty && (megaImportBatchNo % 6 === 0));
+    let writePromise = Promise.resolve({ ok: true, added: 0, skipped: 0, count: state.megaTotal || 0 });
     if (upserts.length) {
       writePromise = sb.invoke('library:save-delta', {
         upserts,
         deletes: [],
-        kv: buildLibraryKv(),
-        allowEmpty: false
+        kv: shouldWriteKv ? buildLibraryKv() : null,
+        allowEmpty: false,
+        insertOnly: canInsertOnly
       }).then((res) => {
         if (res && res.ok) {
-          for (const u of upserts) lastSavedItemJson.set(u.item.path, u.sig);
+          if (shouldWriteKv) kvCategoriesDirty = false;
+          if (keepInCache) {
+            for (const u of upserts) lastSavedItemJson.set(u.item.path, u.sig);
+          }
           emptyByUser = false;
-          state.megaTotal = (Number(state.megaTotal) || 0) + upserts.length;
+          const realInserted = Number.isFinite(Number(res.inserted)) ? Number(res.inserted) : upserts.length;
+          const realSkipped = Number.isFinite(Number(res.skipped)) ? Number(res.skipped) : 0;
+          const realCount = Number.isFinite(Number(res.count)) ? Number(res.count) : state.megaTotal;
+          if (state.filter && state.filter.type === 'all' && !state.search.trim() && countActiveAdvFilters(state.advFilter) === 0 && !aiRankMap()) {
+            state.megaTotal = realCount;
+          }
+          if (!deferRender) {
+            void refreshMegaStats();
+            computeView();
+          }
+          return { ok: true, added: realInserted, skipped: realSkipped, count: realCount };
         }
-        if (!deferRender) {
-          void refreshMegaStats();
-          computeView();
-        }
-        return res;
-      }).catch(() => ({ ok: false }));
+        return { ok: false, added: 0, skipped: 0, count: state.megaTotal || 0 };
+      }).catch(() => ({ ok: false, added: 0, skipped: 0, count: state.megaTotal || 0 }));
     }
     if (analyzeFirst && fresh.length) {
       fresh.slice(0, 8).forEach((it) => requestAnalysis(it, true));
@@ -7576,11 +7966,11 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
     if (!p) continue;
     if (existing.has(p)) { skipped++; continue; }
     const it = makeItem(f);
-    const treeCatId = buildCategoryTree ? resolveFolderTreeCategoryId(p, rootPaths, categoryId, treeCache) : null;
-    if (treeCatId && categoryById(treeCatId)) {
+    const treeCatId = buildCategoryTree ? resolveFolderTreeCategoryId(p, rootPaths, validCatId, treeCache) : null;
+    if (treeCatId) {
       it.categoryId = treeCatId;
-    } else if (categoryId && categoryById(categoryId)) {
-      it.categoryId = categoryId;
+    } else if (validCatId) {
+      it.categoryId = validCatId;
     } else if (!buildCategoryTree) {
       ensureCategory(it);
     }
@@ -7592,15 +7982,15 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
   }
 
   let tagged = 0;
-  if (collectionId && collectionById(collectionId)) {
+  if (validColId) {
     for (const f of fileInfos) {
       const it = existing.get(f.path);
-      if (it && !it.collections.includes(collectionId)) { it.collections.push(collectionId); pendingDirtyPaths.add(it.path); tagged++; }
+      if (it && !it.collections.includes(validColId)) { it.collections.push(validColId); pendingDirtyPaths.add(it.path); tagged++; }
     }
-  } else if (categoryId && !buildCategoryTree && categoryById(categoryId)) {
+  } else if (validCatId && !buildCategoryTree) {
     for (const f of fileInfos) {
       const it = existing.get(f.path);
-      if (it && it.categoryId !== categoryId) { it.categoryId = categoryId; pendingDirtyPaths.add(it.path); tagged++; }
+      if (it && it.categoryId !== validCatId) { it.categoryId = validCatId; pendingDirtyPaths.add(it.path); tagged++; }
     }
   }
 
@@ -7618,9 +8008,9 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
     if (added) parts.push(`导入 ${added} 个音频`);
     if (skipped) parts.push(`跳过 ${skipped} 个重复`);
     if (tagged) {
-      parts.push(collectionId
-        ? `加入「${collectionName(collectionId)}」`
-        : `归入「${categoryName(categoryId)}」`);
+      parts.push(validColId
+        ? `加入「${collectionName(validColId)}」`
+        : `归入「${categoryName(validCatId)}」`);
     }
     toast(parts.length ? parts.join('，') : '没有可导入的音频');
   }
@@ -7632,8 +8022,12 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
     for (let i = 8; i < Math.min(fresh.length, 2000); i++) requestAnalysis(fresh[i]);
   }
   if (fresh.length && fresh.length <= 2000) void hydrateSidecarForItems(fresh, { silent: true });
-  if (state.items.length >= MEGA_THRESHOLD) void promoteToMegaModeIfNeeded();
-  return { added, skipped, tagged, fresh };
+  let promotePromise = null;
+  if (state.items.length >= MEGA_THRESHOLD) {
+    promotePromise = promoteToMegaModeIfNeeded();
+    if (!deferSave) void promotePromise;
+  }
+  return { added, skipped, tagged, fresh, promotePromise };
 }
 
 async function importViaDialog(kind) {
@@ -8404,6 +8798,26 @@ function setupListInteraction() {
   });
 
   dom.listBody.addEventListener('scroll', () => scheduleRender(), { passive: true });
+  // 3.2.1 监听列表视口高度变化（修复拉帘收起→展开后 display:none 导致 scrollTop 归零与列表空白）
+  if (typeof ResizeObserver === 'function') {
+    let lastListH = dom.listBody.clientHeight || 0;
+    const listRo = new ResizeObserver(() => {
+      const h = dom.listBody.clientHeight || 0;
+      if (h > 0 && h !== lastListH) {
+        lastListH = h;
+        scheduleRender();
+      } else if (h === 0) {
+        lastListH = 0;
+      }
+    });
+    listRo.observe(dom.listBody);
+  }
+  window.addEventListener('sb:curtain-expanded', () => {
+    requestAnimationFrame(() => {
+      renderList();
+      if (wave && typeof wave.resize === 'function') wave.resize();
+    });
+  });
 }
 
 function updateWavePanelForSelection() {
@@ -9480,6 +9894,7 @@ function setupKeyboard() {
         break;
       case 'Escape':
         e.preventDefault();
+        if (studioAudioOutCtl && studioAudioOutCtl.isPopOpen && studioAudioOutCtl.isPopOpen()) { studioAudioOutCtl.togglePop(false); break; }
         if (dom.fadePop && !dom.fadePop.classList.contains('hidden')) { toggleFadePop(false); break; }
         if (dom.pitchPop && !dom.pitchPop.classList.contains('hidden')) { togglePitchPop(false); break; }
         if (xyPad.menuOpen) { xyCloseMenu(); break; }
@@ -9890,6 +10305,7 @@ function toggleFadePop(force) {
   if (!dom.fadePop) return;
   const open = typeof force === 'boolean' ? force : dom.fadePop.classList.contains('hidden');
   if (open && typeof togglePitchPop === 'function') togglePitchPop(false);
+  if (open && studioAudioOutCtl && studioAudioOutCtl.isPopOpen()) studioAudioOutCtl.togglePop(false);
   dom.fadePop.classList.toggle('hidden', !open);
   syncTransportPopBodyClass();
   if (open) {
@@ -11954,6 +12370,13 @@ function syncDockTabs() {
 /** 2.1.10 全站抽屉统一互斥：打开任意一个右侧抽屉时自动收起其余抽屉与悬浮菜单，彻底杜绝叠抽屉/遮挡 */
 function closeOtherDrawers(except = '') {
   try { closeContextMenu(); } catch { /* ignore */ }
+  if (except !== 'audioOut' && studioAudioOutCtl && studioAudioOutCtl.isPopOpen && studioAudioOutCtl.isPopOpen()) {
+    try { studioAudioOutCtl.togglePop(false); } catch { /* ignore */ }
+  }
+  if (except === 'audioOut') {
+    try { if (typeof togglePitchPop === 'function') togglePitchPop(false); } catch { /* ignore */ }
+    try { if (typeof toggleFadePop === 'function') toggleFadePop(false); } catch { /* ignore */ }
+  }
   if (except !== 'ai' && state.ai.open) { try { closeAiPanel(); } catch { /* ignore */ } }
   if (except !== 'fx' && fxOpen) { try { closeFxPanel(); } catch { /* ignore */ } }
   if (except !== 'similar' && similarTargetPath) { try { closeSimilarPanel(); } catch { /* ignore */ } }
@@ -12795,7 +13218,22 @@ async function aiExpandQuery(queryOverride, { silent = false } = {}) {
   const q = queryOverride || state.ai.query;
   if (!silent) aiStatus('✦ AI 正在分析需求并挑选相关音效库…', 'busy');
   const ucsHints = searchUcs(q, 22);
-  const libCatalog = buildLibraryCatalog(state.items, 55);
+  let libCatalog = buildLibraryCatalog(state.items, 55);
+  if (state.megaMode && !libCatalog.length) {
+    const catRes = await sb.invoke('library:sample-catalog', 55).catch(() => null);
+    if (catRes && catRes.ok && Array.isArray(catRes.dirs)) {
+      const counts = new Map();
+      for (const row of catRes.dirs) {
+        const segs = String(row.dir || '').split(/[\\/]/).filter(Boolean);
+        const tail = segs[segs.length - 1] || '';
+        const parent = segs.length >= 2 ? segs[segs.length - 2] : tail;
+        const key = parent && tail && parent !== tail ? `${parent} / ${tail}` : tail;
+        if (!key) continue;
+        counts.set(key, (counts.get(key) || 0) + (Number(row.count) || 0));
+      }
+      libCatalog = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 55).map(([name, count]) => ({ name, count }));
+    }
+  }
   let r;
   try {
     r = await sb.invoke('agent:chat', { messages: buildExpandMessages(q, ucsHints, libCatalog), temperature: 0.2, maxTokens: 1600 });
@@ -12987,12 +13425,28 @@ async function aiGatherMatchingTracks(query, { maxResults = 300, onStatus } = {}
   const avoid = expand?.avoid || [];
 
   say(`正在全库筛选匹配音频${expand?.targetLibs?.length ? `（重点库：${expand.targetLibs.slice(0, 3).join('、')}）` : ''}…`);
-  const localRes = searchLibrary(state.items, q, { limit: maxResults, extraTerms: terms, extraAvoid: avoid, minScore: 0.08 });
+  let ucsPool = state.items;
+  if (state.megaMode) {
+    const offPlan = parseOfflineQuery(q, { smart: true });
+    const offAlts = [];
+    for (const g of (offPlan?.groups || [])) for (const a of (g.alts || [])) offAlts.push(a);
+    const fetched = await fetchMegaAiCandidates({
+      query: q,
+      terms: [...new Set([...terms, ...offAlts])],
+      keywords: expand?.keywords || [],
+      ucsCatIds: ucsIds,
+      targetLibs: expand?.targetLibs || [],
+      avoid,
+      limit: Math.max(480, maxResults)
+    });
+    ucsPool = fetched.items;
+  }
+  const localRes = searchLibrary(ucsPool, q, { limit: maxResults, extraTerms: terms, extraAvoid: avoid, minScore: 0.08 });
   // UCS 批量导出追求精准：仅纳入「关键词/UCS 真实命中」的素材，绝不把无关同目录素材整包塞进导出清单
   const hintExpand = expand
     ? { ...expand, where: [], keywords: [...new Set([...(expand.keywords || []), ...ucsIds, ...ucsExtra.slice(0, 8)])], targetLibs: [] }
     : { keywords: [...ucsIds, ...ucsExtra.slice(0, 10)], where: [], avoid, targetLibs: [] };
-  const recalled = aiRecallByHints(state.items, hintExpand, maxResults).filter((r) => r.score >= 0.50);
+  const recalled = aiRecallByHints(ucsPool, hintExpand, maxResults).filter((r) => r.score >= 0.50);
 
   const mergedMap = new Map();
   const addHit = (it, score, why) => {
@@ -13007,10 +13461,16 @@ async function aiGatherMatchingTracks(query, { maxResults = 300, onStatus } = {}
 
   // 若选定了目标库且命中仍稀少，自动抽样目标库让 AI 兜底挑出
   if (useAgent && mergedMap.size < 12) {
-    const targetPool = expand?.targetLibs?.length
-      ? state.items.filter((it) => !it.missing && itemMatchesTargetLibs(it, expand.targetLibs))
-      : state.items.filter((it) => !it.missing);
-    const sample = targetPool.slice(0, 140);
+    let sample = [];
+    if (state.megaMode) {
+      const sRes = await sb.invoke('library:sample-items', { targetLibs: expand?.targetLibs || [], limit: 140, offset: 0 }).catch(() => null);
+      if (sRes && sRes.ok) sample = hydrateJsonRowsIntoCache(sRes.items || []);
+    } else {
+      const targetPool = expand?.targetLibs?.length
+        ? state.items.filter((it) => !it.missing && itemMatchesTargetLibs(it, expand.targetLibs))
+        : state.items.filter((it) => !it.missing);
+      sample = targetPool.slice(0, 140);
+    }
     if (sample.length) {
       say(`✦ 正在定向翻阅目标库（${sample.length} 条）精准筛查…`);
       const scan = await aiDeepScan(q, null, 70, sample);
@@ -13164,7 +13624,6 @@ async function runAiSearch() {
 
     // 2) 先按需求取向与组合式硬技术条件筛一遍（2.2.0：支持 UI 筛选条联动 + 自然语言技术参数解析）
     const intent = classifyQuery(q);
-    let baseItems = state.items;
     const useHardChk = $('aiUseHardFilters');
     const uiHardActive = (!useHardChk || useHardChk.checked) && countActiveAdvFilters(state.advFilter) > 0;
     const parsedHard = extractTechConstraintsFromText(q);
@@ -13172,7 +13631,26 @@ async function runAiSearch() {
       ? { ...parsedHard, ...Object.fromEntries(Object.entries(state.advFilter).filter(([, v]) => v !== '')) }
       : parsedHard;
     const hardBits = describeAdvFilter(mergedHard);
-    if (hardBits.length) {
+    let baseItems = state.items;
+    let megaTotalCount = 0;
+    if (state.megaMode) {
+      aiStatus('正在从 SQLite 索引高速召回候选…', 'busy');
+      const offPlanPre = q ? parseOfflineQuery(q, { smart: true }) : null;
+      const offAlts = [];
+      for (const g of (offPlanPre?.groups || [])) for (const a of (g.alts || [])) offAlts.push(a);
+      const fetched = await fetchMegaAiCandidates({
+        query: q,
+        terms: [...new Set([...(extraTerms || []), ...offAlts])],
+        keywords: expandOk ? (expand.keywords || []) : [],
+        ucsCatIds: matchedUcsIds,
+        targetLibs: expandOk ? (expand.targetLibs || []) : [],
+        avoid: [...new Set([...(extraAvoid || []), ...(offPlanPre?.excludes || [])])],
+        advFilter: hardBits.length ? mergedHard : null,
+        limit: 480
+      });
+      baseItems = fetched.items;
+      megaTotalCount = fetched.total;
+    } else if (hardBits.length) {
       const hardMatched = baseItems.filter((it) => matchAdvFilter(it, mergedHard, extOf));
       if (hardMatched.length || uiHardActive) {
         baseItems = hardMatched;
@@ -13282,17 +13760,22 @@ async function runAiSearch() {
     }
 
     // 3.6) 2.1.9 智能定向翻库（无需切「深度翻库」）：当 AI 选出了相关库但候选偏少(<12条)，自动抽样目标库交由 AI 精准挑拣！
-    if (useAgent && !deep && state.ai.results.length < 12 && pool.length > 0) {
+    if (useAgent && !deep && state.ai.results.length < 12 && (pool.length > 0 || state.megaMode)) {
       const tLibs = expand && !expand._error && Array.isArray(expand.targetLibs) ? expand.targetLibs : [];
-      let samplePool = tLibs.length ? pool.filter((it) => !it.missing && itemMatchesTargetLibs(it, tLibs)) : [];
-      if (!samplePool.length) samplePool = pool.filter((it) => !it.missing);
-      // 均匀抽样最多 160 条，1~2 次快速请求即可翻遍目标库代表素材
-      const maxSample = 160;
-      if (samplePool.length > maxSample) {
-        const step = samplePool.length / maxSample;
-        const picked = [];
-        for (let i = 0; i < maxSample; i++) picked.push(samplePool[Math.floor(i * step)]);
-        samplePool = picked;
+      let samplePool = [];
+      if (state.megaMode) {
+        const sRes = await sb.invoke('library:sample-items', { targetLibs: tLibs, limit: 160, offset: 0 }).catch(() => null);
+        if (sRes && sRes.ok) samplePool = hydrateJsonRowsIntoCache(sRes.items || []);
+      } else {
+        samplePool = tLibs.length ? pool.filter((it) => !it.missing && itemMatchesTargetLibs(it, tLibs)) : [];
+        if (!samplePool.length) samplePool = pool.filter((it) => !it.missing);
+        const maxSample = 160;
+        if (samplePool.length > maxSample) {
+          const step = samplePool.length / maxSample;
+          const picked = [];
+          for (let i = 0; i < maxSample; i++) picked.push(samplePool[Math.floor(i * step)]);
+          samplePool = picked;
+        }
       }
       if (samplePool.length) {
         const scopeName = tLibs.length ? `目标库（${tLibs.slice(0, 2).join('、')}）` : '代表库';
@@ -13308,11 +13791,26 @@ async function runAiSearch() {
       }
     }
 
-    // 4) 勾了「深度翻库」才做：把整库名字分段发给模型，兜底覆盖最全
+    // 4) 勾了「深度翻库」才做：把整库名字分段发给模型，兜底覆盖最全（3.2.1 支持 megaMode 分批流式读取 SQLite）
     if (deep && useAgent) {
+      let deepPool = pool;
+      if (state.megaMode && deepPool.length < AI_SCAN_MAX) {
+        const deepTargetLibs = expandOk && Array.isArray(expand.targetLibs) ? expand.targetLibs : [];
+        const batches = [...deepPool];
+        const seenDeep = new Set(batches.map((x) => x.path));
+        for (let off = 0; batches.length < Math.min(AI_SCAN_MAX, 1200); off += 300) {
+          const sr = await sb.invoke('library:sample-items', { targetLibs: deepTargetLibs, offset: off, limit: 300 }).catch(() => null);
+          if (!sr || !sr.ok || !sr.items || !sr.items.length) break;
+          for (const it of hydrateJsonRowsIntoCache(sr.items)) {
+            if (!seenDeep.has(it.path)) { seenDeep.add(it.path); batches.push(it); }
+          }
+          if (sr.items.length < 300) break;
+        }
+        deepPool = batches;
+      }
       const scan = await aiDeepScan(q, (done, total, bad) => {
         aiStatus(`深度翻库 ${done}/${total} 条…${bad ? '（' + bad + ' 段失败）' : ''}`, 'busy');
-      }, AI_SCAN_CHUNK, pool);
+      }, AI_SCAN_CHUNK, deepPool);
       if (scan.found.length) {
         const seen = new Set(scan.found.map((r) => r.item.path));
         const merged = scan.found.slice(0, 60);
@@ -13338,6 +13836,9 @@ async function runAiSearch() {
     if (specRefOn && specPath) {
       const sr = await sb.invoke('spectral:search', { path: specPath, mode: 'spectral', limit: 60 }).catch(() => null);
       if (sr && sr.ok && Array.isArray(sr.results) && sr.results.length) {
+        if (state.megaMode) {
+          await hydratePathsFromDb(sr.results.slice(0, 40).map((x) => x.path)).catch(() => {});
+        }
         const byP = new Map(sr.results.map((x) => [x.path, x]));
         const seen = new Set(state.ai.results.map((r) => r.item.path));
         for (const r of state.ai.results) {
@@ -13681,6 +14182,15 @@ function syncFxUI() {
     const el = $(inputId);
     if (el) el.disabled = false;
   }
+  const dotEq = $('fxDotEq');
+  const dotSpace = $('fxDotSpace');
+  const dotColor = $('fxDotColor');
+  const eqActive = !!(p.compOn || p.widthOn || p.hp > 25 || p.lp < 17500 || Math.abs(p.bellGain || 0) >= 0.5);
+  const spActive = !!(p.revOn || p.delayOn);
+  const colActive = !!(p.driveOn || p.modOn || p.ringOn || p.crushOn);
+  if (dotEq) dotEq.classList.toggle('on', !!p.enabled && eqActive);
+  if (dotSpace) dotSpace.classList.toggle('on', !!p.enabled && spActive);
+  if (dotColor) dotColor.classList.toggle('on', !!p.enabled && colActive);
   syncFxMini();
 }
 
@@ -15555,51 +16065,51 @@ async function genRunCloud() {
   let firstItem = null;
   const batchCat = createAiBatchCategory(kindConf.label);
   const addedToBatch = [];
+  const pendingWrites = [];
+  let playedFirst = false;
   try {
     for (let i = 0; i < count; i += 1) {
       setRun('第 ' + (i + 1) + '/' + count + ' 条生成中…（' + seconds + ' 秒，可能要十几秒）', 'busy');
       const r = await sb.invoke('gen:generate', { prompt: finalPrompt, seconds });
       if (!r || !r.ok) throw new Error((r && r.error) || '生成失败');
-      setRun('第 ' + (i + 1) + '/' + count + ' 条已生成（' + Math.round(r.ms / 1000) + 's，'
-        + Math.round(r.bytes / 1024) + ' KB），入库中…', 'busy');
-      const files = await sb.invoke('library:scan', [r.path]);
-      const addRes = addFiles(files || [], {
+      const want = String(r.path);
+      const base = want.split(/[\\/]/).pop();
+      // 3.2.1 AI 生成秒播：文件已落地，立即注册到 state.byPath 并第一时间起播，落盘/查余额/大库统计全部后置异步
+      const quickFile = { path: want, name: base, size: Number(r.bytes) || 0, mtimeMs: Date.now() };
+      const addRes = addFiles([quickFile], {
         analyzeFirst: true,
         silent: true,
         categoryId: batchCat ? batchCat.id : null
       });
-      if (addRes && addRes.writePromise) await addRes.writePromise;
-      for (const one of files || []) {
-        const it = state.byPath.get(String(one.path))
-          || state.items.find((x) => x.path === one.path)
-          || (addRes && Array.isArray(addRes.fresh) ? addRes.fresh.find((x) => x.path === one.path) : null);
-        if (it) {
-          if (batchCat && it.categoryId !== batchCat.id) {
-            it.categoryId = batchCat.id;
-            pendingDirtyPaths.add(it.path);
-          }
-          addedToBatch.push(it);
+      if (addRes && addRes.writePromise) pendingWrites.push(addRes.writePromise);
+      const it = state.byPath.get(want)
+        || state.items.find((x) => x.path === want || x.name === base)
+        || (addRes && Array.isArray(addRes.fresh) ? addRes.fresh[0] : null);
+      if (it) {
+        if (batchCat && it.categoryId !== batchCat.id) {
+          it.categoryId = batchCat.id;
+          pendingDirtyPaths.add(it.path);
         }
+        addedToBatch.push(it);
+        if (!firstItem) firstItem = it;
       }
-      if (!firstItem) {
-        const want = String(r.path);
-        const base = want.split(/[\\/]/).pop();
-        firstItem =
-          state.byPath.get(want) ||
-          state.items.find((x) => x.path === want || x.name === base) ||
-          addedToBatch[0] ||
-          null;
+      if (firstItem && !playedFirst) {
+        playedFirst = true;
+        void selectItem(firstItem, { play: true });
       }
-      done.push(String(r.path).split(/[\\/]/).pop());
+      done.push(base);
+      setRun('第 ' + (i + 1) + '/' + count + ' 条已生成（' + Math.round((r.ms || 0) / 1000) + 's，'
+        + Math.round((r.bytes || 0) / 1024) + ' KB）' + (i === 0 && firstItem ? '，正在试听…' : ''), 'busy');
     }
-    await refreshGenBalance();
     scheduleSave();
-    if (state.megaMode) void refreshMegaStats();
     renderSidebar();
     renderGenResults(addedToBatch);
+    void refreshGenBalance();
+    void Promise.all(pendingWrites).then(() => {
+      if (state.megaMode) void refreshMegaStats();
+    });
     void genFilesLoad('cloud');
     void loadGenLog();
-    if (firstItem) await selectItem(firstItem, { play: true });
     setRun(
       '已入库 ' + done.length + ' 条（' + kindConf.label + (finalPrompt !== prompt ? '，已翻成英文' : '')
         + (firstItem ? '；正在试听第 1 条，可直接修剪 / 加效果 / 拖出' : '') + '）：' + done.join('、'),
@@ -16213,44 +16723,39 @@ async function sboxGenerate() {
       e.code = (r && r.code) || '';
       throw e;
     }
-    sboxRunStatus('已生成，正在入库…', 'busy');
+    // 3.2.1 SoundBox 本地生成秒播：音频已落地即立刻注册并起播，SQLite 落盘与历史列表全部异步后置
+    const want = String(r.path);
+    const name = want.split(/[\\/]/).pop();
     const batchCat = ensureSoundboxCategory();
-    const files = await sb.invoke('library:scan', [r.path]);
-    const addRes = addFiles(files || [], {
+    const quickFile = { path: want, name, size: Number(r.bytes) || 0, mtimeMs: Date.now() };
+    const addRes = addFiles([quickFile], {
       analyzeFirst: true,
       silent: true,
       categoryId: batchCat ? batchCat.id : null
     });
-    if (addRes && addRes.writePromise) await addRes.writePromise;
+    const firstItem = state.byPath.get(want)
+      || state.items.find((x) => x.path === want || x.name === name)
+      || (addRes && Array.isArray(addRes.fresh) ? addRes.fresh[0] : null);
     const added = [];
-    for (const one of files || []) {
-      const it = state.byPath.get(String(one.path))
-        || state.items.find((x) => x.path === one.path)
-        || (addRes && Array.isArray(addRes.fresh) ? addRes.fresh.find((x) => x.path === one.path) : null);
-      if (it) {
-        if (batchCat && it.categoryId !== batchCat.id) {
-          it.categoryId = batchCat.id;
-          pendingDirtyPaths.add(it.path);
-        }
-        added.push(it);
+    if (firstItem) {
+      if (batchCat && firstItem.categoryId !== batchCat.id) {
+        firstItem.categoryId = batchCat.id;
+        pendingDirtyPaths.add(firstItem.path);
       }
-    }
-    let firstItem = null;
-    const want = String(r.path);
-    firstItem = state.byPath.get(want) || null;
-    if (!firstItem) {
-      const base = want.split(/[\\/]/).pop();
-      firstItem = state.items.find((x) => x.path === want || x.name === base) || added[0] || null;
+      added.push(firstItem);
+      void selectItem(firstItem, { play: true });
     }
     sboxState.last = { model, prompt, seconds, seed: r.seed || null };
     scheduleSave();
-    if (state.megaMode) void refreshMegaStats();
     renderSidebar();
     renderGenResults(added);
+    if (addRes && addRes.writePromise) {
+      void addRes.writePromise.then(() => { if (state.megaMode) void refreshMegaStats(); });
+    } else if (state.megaMode) {
+      void refreshMegaStats();
+    }
     void loadGenLog();
     void genFilesLoad('cloud');
-    if (firstItem) await selectItem(firstItem, { play: true });
-    const name = want.split(/[\\/]/).pop();
     sboxProgress(1);
     sboxRunStatus('已入库：' + name + '（' + Math.round((r.ms || 0) / 1000) + 's，'
       + Math.round((r.bytes || 0) / 1024) + ' KB）' + (r.seed ? ' · 种子 ' + r.seed : '')
@@ -17889,6 +18394,25 @@ function setupDockAndPanels() {
   const fxExportBtn = $('fxExport');
   if (fxExportBtn) fxExportBtn.addEventListener('click', () => fxExport());
 
+  const fxRackTabs = $('fxRackTabs');
+  if (fxRackTabs) {
+    fxRackTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-fx-pane]');
+      if (!btn) return;
+      const want = btn.dataset.fxPane;
+      for (const b of fxRackTabs.querySelectorAll('[data-fx-pane]')) {
+        b.classList.toggle('active', b.dataset.fxPane === want);
+      }
+      const panel = $('fxPanel');
+      if (panel) {
+        panel.dataset.fxTab = want;
+        for (const pane of panel.querySelectorAll('.fx-pane[data-fx-pane]')) {
+          pane.classList.toggle('hidden', pane.dataset.fxPane !== want);
+        }
+      }
+    });
+  }
+
   // Agent 检索结果也能直接拖到 DAW / 资源管理器（贴边模式下尤其要能拖）
   const aiResultsEl = $('aiResults');
   if (aiResultsEl) {
@@ -18323,29 +18847,66 @@ async function init() {
     meterCanvas: dom.outMeterCanvas,
     isPlaying: () => !!(state.playing && !player.paused)
   });
+  let _lastImportMegaStatsAt = 0;
   studioImportMgr = createImportManager({
     sb,
     state,
-    addFilesChunk: (chunk, opts) => addFiles(chunk, {
-      silent: true,
-      analyzeFirst: false,
-      deferRender: true,
-      deferSave: true,
-      collectionId: opts.collectionId,
-      categoryId: opts.categoryId,
-      buildCategoryTree: opts.buildCategoryTree,
-      rootPaths: opts.rootPaths,
-      catCache: opts.catCache
-    }),
-    flushView: () => {
-      computeView();
-      renderSidebar();
-      scheduleRender();
+    addFilesChunk: async (chunk, opts) => {
+      const res = addFiles(chunk, {
+        silent: true,
+        analyzeFirst: false,
+        deferRender: true,
+        deferSave: true,
+        collectionId: opts.collectionId,
+        categoryId: opts.categoryId,
+        buildCategoryTree: opts.buildCategoryTree,
+        rootPaths: opts.rootPaths,
+        catCache: opts.catCache
+      });
+      if (res.writePromise) {
+        const wr = await res.writePromise;
+        if (wr && wr.ok) {
+          res.added = wr.added;
+          res.skipped = wr.skipped;
+        }
+      }
+      if (res.promotePromise) {
+        await res.promotePromise;
+      }
+      return res;
+    },
+    flushView: async (opts = {}) => {
+      const isFinal = !!(opts && opts.final);
+      const isInitial = !!(opts && opts.initial);
+      if (state.megaMode) {
+        const now = performance.now();
+        if (isFinal) {
+          await refreshMegaStats();
+          computeView();
+          renderSidebar();
+          scheduleRender();
+        } else {
+          if (isInitial || (now - _lastImportMegaStatsAt >= 1800)) {
+            _lastImportMegaStatsAt = now;
+            void refreshMegaStats();
+          }
+          if (isInitial || !state.view || state.view.length < 40) {
+            computeView();
+          }
+          scheduleRender();
+        }
+      } else {
+        computeView();
+        renderSidebar();
+        scheduleRender();
+      }
       if (studioWorkflowCtl) studioWorkflowCtl.refreshSmarts();
     },
-    flushDbChunk: (drainAll) => {
-      const r = flushDirtyDbChunk(drainAll);
-      if (drainAll && studioSpectralCtl && state.items.length) studioSpectralCtl.scheduleIdleIndex(null, 2400);
+    flushDbChunk: async (drainAll) => {
+      const r = await flushDirtyDbChunk(drainAll, { writeKv: !!drainAll });
+      if (drainAll && studioSpectralCtl && (state.megaMode ? state.megaTotal > 0 : state.items.length > 0)) {
+        studioSpectralCtl.scheduleIdleIndex(null, 2400);
+      }
       return r;
     },
     isPlaybackBusy: () => !!(state.loading || peaksInflight.size > 0),
@@ -18373,6 +18934,7 @@ async function init() {
         it.needsTranscode = !!res.needsTranscode;
         it.analysis = 'ready';
         rebuildHaystack(it);
+        pendingDirtyItems.set(it.path, it);
         pendingDirtyPaths.add(it.path);
         if (state.currentPath === it.path) ensurePeaks(it);
         return true;
@@ -18436,6 +18998,125 @@ async function init() {
     onDensityChange: () => { scheduleRender(); },
     toast
   });
+  studioAudioOutCtl = initAudioOutput({
+    player,
+    getSamplerCtx: () => samplerUi.ctx,
+    toast,
+    closeOtherDrawers,
+    onLangChange
+  });
+
+  // 3.3.0 游戏式非阻塞热更新卡片控制器（GitHub Releases，启动 6 秒后静默检查）
+  const hotUpdateCtl = (() => {
+    const card = $('updateCard');
+    const titleEl = $('updateCardTitle');
+    const sizeEl = $('updateCardSize');
+    const descEl = $('updateCardDesc');
+    const barEl = $('updateCardBar');
+    const fillEl = $('updateCardFill');
+    const btnGo = $('updateCardGo');
+    const btnIgnore = $('updateCardIgnore');
+    const btnClose = $('updateCardClose');
+    const IGNORE_KEY = 'sbIgnoredUpdateVerV1';
+    let info = null;
+    let stateMode = 'idle'; // idle | available | downloading | ready
+
+    const hide = () => { if (card) card.classList.add('hidden'); };
+    const show = (nextInfo) => {
+      if (!card || !nextInfo) return;
+      info = nextInfo;
+      stateMode = 'available';
+      if (titleEl) titleEl.textContent = `${tr('✦ 发现新版本')} v${info.latest}`;
+      if (sizeEl) sizeEl.textContent = info.patchSize > 0 ? `${(info.patchSize / 1048576).toFixed(1)} MB` : '';
+      if (descEl) {
+        descEl.textContent = info.canHotUpdate && info.patchUrl
+          ? tr('点击立即增量热更新，仅下载约 2~3 MB，保留全部数据与设置。')
+          : tr('发现新版本，点击前往 GitHub Releases 获取安装包。');
+      }
+      if (barEl) barEl.classList.add('hidden');
+      if (fillEl) fillEl.style.width = '0%';
+      if (btnGo) {
+        btnGo.disabled = false;
+        btnGo.textContent = (info.canHotUpdate && info.patchUrl) ? tr('立即热更新') : tr('前往下载');
+      }
+      card.classList.remove('hidden');
+    };
+
+    if (sb && typeof sb.on === 'function') {
+      sb.on('update:progress', (p) => {
+        if (!p || !barEl || !fillEl) return;
+        barEl.classList.remove('hidden');
+        fillEl.style.width = `${Math.max(0, Math.min(100, Number(p.pct) || 0))}%`;
+        if (descEl && p.phase === 'downloading') descEl.textContent = `${tr('正在下载热更新包…')} ${p.pct || 0}%`;
+        else if (descEl && p.phase === 'extracting') descEl.textContent = tr('校验通过，正在解压准备…');
+      });
+    }
+
+    if (btnClose) btnClose.addEventListener('click', hide);
+    if (btnIgnore) {
+      btnIgnore.addEventListener('click', () => {
+        if (info && info.latest) {
+          try { localStorage.setItem(IGNORE_KEY, info.latest); } catch { /* ignore */ }
+        }
+        hide();
+      });
+    }
+    if (btnGo) {
+      btnGo.addEventListener('click', async () => {
+        if (!info) return;
+        if (stateMode === 'ready') {
+          btnGo.disabled = true;
+          const ar = await sb.invoke('update:apply').catch((e) => ({ ok: false, error: String(e) }));
+          if (!ar || !ar.ok) {
+            btnGo.disabled = false;
+            toast(tr('重启更新失败：') + (ar?.error || ''));
+          }
+          return;
+        }
+        if (!info.canHotUpdate || !info.patchUrl) {
+          void sb.invoke('app:open-repo', 'releases');
+          hide();
+          return;
+        }
+        stateMode = 'downloading';
+        btnGo.disabled = true;
+        btnGo.textContent = tr('下载中…');
+        if (barEl) barEl.classList.remove('hidden');
+        const dr = await sb.invoke('update:download', {
+          patchUrl: info.patchUrl,
+          version: info.latest,
+          patchSize: info.patchSize,
+          expectedSha256: info.expectedSha256
+        }).catch((e) => ({ ok: false, error: String(e) }));
+        if (dr && dr.ok) {
+          stateMode = 'ready';
+          if (fillEl) fillEl.style.width = '100%';
+          if (descEl) descEl.textContent = tr('热更新包已校验就绪，点击下方按钮 2 秒重启生效。');
+          btnGo.disabled = false;
+          btnGo.textContent = tr('立即重启生效');
+        } else {
+          stateMode = 'available';
+          btnGo.disabled = false;
+          btnGo.textContent = tr('重试热更新');
+          if (descEl) descEl.textContent = `${tr('下载失败')}：${dr?.error || ''}`;
+        }
+      });
+    }
+
+    const checkNow = async ({ silent = true } = {}) => {
+      const r = await sb.invoke('update:check').catch(() => null);
+      if (!r || !r.ok || !r.hasUpdate) return r;
+      let ignored = '';
+      try { ignored = localStorage.getItem(IGNORE_KEY) || ''; } catch { /* ignore */ }
+      if (silent && ignored && ignored === r.latest) return r;
+      show(r);
+      return r;
+    };
+
+    setTimeout(() => { void checkNow({ silent: true }); }, 6000);
+    return { checkNow, show, hide, getState: () => ({ stateMode, visible: !!(card && !card.classList.contains('hidden')), info }) };
+  })();
+  window.__sbHotUpdate = hotUpdateCtl;
   studioIconCtl = initIconSkinSwitcher({
     sb,
     toast,
@@ -18555,7 +19236,7 @@ async function init() {
   });
 
   // 2.1.10 跨版本共享外观配置自动继承 + 手动导出/导入个性配置（绝不含密钥与大库）
-  const PREF_KEYS = ['sbStudioTheme', 'sbAppearanceV1', 'sbIconSkinV2', 'sbUcsHubPrefV1', 'sbUcsExportPrefV2', 'sbSmartColsV1', 'sbInfoW', 'sbHiddenColsV1', 'sbInfoHiddenSecV1', 'sbSidecarSyncV1', 'sbLangV1', 'sbSkipSilenceV1', 'sbOrbAlwaysV1'];
+  const PREF_KEYS = ['sbStudioTheme', 'sbAppearanceV1', 'sbIconSkinV2', 'sbUcsHubPrefV1', 'sbUcsExportPrefV2', 'sbSmartColsV1', 'sbInfoW', 'sbHiddenColsV1', 'sbInfoHiddenSecV1', 'sbSidecarSyncV1', 'sbLangV1', 'sbSkipSilenceV1', 'sbOrbAlwaysV1', AUDIO_OUT_KEY];
   const collectUiPrefs = () => {
     const out = {};
     for (const k of PREF_KEYS) {
@@ -18608,7 +19289,8 @@ async function init() {
 
   // 2.6.0 后台静默听感学习：仅在开启自动学习且非导入空闲期才延迟启动，避免启动期 I/O 撞车
   setTimeout(() => {
-    if (studioSpectralCtl && state.items.length && state.perf.autoSpectral && !(studioImportMgr && studioImportMgr.isImporting())) {
+    const hasItems = state.megaMode ? ((state.megaStats && state.megaStats.total > 0) || state.megaTotal > 0) : state.items.length > 0;
+    if (studioSpectralCtl && hasItems && state.perf.autoSpectral && !(studioImportMgr && studioImportMgr.isImporting())) {
       studioSpectralCtl.scheduleIdleIndex(null, state.perf.lowSpec ? 6000 : 3000);
     }
   }, state.perf.lowSpec ? 6000 : 3500);
@@ -18680,8 +19362,15 @@ async function init() {
     });
   }
   const btnSpecIndexAll = $('btnSpecIndexAll');
-  if (btnSpecIndexAll) btnSpecIndexAll.addEventListener('click', () => {
-    if (studioSpectralCtl) studioSpectralCtl.startIndex(state.items.map((x) => x.path), '全库');
+  if (btnSpecIndexAll) btnSpecIndexAll.addEventListener('click', async () => {
+    if (!studioSpectralCtl) return;
+    if (state.megaMode) {
+      const r = await sb.invoke('library:unindexed-spectral', 5000).catch(() => null);
+      const paths = (r && r.ok && Array.isArray(r.paths)) ? r.paths : [];
+      studioSpectralCtl.startIndex(paths, '全库');
+    } else {
+      studioSpectralCtl.startIndex(state.items.map((x) => x.path), '全库');
+    }
   });
   const btnUcsImport = $('btnUcsImport');
   if (btnUcsImport) btnUcsImport.addEventListener('click', async () => {
@@ -18913,8 +19602,8 @@ async function init() {
   dom.search.addEventListener('input', (e) => {
     const v = e.target.value;
     if (searchDebounceTimer) { clearTimeout(searchDebounceTimer); searchDebounceTimer = 0; }
-    if (!v || state.items.length <= 2000) { applySearch(v); return; }
-    searchDebounceTimer = setTimeout(() => { searchDebounceTimer = 0; applySearch(v); }, 120);
+    if (!v || (!state.megaMode && state.items.length <= 2000)) { applySearch(v); return; }
+    searchDebounceTimer = setTimeout(() => { searchDebounceTimer = 0; applySearch(v); }, state.megaMode ? 150 : 120);
   });
   dom.searchClear.addEventListener('click', () => {
     dom.search.value = '';
@@ -19333,6 +20022,7 @@ window.__sb = {
   setIconSkin: (id, silent) => studioIconCtl && studioIconCtl.setSkin(id, silent),
   getIconSkin: () => studioIconCtl && studioIconCtl.getSkin(),
   appearance: () => studioAppearCtl,
+  audioOutput: () => studioAudioOutCtl,
   workflow: () => studioWorkflowCtl,
   spectral: () => studioSpectralCtl,
   ucsHub: () => studioUcsHubCtl,
@@ -20080,7 +20770,10 @@ function samplerItem() {
 }
 
 function samplerCtx() {
-  if (!samplerUi.ctx) samplerUi.ctx = new AudioContext({ latencyHint: 'interactive' });
+  if (!samplerUi.ctx) {
+    samplerUi.ctx = new AudioContext({ latencyHint: 'interactive' });
+    if (studioAudioOutCtl) void studioAudioOutCtl.applyToContext(samplerUi.ctx);
+  }
   if (samplerUi.ctx.state === 'suspended') samplerUi.ctx.resume().catch(() => {});
   return samplerUi.ctx;
 }
@@ -20131,54 +20824,72 @@ function ensureSamplerDom() {
   const panel = document.createElement('aside');
   panel.className = 'settings hidden';
   panel.id = 'samplerPanel';
-  const rows = [
+  const pitchRows = [
     { ...SAMPLER_SLIDERS[0], label: '音高' },
-    { ...SAMPLER_SLIDERS[1], label: '微调' },
-    { ...SAMPLER_SLIDERS[2], label: '启动' },
-    { ...SAMPLER_SLIDERS[3], label: '衰减' },
-    { ...SAMPLER_SLIDERS[4], label: '延音' },
-    { ...SAMPLER_SLIDERS[5], label: '释放' },
-    { ...SAMPLER_SLIDERS[6], label: '低通' },
-    { ...SAMPLER_SLIDERS[7], label: '高通' },
-    { ...SAMPLER_SLIDERS[8], label: '音量' },
-    { ...SAMPLER_SLIDERS[9], label: '声像' }
+    { ...SAMPLER_SLIDERS[1], label: '微调' }
+  ];
+  const envRows = [
+    { ...SAMPLER_SLIDERS[2], label: '启动 (Attack)' },
+    { ...SAMPLER_SLIDERS[3], label: '衰减 (Decay)' },
+    { ...SAMPLER_SLIDERS[4], label: '延音 (Sustain)' },
+    { ...SAMPLER_SLIDERS[5], label: '释放 (Release)' }
+  ];
+  const outRows = [
+    { ...SAMPLER_SLIDERS[6], label: '低通 (LPF)' },
+    { ...SAMPLER_SLIDERS[7], label: '高通 (HPF)' },
+    { ...SAMPLER_SLIDERS[8], label: '音量 (Gain)' },
+    { ...SAMPLER_SLIDERS[9], label: '声像 (Pan)' }
   ];
   panel.innerHTML = `
-    <div class="settings-head">
-      <h3>采样器</h3>
-      <button class="icon-btn" id="spClose" title="关闭">✕</button>
-    </div>
-    <div class="settings-body">
-      <div class="ai-status" id="spStatus">选一条音频，下面调完点「试听」或直接「渲染」</div>
-      <div class="setting-row spread" style="margin-top:10px">
-        <span class="mini-label">采样源</span><span class="muted" id="spSource">未选择</span>
+    <div class="settings-head sp-modal-head">
+      <div class="sp-head-left">
+        <h3>采样器</h3>
+        <span class="sp-source-pill" id="spSource" data-i18n-skip="1">未选择</span>
       </div>
-      <div class="setting-row spread" style="margin-top:6px">
-        <span class="mini-label">起点</span>
-        <span class="muted" id="spStartVal">00:00.000</span>
-      </div>
-      <input type="range" class="inline-range" id="spStart" min="0" max="1" step="0.005">
-      <div class="setting-row spread">
-        <span class="mini-label">终点</span>
-        <span class="muted" id="spEndVal">整段</span>
-      </div>
-      <input type="range" class="inline-range" id="spEnd" min="0" max="1" step="0.005">
-      <div class="setting-row spread" style="margin-top:6px">
+      <div class="sp-head-right">
         <span class="mini-label">循环</span>
         <div class="seg" id="spLoop">
           <button class="seg-btn active" data-v="off">关</button>
           <button class="seg-btn" data-v="on">开</button>
         </div>
+        <button class="icon-btn" id="spClose" title="关闭 (Esc)">✕</button>
       </div>
-      ${rows.map((s) => samplerRowHtml(s)).join('\n      ')}
-      <div class="mini-label" style="margin-top:12px">键盘试听（点格子，或用 A W S E D F T G Y H U J K）</div>
-      <div class="sp-keys" id="spKeys"></div>
-      <div class="setting-row wrap" style="gap:8px; margin-top:12px">
-        <button class="btn" id="spPlay">试听</button>
-        <button class="btn primary" id="spRender">渲染成这个版本</button>
-        <button class="btn" id="spRestore">还原原始</button>
+    </div>
+    <div class="settings-body sp-studio-body">
+      <div class="ai-status sp-status-bar" id="spStatus">选一条音频，调整参数后点「试听」或弹奏下方钢琴键盘</div>
+      <div class="sp-modules">
+        <div class="sp-mod-card">
+          <div class="sp-mod-title">区间与音调</div>
+          <div class="setting-row spread"><span class="mini-label">起点</span><span class="muted mono" id="spStartVal">00:00.000</span></div>
+          <input type="range" class="inline-range" id="spStart" min="0" max="1" step="0.005">
+          <div class="setting-row spread"><span class="mini-label">终点</span><span class="muted mono" id="spEndVal">整段</span></div>
+          <input type="range" class="inline-range" id="spEnd" min="0" max="1" step="0.005">
+          ${pitchRows.map((s) => samplerRowHtml(s)).join('\n          ')}
+        </div>
+        <div class="sp-mod-card">
+          <div class="sp-mod-title">包络 (ADSR)</div>
+          ${envRows.map((s) => samplerRowHtml(s)).join('\n          ')}
+        </div>
+        <div class="sp-mod-card">
+          <div class="sp-mod-title">滤波与输出</div>
+          ${outRows.map((s) => samplerRowHtml(s)).join('\n          ')}
+        </div>
       </div>
-      <p class="setting-desc small" id="spNote">渲染结果会接管这条素材的播放与拖出（缓存在 data\\cache\\sampler，不动原文件）。采样源永远是原始文件。</p>
+      <div class="sp-kb-card">
+        <div class="sp-kb-head">
+          <span class="sp-mod-title">键盘试听</span>
+          <span class="sp-kb-hint">点击琴键，或按键盘 A W S E D F T G Y H U J K 实时演奏</span>
+        </div>
+        <div class="sp-keys" id="spKeys"></div>
+        <div class="sp-foot-bar">
+          <div class="sp-foot-btns">
+            <button class="btn small" id="spPlay">▶ 试听</button>
+            <button class="btn small primary" id="spRender">✦ 渲染成这个版本</button>
+            <button class="btn small ghost" id="spRestore">还原原始</button>
+          </div>
+          <span class="sp-foot-note" id="spNote">渲染结果接管试听与拖出（原文件不动）</span>
+        </div>
+      </div>
     </div>`;
   document.body.appendChild(scrim);
   document.body.appendChild(panel);
@@ -20432,8 +21143,10 @@ function updateTitlebarStatus() {
   const nowEl = $('titleNowPlaying');
   if (scopeEl) {
     const f = state.filter || { type: 'all' };
+    const hasSearch = !!String(state.search || '').trim();
     let name = '全部素材';
     if (f.type === 'missing') name = '丢失素材';
+    else if (hasSearch && state.searchGlobal) name = '全库搜索';
     else if (f.type === 'ai') name = 'AI 音效库';
     else if (f.type === 'format') name = `${f.value || ''} 格式`;
     else if (f.type === 'collection') name = collectionName(f.value) || '资料库';

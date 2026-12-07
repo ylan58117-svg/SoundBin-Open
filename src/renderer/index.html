@@ -15,7 +15,7 @@
     <div class="splash-card">
       <img class="splash-logo" id="splashLogoImg" src="../assets/icons/tech-blue--standard.png" alt="SoundBin" />
       <div class="splash-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-      <div class="splash-title">SoundBin <span class="splash-ver">3.2.0</span></div>
+      <div class="splash-title">SoundBin <span class="splash-ver">3.3.0</span></div>
       <div class="splash-sub">Your Sound. Your Workflow. Your SoundBin.</div>
       <div class="splash-status" id="splashStatus">正在初始化工作台…</div>
       <div class="splash-track"><div class="splash-fill" id="splashFill"></div></div>
@@ -48,7 +48,7 @@
         <img class="brand-ico" id="brandIconImg" src="../assets/icons/tech-blue--standard.png" alt="" />
       </div>
       <span class="brand-name">SoundBin</span>
-      <span class="brand-ver">3.2.0</span>
+      <span class="brand-ver">3.3.0</span>
       <button id="btnGithubRepo" class="brand-gh-btn" type="button" title="SoundBin 开源仓库 (GPL-3.0) · 点击访问 GitHub">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.3 9.3 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"/></svg>
       </button>
@@ -395,17 +395,11 @@
           <svg id="iconVol" viewBox="0 0 24 24"><path d="M5 9.5h3L12.5 6v12L8 14.5H5z" fill="currentColor"/><path d="M15.5 9.2a4 4 0 0 1 0 5.6M18 7a7.5 7.5 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
           <svg id="iconMuted" class="hidden" viewBox="0 0 24 24"><path d="M5 9.5h3L12.5 6v12L8 14.5H5z" fill="currentColor"/><path d="M16 9.5l5 5M21 9.5l-5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
+        <button type="button" class="tbtn small audio-out-btn" id="btnAudioOutQuick" title="切换音频输出设备（外接声卡 / 虚拟声卡）" aria-label="切换音频输出设备">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.5l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
         <input id="volume" class="vol-slider" type="range" min="-60" max="12" step="0.1" value="0" />
         <span class="vol-readout" id="volReadout">0.0 dB</span>
-      </div>
-    </div>
-
-    <div class="drop-overlay" id="dropOverlay">
-      <div class="drop-card">
-        <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-        <div class="drop-title">松手即导入</div>
-        <div class="drop-sub">文件保留在原位置，不会复制</div>
-        <div class="drop-hint" id="dropHint">想让它们进某个资料库？把文件夹拖到左侧那个库上</div>
       </div>
     </div>
   </footer>
@@ -416,7 +410,7 @@
     <div class="settings-head">
       <div class="settings-head-title">
         <h3>设置</h3>
-        <span class="settings-head-sub">SoundBin 3.2.0</span>
+        <span class="settings-head-sub">SoundBin 3.3.0</span>
       </div>
       <button class="icon-btn" id="settingsClose" title="关闭设置 (Esc)">✕</button>
     </div>
@@ -645,6 +639,17 @@
           <button class="btn small danger-soft" id="btnClearCategories" title="仅移除软件内分类与列表记录，磁盘音频原文件不动">清空所有分类</button>
         </div>
       </div>
+      <div class="setting" data-group="general" id="audioOutputSection">
+        <label>播放与音频（音频输出设备）</label>
+        <div class="setting-row wrap">
+          <select id="selAudioOut" class="audio-out-select" data-i18n-skip="1" aria-label="音频输出设备">
+            <option value="">系统默认输出</option>
+          </select>
+          <button type="button" class="btn small" id="btnAudioOutRefresh">刷新设备</button>
+          <button type="button" class="btn small accent-soft" id="btnAudioOutTest">测试发声</button>
+        </div>
+        <p class="setting-desc small" id="audioOutHint" data-i18n-skip="1">当前输出：系统默认输出（主播放器 / 多轨对比 / 采样器同步生效）</p>
+      </div>
       <div class="setting" data-group="general" id="auditionSection">
         <label>试听</label>
         <div class="setting-row">
@@ -812,7 +817,7 @@
         <div class="about-top">
           <img class="about-ico" id="aboutIconImg" src="../assets/icons/tech-blue--standard.png" alt="SoundBin" />
           <div class="about-meta">
-            <div class="about-title">SoundBin <span class="about-ver">v3.2.0</span><span class="about-lic">GPL-3.0</span></div>
+            <div class="about-title">SoundBin <span class="about-ver">v3.3.0</span><span class="about-lic">GPL-3.0</span></div>
             <div class="about-sub">面向声音设计师的本地音效资产检索、实时调制与 DAW 交接工作台</div>
           </div>
         </div>
@@ -880,403 +885,431 @@
   <!-- ===================== AI 工具（检索 / 生成） ===================== -->
   <div class="settings-scrim hidden" id="aiScrim"></div>
   <aside class="settings hidden" id="aiPanel">
-    <div class="settings-head">
-      <h3>AI 工具</h3>
-      <button class="icon-btn" id="aiClose">✕</button>
-    </div>
-    <div class="settings-tabs" id="aiTabs">
-      <button class="settings-tab active" type="button" data-ai-tab="search">检索</button>
-      <button class="settings-tab" type="button" data-ai-tab="gen">生成</button>
+    <div class="settings-head ai-modal-head">
+      <div class="ai-head-left">
+        <h3>AI 工具</h3>
+        <div class="settings-tabs ai-head-tabs" id="aiTabs">
+          <button class="settings-tab active" type="button" data-ai-tab="search">智能检索</button>
+          <button class="settings-tab" type="button" data-ai-tab="gen">音频生成</button>
+        </div>
+      </div>
+      <button class="icon-btn" id="aiClose" title="关闭 (Esc)">✕</button>
     </div>
 
-    <!-- ---------- 板块一：语义与听感检索 ---------- -->
-    <div class="settings-body" id="aiSearchSection">
-      <div class="ai-engine-switch" id="aiEngineSwitch" role="tablist" aria-label="检索引擎">
-        <button type="button" class="ai-eng-btn active" data-ai-eng="cloud" title="接入任意 OpenAI 兼容 API 进行自然语言语义检索">✦ 云端 AI 检索</button>
-        <button type="button" class="ai-eng-btn" data-ai-eng="offline" title="完全不联网、免 API 密钥：与主搜索栏共用多语语义词库 + 本地 36 维声学特征匹配">⚡ 纯本地离线 · 免 API</button>
-      </div>
-      <div class="ai-modelbar" id="aiModelBar">
-        <span class="ai-model-label">模型</span>
-        <select class="ai-model-select" id="aiModelSelect" title="当前使用的 AI 配置；在「设置 → AI 与插件」里可以管理多套"></select>
-        <button class="btn small ghost" id="aiModelManage" title="打开设置，管理多套接口 / 模型 / 密钥">管理…</button>
-      </div>
-      <div class="ai-card" id="aiDropZone">
-      <div class="ai-status" id="aiStatus">智能检索就绪</div>
-      <div class="ai-ref-bar hidden" id="aiRefBar">
-        <span class="ai-ref-pill"><i class="ai-ref-ico">🎵</i><span id="aiRefName"></span><button type="button" class="ai-ref-clear" id="aiRefClear" title="移除参考音色">✕</button></span>
-      </div>
-      <div class="ai-filter-sync hidden" id="aiFilterSyncBar">
-        <label class="ai-fs-chk"><input type="checkbox" id="aiUseHardFilters" checked /><span id="aiFilterSyncText">已同步技术筛选</span></label>
-        <button type="button" class="ai-fs-clear" id="aiFilterSyncClear">清除</button>
-      </div>
-      <textarea id="aiQuery" class="ai-query" rows="3" spellcheck="false"
-                placeholder="一句话描述你要的声音，回车检索（也可点下方「带当前声音」直接找同款）"></textarea>
-      <div class="ai-mod-chips" id="aiModChips" title="点一下直接按听感方向微调并重搜，不用打字">
-        <button type="button" class="ai-mod-chip" data-mod="更低沉">更低沉</button>
-        <button type="button" class="ai-mod-chip" data-mod="更清亮">更清亮</button>
-        <button type="button" class="ai-mod-chip" data-mod="冲击更猛">冲击更猛</button>
-        <button type="button" class="ai-mod-chip" data-mod="更平缓铺底">更平缓</button>
-        <button type="button" class="ai-mod-chip" data-mod="更短促">更短促</button>
-        <button type="button" class="ai-mod-chip" data-mod="尾音更长">尾音更长</button>
-        <button type="button" class="ai-mod-chip" data-mod="空间更大">空间更大</button>
-        <button type="button" class="ai-mod-chip" data-mod="更贴耳干声">更贴耳</button>
-      </div>
-      <div class="ai-presets" id="aiPresets"></div>
-      <div class="ai-image-row">
-        <button class="btn small ghost" id="aiImageBtn" title="导入一张参考图，让 AI 判断画面里会出现什么声音">＋ 参考图</button>
-        <button class="btn small ghost" id="aiAttachCur" title="把当前选中的音效挂为参考音色，免打字直接找同款/变体">＋ 带当前声音</button>
-        <button class="btn small ghost hidden" id="aiImageRetry" title="用当前这张图重新识别画面">重新看图</button>
-        <div class="ai-corner">
-          <button class="btn small ghost" id="aiHistory" title="每次检索自动记在这里">历史</button>
-          <button class="btn small ghost" id="aiSaved" title="手动收藏的常用检索">已保存</button>
+    <!-- ---------- 板块一：语义与听感检索（3.3.0 工作室双栏布局：左控台 · 右全高结果） ---------- -->
+    <div class="settings-body ai-studio-grid" id="aiSearchSection">
+      <div class="ai-col-left">
+        <div class="ai-engine-switch" id="aiEngineSwitch" role="tablist" aria-label="检索引擎">
+          <button type="button" class="ai-eng-btn active" data-ai-eng="cloud" title="接入任意 OpenAI 兼容 API 进行自然语言语义检索">✦ 云端 AI 检索</button>
+          <button type="button" class="ai-eng-btn" data-ai-eng="offline" title="完全不联网、免 API 密钥：与主搜索栏共用多语语义词库 + 本地 36 维声学特征匹配">⚡ 纯本地离线 · 免 API</button>
         </div>
-        <input type="file" id="aiImageInput" accept="image/*" class="hidden" />
-        <div class="ai-image hidden" id="aiImageBox">
-          <img id="aiImageThumb" alt="参考图" />
-          <div class="ai-image-meta">
-            <span class="muted" id="aiImageName"></span>
-            <button class="icon-btn tiny" id="aiImageClear" title="移除图片">✕</button>
+        <div class="ai-modelbar" id="aiModelBar">
+          <span class="ai-model-label">模型</span>
+          <select class="ai-model-select" id="aiModelSelect" title="当前使用的 AI 配置；在「设置 → AI 与插件」里可以管理多套"></select>
+          <button class="btn small ghost" id="aiModelManage" title="打开设置，管理多套接口 / 模型 / 密钥">管理…</button>
+        </div>
+        <div class="ai-card" id="aiDropZone">
+          <div class="ai-ref-bar hidden" id="aiRefBar">
+            <span class="ai-ref-pill"><i class="ai-ref-ico">🎵</i><span id="aiRefName"></span><button type="button" class="ai-ref-clear" id="aiRefClear" title="移除参考音色">✕</button></span>
+          </div>
+          <div class="ai-filter-sync hidden" id="aiFilterSyncBar">
+            <label class="ai-fs-chk"><input type="checkbox" id="aiUseHardFilters" checked /><span id="aiFilterSyncText">已同步技术筛选</span></label>
+            <button type="button" class="ai-fs-clear" id="aiFilterSyncClear">清除</button>
+          </div>
+          <textarea id="aiQuery" class="ai-query" rows="3" spellcheck="false"
+                    placeholder="一句话描述你要的声音，回车检索（也可点下方「带当前声音」直接找同款）"></textarea>
+          <div class="ai-mod-chips" id="aiModChips" title="点一下直接按听感方向微调并重搜，不用打字">
+            <button type="button" class="ai-mod-chip" data-mod="更低沉">更低沉</button>
+            <button type="button" class="ai-mod-chip" data-mod="更清亮">更清亮</button>
+            <button type="button" class="ai-mod-chip" data-mod="冲击更猛">冲击更猛</button>
+            <button type="button" class="ai-mod-chip" data-mod="更平缓铺底">更平缓</button>
+            <button type="button" class="ai-mod-chip" data-mod="更短促">更短促</button>
+            <button type="button" class="ai-mod-chip" data-mod="尾音更长">尾音更长</button>
+            <button type="button" class="ai-mod-chip" data-mod="空间更大">空间更大</button>
+            <button type="button" class="ai-mod-chip" data-mod="更贴耳干声">更贴耳</button>
+          </div>
+          <div class="ai-presets" id="aiPresets"></div>
+          <div class="ai-image-row">
+            <button class="btn small ghost" id="aiImageBtn" title="导入一张参考图，让 AI 判断画面里会出现什么声音">＋ 参考图</button>
+            <button class="btn small ghost" id="aiAttachCur" title="把当前选中的音效挂为参考音色，免打字直接找同款/变体">＋ 带当前声音</button>
+            <button class="btn small ghost hidden" id="aiImageRetry" title="用当前这张图重新识别画面">重新看图</button>
+            <div class="ai-corner">
+              <button class="btn small ghost" id="aiHistory" title="每次检索自动记在这里">历史</button>
+              <button class="btn small ghost" id="aiSaved" title="手动收藏的常用检索">已保存</button>
+            </div>
+            <input type="file" id="aiImageInput" accept="image/*" class="hidden" />
+            <div class="ai-image hidden" id="aiImageBox">
+              <img id="aiImageThumb" alt="参考图" />
+              <div class="ai-image-meta">
+                <span class="muted" id="aiImageName"></span>
+                <button class="icon-btn tiny" id="aiImageClear" title="移除图片">✕</button>
+              </div>
+            </div>
+          </div>
+          <p class="ai-image-info hidden" id="aiImageInfo"></p>
+          <div class="ai-tags hidden" id="aiSounds"></div>
+          <div class="ai-tags" id="aiTags"></div>
+          <p class="ai-prune hidden" id="aiPrune"></p>
+          <div class="ai-mode-row" id="aiModeRow">
+            <div class="seg ai-mode-seg" id="aiModeSeg" role="radiogroup" aria-label="检索模式">
+              <button type="button" class="seg-btn active" data-aimode="smart" title="结合 AI 语义、UCS 标准分类与音色特征，快且准（推荐）">智能检索</button>
+              <button type="button" class="seg-btn" data-aimode="deep" title="分段通读全库名称，覆盖更全但速度稍慢">深度翻库</button>
+            </div>
+            <button class="btn small ghost" id="aiSaveHist" title="收藏这次检索">保存</button>
+            <button class="btn small ghost hidden" id="btnAiFoldControls" type="button">收起筛选 ▴</button>
+          </div>
+          <div class="ai-run-footer">
+            <button class="btn primary ai-run-main" id="aiRun">✦ 开始检索</button>
+            <button class="btn small ghost" id="btnAiGen" title="切到「生成」板块，做一条新的">生成…</button>
+            <button class="btn small ghost hidden" id="aiGenMissing" title="补齐库里缺失的音效">补齐缺失的</button>
+            <span class="hidden" aria-hidden="true">
+              <input type="checkbox" id="aiDeep">
+              <input type="checkbox" id="aiOffline">
+              <input type="checkbox" id="aiKeepLocal">
+              <input type="checkbox" id="aiSpectralRef">
+              <span id="aiSpecRefName"></span>
+            </span>
           </div>
         </div>
       </div>
-      <p class="ai-image-info hidden" id="aiImageInfo"></p>
-      <div class="ai-tags hidden" id="aiSounds"></div>
-      <div class="ai-tags" id="aiTags"></div>
-      <p class="ai-prune hidden" id="aiPrune"></p>
-      <div class="ai-mode-row" id="aiModeRow">
-        <div class="seg ai-mode-seg" id="aiModeSeg" role="radiogroup" aria-label="检索模式">
-          <button type="button" class="seg-btn active" data-aimode="smart" title="结合 AI 语义、UCS 标准分类与音色特征，快且准（推荐）">智能检索</button>
-          <button type="button" class="seg-btn" data-aimode="deep" title="分段通读全库名称，覆盖更全但速度稍慢">深度翻库</button>
+
+      <div class="ai-col-right">
+        <div class="ai-res-header">
+          <div class="ai-status" id="aiStatus">智能检索就绪</div>
+          <div class="ai-res-ops">
+            <span class="mono muted" id="aiCount"></span>
+            <button class="btn small ghost" id="aiOnly">只看结果</button>
+            <button class="btn small ghost" id="aiAll">显示全部</button>
+          </div>
         </div>
-        <span class="mono muted" id="aiCount"></span>
+        <div class="ai-handoff-bar hidden" id="aiHandoffBar">
+          <button class="btn small accent-soft" id="aiToUcsHub" title="把当前检索结果直接送入「UCS 整理」工作台，一键重命名并安全导出">→ 送入 UCS 整理导出</button>
+          <button class="btn small" id="aiToBasket" title="把当前检索结果全部加入 Sound Basket 收集篮">＋ 全部加入收集篮</button>
+        </div>
+        <div class="ai-results" id="aiResults"></div>
       </div>
-      <div class="setting-row wrap">
-        <button class="btn small primary" id="aiRun">检索</button>
-        <button class="btn small ghost" id="btnAiGen" title="切到「生成」板块，做一条新的">生成…</button>
-        <button class="btn small ghost hidden" id="aiGenMissing" title="补齐库里缺失的音效">补齐缺失的</button>
-        <button class="btn small ghost" id="aiOnly">只看结果</button>
-        <button class="btn small ghost" id="aiAll">显示全部</button>
-        <button class="btn small ghost" id="aiSaveHist" title="收藏这次检索">保存</button>
-        <button class="btn small ghost" id="btnAiFoldControls" type="button" title="折叠 / 展开上方提示词与标签，腾出更多结果列表空间">收起筛选 ▴</button>
-        <span class="hidden" aria-hidden="true">
-          <input type="checkbox" id="aiDeep">
-          <input type="checkbox" id="aiOffline">
-          <input type="checkbox" id="aiKeepLocal">
-          <input type="checkbox" id="aiSpectralRef">
-          <span id="aiSpecRefName"></span>
-        </span>
-      </div>
-      <div class="ai-handoff-bar hidden" id="aiHandoffBar">
-        <button class="btn small accent-soft" id="aiToUcsHub" title="把当前检索结果直接送入「UCS 整理」工作台，一键重命名并安全导出">→ 送入 UCS 整理导出</button>
-        <button class="btn small" id="aiToBasket" title="把当前检索结果全部加入 Sound Basket 收集篮">＋ 全部加入收集篮</button>
-      </div>
-      </div>
-      <div class="ai-results" id="aiResults"></div>
     </div>
 
-    <!-- ---------- 板块二：音频生成（本地 SoundBox / 云端 API） ---------- -->
-    <div class="settings-body hidden" id="aiGenSection">
-      <div class="gen-board-switch" id="genBoardSwitch" role="tablist" aria-label="生成方式">
-        <button class="gen-board-tab on" type="button" role="tab" aria-selected="true" data-gen-board="local">本地 · SoundBox</button>
-        <button class="gen-board-tab" type="button" role="tab" aria-selected="false" data-gen-board="cloud">云端 · API</button>
-      </div>
+    <!-- ---------- 板块二：音频生成（3.3.0 工作室双栏布局：左生成控台 · 右成品与台账） ---------- -->
+    <div class="settings-body ai-studio-grid hidden" id="aiGenSection">
+      <div class="ai-col-left">
+        <div class="gen-board-switch" id="genBoardSwitch" role="tablist" aria-label="生成方式">
+          <button class="gen-board-tab on" type="button" role="tab" aria-selected="true" data-gen-board="local">本地 · SoundBox</button>
+          <button class="gen-board-tab" type="button" role="tab" aria-selected="false" data-gen-board="cloud">云端 · API</button>
+        </div>
 
-      <div class="gen-board" id="genBoardLocal">
-      <!-- 本机生成：桥接 SoundBox（1.9.7）。生成结果落在 userData\generated\，
-           和云端生成共用入库 / 台账 / 删除 / 已生成文件列表。 -->
-      <div class="ai-card sbox-card" id="sboxCard">
-        <div class="sbox-head">
-          <span class="sbox-title">本机生成 · SoundBox</span>
-          <span class="sbox-badge" id="sboxBadge"><i></i><span id="sboxStatusText">检查中…</span></span>
-        </div>
-        <p class="synth-hint" id="sboxHint">在本机跑 SoundBox（Mirli）生成声音；结果直接进库，可以修剪、加效果、拖进 DAW。不满意就再生成一条。</p>
-        <div class="gen-grid">
-          <label class="synth-field"><span>模型</span>
-            <select id="sboxModel" title="SoundBox 里的模型；未下载的模型选好后可在下方直接下载" disabled></select>
-          </label>
-          <label class="synth-field"><span>时长（秒）</span>
-            <input class="synth-num" type="number" id="sboxSeconds" min="1" max="190" step="1" value="8">
-          </label>
-          <label class="synth-field"><span>种子</span>
-            <input class="synth-num" type="number" id="sboxSeed" min="0" step="1" placeholder="随机">
-          </label>
-        </div>
-        <div class="sbox-model-meta">
-          <span class="sbox-pref" id="sboxModelPref"></span>
-          <button class="btn small ghost" id="sboxModelDownload" disabled>下载模型</button>
-        </div>
-        <p class="synth-hint sbox-model-note" id="sboxModelNote"></p>
-        <textarea id="sboxPrompt" class="ai-query" rows="3" spellcheck="false" placeholder="一句话描述声音（英文效果最好），例如：heavy wooden door slamming in a stone corridor"></textarea>
-        <div class="ai-actions">
-          <button class="btn small primary" id="sboxGenerate" disabled>生成</button>
-          <button class="btn small ghost hidden" id="sboxCancel">取消</button>
-          <button class="btn small ghost" id="sboxRefresh" title="重新检测 127.0.0.1:17494">重新检查</button>
-          <button class="btn small ghost hidden" id="sboxLaunch">启动 SoundBox</button>
-          <button class="btn small ghost hidden" id="sboxLocate">定位 SoundBox…</button>
-          <button class="btn small ghost hidden" id="sboxGet">下载安装…</button>
-        </div>
-        <div class="sbox-progress hidden" id="sboxProgressWrap"><div class="sbox-progress-bar" id="sboxProgressBar"></div></div>
-        <p class="ai-status" id="sboxRunStatus">正在检测本机 SoundBox…</p>
-      </div>
-      </div><!-- /genBoardLocal -->
-
-      <div class="gen-board hidden" id="genBoardCloud">
-      <p class="gen-group-title">云端生成 <span class="muted">（需要 API Key，在「设置 → AI 与插件」里配置）</span></p>
-      <div class="ai-modelbar">
-        <span class="ai-model-label">模型</span>
-        <select class="ai-model-select" id="genModelSelect" title="当前使用的音频生成配置；接口和密钥在「设置 → AI 与插件」里改"></select>
-        <button class="btn small ghost" id="genModelManage" title="打开设置，填写接口 / 模型 / 密钥">管理…</button>
-      </div>
-      <p class="ai-status mono" id="genBalance">余额 —</p>
-      <p class="synth-hint">用云端模型生成声音：环境底噪、点状动效、脚步拟音都行。生成结果直接进库：可以修剪、加效果器、拖进 DAW。</p>
-      <div class="ai-card">
-        <textarea id="genPrompt" class="ai-query" rows="3" spellcheck="false" placeholder="英文效果最好，例如：quiet night park ambience, distant crickets, light breeze in trees, no music"></textarea>
-        <div class="gen-grid">
-          <label class="synth-field"><span>类型</span>
-            <select id="genKind" title="决定提示词里补哪些英文修饰词，以及默认时长">
-              <option value="ambience" selected>环境底噪</option>
-              <option value="event">点状动效（一下）</option>
-              <option value="foley">脚步 / 拟音</option>
-              <option value="ui">界面 / 提示音</option>
-              <option value="custom">自定义（只按我的描述）</option>
-            </select>
-          </label>
-          <label class="synth-field"><span>时长（秒）</span>
-            <input class="synth-num" type="number" id="genSeconds" min="1" max="190" step="1" value="30">
-          </label>
-          <label class="synth-field"><span>条数</span>
-            <select id="genCount"><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select>
-          </label>
-        </div>
-        <div class="gen-extra" id="genTranslateRow">
-          <label class="switch"><input id="genTranslate" type="checkbox" checked /><span class="track"><span class="knob"></span></span></label>
-          <span>非英文描述自动翻成英文再生成（用检索模型翻译）</span>
-        </div>
-        <p class="ai-status mono hidden" id="genTranslated"></p>
-        <p class="gen-kind-note hidden" id="genKindNote"></p>
-        <div class="ai-actions">
-          <button class="btn small primary" id="btnGenRun">生成</button>
-          <button class="btn small ghost" id="btnGenBalance2">查余额</button>
-        </div>
-      </div>
-      </div><!-- /genBoardCloud -->
-
-      <p class="ai-status" id="genRunStatus">写一句需求，点「生成」</p>
-      <div class="gen-results hidden" id="genResults"></div>
-      <!-- 生成台账（1.9.0）：每次生成留一条，点一下就把那句需求填回输入框 -->
-      <div class="gen-log hidden" id="genLogBox">
-        <div class="gen-log-head">
-          <span>最近生成</span>
-          <button type="button" class="btn small ghost" id="btnGenLogClear" title="清空台账">清空</button>
-        </div>
-        <div id="genLogRows"></div>
-      </div>
-      <!-- 已生成的文件（1.9.6）：列出来自 userData\generated\ 的成品，可以勾选删掉。
-           删除不是真 unlink，是挪进 userData\trash\，删错了还能去捞回来。 -->
-      <div class="gen-files" id="genFilesBox">
-        <button class="gen-files-head" type="button" id="btnGenFilesToggle" aria-expanded="false">
-          <span class="gen-files-caret">▸</span>
-          <span>已生成的文件</span>
-          <span class="gen-files-count" id="genFilesCount">0</span>
-        </button>
-        <div class="gen-files-body hidden" id="genFilesBody">
-          <div class="gen-files-tools">
-            <button class="btn small ghost" type="button" id="btnGenFilesAll">全选</button>
-            <button class="btn small ghost" type="button" id="btnGenFilesInvert">反选</button>
-            <span class="muted mono" id="genFilesSel">已选 0 条</span>
-            <span class="gen-files-spacer"></span>
-            <button class="btn small ghost" type="button" id="btnGenFilesDel" disabled>删除选中</button>
-            <button class="btn small danger" type="button" id="btnGenFilesDelAll" disabled>全部删除</button>
+        <div class="gen-board" id="genBoardLocal">
+          <div class="ai-card sbox-card" id="sboxCard">
+            <div class="sbox-head">
+              <span class="sbox-title">本机生成 · SoundBox</span>
+              <span class="sbox-badge" id="sboxBadge"><i></i><span id="sboxStatusText">检查中…</span></span>
+            </div>
+            <p class="synth-hint" id="sboxHint">在本机跑 SoundBox（Mirli）生成声音；结果直接进库并秒播，可修剪、加效果、拖进 DAW。</p>
+            <div class="gen-grid">
+              <label class="synth-field"><span>模型</span>
+                <select id="sboxModel" title="SoundBox 里的模型；未下载的模型选好后可在下方直接下载" disabled></select>
+              </label>
+              <label class="synth-field"><span>时长（秒）</span>
+                <input class="synth-num" type="number" id="sboxSeconds" min="1" max="190" step="1" value="8">
+              </label>
+              <label class="synth-field"><span>种子</span>
+                <input class="synth-num" type="number" id="sboxSeed" min="0" step="1" placeholder="随机">
+              </label>
+            </div>
+            <div class="sbox-model-meta">
+              <span class="sbox-pref" id="sboxModelPref"></span>
+              <button class="btn small ghost" id="sboxModelDownload" disabled>下载模型</button>
+            </div>
+            <p class="synth-hint sbox-model-note" id="sboxModelNote"></p>
+            <textarea id="sboxPrompt" class="ai-query" rows="3" spellcheck="false" placeholder="一句话描述声音（英文效果最好），例如：heavy wooden door slamming in a stone corridor"></textarea>
+            <div class="ai-actions">
+              <button class="btn small primary" id="sboxGenerate" disabled>生成</button>
+              <button class="btn small ghost hidden" id="sboxCancel">取消</button>
+              <button class="btn small ghost" id="sboxRefresh" title="重新检测 127.0.0.1:17494">重新检查</button>
+              <button class="btn small ghost hidden" id="sboxLaunch">启动 SoundBox</button>
+              <button class="btn small ghost hidden" id="sboxLocate">定位 SoundBox…</button>
+              <button class="btn small ghost hidden" id="sboxGet">下载安装…</button>
+            </div>
+            <div class="sbox-progress hidden" id="sboxProgressWrap"><div class="sbox-progress-bar" id="sboxProgressBar"></div></div>
+            <p class="ai-status" id="sboxRunStatus">正在检测本机 SoundBox…</p>
           </div>
-          <div class="gen-files-rows" id="genFilesRows"></div>
-          <p class="ai-status mono hidden" id="genFilesStatus"></p>
+        </div>
+
+        <div class="gen-board hidden" id="genBoardCloud">
+          <div class="ai-modelbar">
+            <span class="ai-model-label">模型</span>
+            <select class="ai-model-select" id="genModelSelect" title="当前使用的音频生成配置；接口和密钥在「设置 → AI 与插件」里改"></select>
+            <button class="btn small ghost" id="genModelManage" title="打开设置，填写接口 / 模型 / 密钥">管理…</button>
+          </div>
+          <p class="ai-status mono" id="genBalance">余额 —</p>
+          <div class="ai-card">
+            <textarea id="genPrompt" class="ai-query" rows="3" spellcheck="false" placeholder="英文效果最好，例如：quiet night park ambience, distant crickets, light breeze in trees, no music"></textarea>
+            <div class="gen-grid">
+              <label class="synth-field"><span>类型</span>
+                <select id="genKind" title="决定提示词里补哪些英文修饰词，以及默认时长">
+                  <option value="ambience" selected>环境底噪</option>
+                  <option value="event">点状动效（一下）</option>
+                  <option value="foley">脚步 / 拟音</option>
+                  <option value="ui">界面 / 提示音</option>
+                  <option value="custom">自定义（只按我的描述）</option>
+                </select>
+              </label>
+              <label class="synth-field"><span>时长（秒）</span>
+                <input class="synth-num" type="number" id="genSeconds" min="1" max="190" step="1" value="30">
+              </label>
+              <label class="synth-field"><span>条数</span>
+                <select id="genCount"><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select>
+              </label>
+            </div>
+            <div class="gen-extra" id="genTranslateRow">
+              <label class="switch"><input id="genTranslate" type="checkbox" checked /><span class="track"><span class="knob"></span></span></label>
+              <span>非英文描述自动翻成英文再生成（用检索模型翻译）</span>
+            </div>
+            <p class="ai-status mono hidden" id="genTranslated"></p>
+            <p class="gen-kind-note hidden" id="genKindNote"></p>
+            <div class="ai-actions">
+              <button class="btn small primary" id="btnGenRun">生成</button>
+              <button class="btn small ghost" id="btnGenBalance2">查余额</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ai-col-right gen-col-right">
+        <p class="ai-status" id="genRunStatus">写一句需求，点「生成」</p>
+        <div class="gen-results hidden" id="genResults"></div>
+        <div class="gen-log hidden" id="genLogBox">
+          <div class="gen-log-head">
+            <span>最近生成</span>
+            <button type="button" class="btn small ghost" id="btnGenLogClear" title="清空台账">清空</button>
+          </div>
+          <div id="genLogRows"></div>
+        </div>
+        <div class="gen-files" id="genFilesBox">
+          <button class="gen-files-head" type="button" id="btnGenFilesToggle" aria-expanded="false">
+            <span class="gen-files-caret">▸</span>
+            <span>已生成的文件</span>
+            <span class="gen-files-count" id="genFilesCount">0</span>
+          </button>
+          <div class="gen-files-body hidden" id="genFilesBody">
+            <div class="gen-files-tools">
+              <button class="btn small ghost" type="button" id="btnGenFilesAll">全选</button>
+              <button class="btn small ghost" type="button" id="btnGenFilesInvert">反选</button>
+              <span class="muted mono" id="genFilesSel">已选 0 条</span>
+              <span class="gen-files-spacer"></span>
+              <button class="btn small ghost" type="button" id="btnGenFilesDel" disabled>删除选中</button>
+              <button class="btn small danger" type="button" id="btnGenFilesDelAll" disabled>全部删除</button>
+            </div>
+            <div class="gen-files-rows" id="genFilesRows"></div>
+            <p class="ai-status mono hidden" id="genFilesStatus"></p>
+          </div>
         </div>
       </div>
     </div>
 
   </aside>
 
-  <!-- ===================== Effects drawer ===================== -->
+  <!-- ===================== Effects modal (3.3.0 zero-scroll hardware rack) ===================== -->
   <div class="settings-scrim hidden" id="fxScrim"></div>
-  <aside class="settings hidden" id="fxPanel">
-    <div class="settings-head">
-      <h3>效果器</h3>
-      <button class="icon-btn" id="fxClose">✕</button>
-    </div>
-    <div class="settings-body">
-      <div class="setting">
-        <div class="setting-row spread">
-          <label>启用效果器</label>
+  <aside class="settings hidden" id="fxPanel" data-fx-tab="eq">
+    <div class="settings-head fx-modal-head">
+      <div class="fx-head-left">
+        <h3>内置效果器</h3>
+        <label class="fx-master-pill" title="全局启用 / 旁通效果器 (Ctrl+Shift+B)">
           <label class="switch"><input id="fxEnabled" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
-        </div>
+          <span>启用效果器</span>
+        </label>
       </div>
+      <div class="fx-head-ops">
+        <select id="fxPreset" class="fx-head-preset" title="效果链预设：内置 11 套，选择即应用">
+          <option value="">选择预设…</option>
+        </select>
+        <button class="btn small ghost" id="fxPresetDel" type="button" disabled title="删除当前自定义预设">删除</button>
+        <button class="btn small ghost" id="fxReset" type="button">重置参数</button>
+        <button class="btn small primary" id="fxExport" type="button">导出 WAV</button>
+        <button class="icon-btn" id="fxClose" title="关闭 (Esc)">✕</button>
+      </div>
+    </div>
+    <div class="fx-shell">
+      <nav class="fx-nav" id="fxRackTabs" aria-label="效果器分组">
+        <button type="button" class="fx-nav-btn active" data-fx-pane="eq"><span>均衡与动态</span><i class="fx-nav-dot" id="fxDotEq"></i></button>
+        <button type="button" class="fx-nav-btn" data-fx-pane="space"><span>空间与时间</span><i class="fx-nav-dot" id="fxDotSpace"></i></button>
+        <button type="button" class="fx-nav-btn" data-fx-pane="color"><span>质感与调制</span><i class="fx-nav-dot" id="fxDotColor"></i></button>
+        <div class="fx-nav-preset-save">
+          <span class="fx-nav-note" id="fxPresetNote">内置 11 套，选择即应用</span>
+          <input id="fxPresetName" type="text" maxlength="24" placeholder="存为预设，如：雨夜走廊" spellcheck="false" />
+          <button class="btn small ghost" id="fxPresetSave" type="button">保存当前预设</button>
+        </div>
+        <p class="fx-nav-foot" id="fxNote">导出 24-bit WAV，原文件不动；开着效果器时拖进 DAW 也是处理后版本。</p>
+      </nav>
 
-      <div class="setting fx-preset-box">
-        <div class="fx-preset-head">
-          <label for="fxPreset">效果链预设</label>
-          <span class="mono" id="fxPresetNote">内置 11 套，选择即应用</span>
-        </div>
-        <div class="fx-preset-row">
-          <select id="fxPreset">
-            <option value="">选择预设…</option>
-          </select>
-          <button class="btn small ghost" id="fxPresetDel" type="button" disabled>删除</button>
-        </div>
-        <div class="fx-preset-row">
-          <input id="fxPresetName" type="text" maxlength="24" placeholder="我的预设名称，例如：雨夜走廊" spellcheck="false" />
-          <button class="btn small ghost" id="fxPresetSave" type="button">保存当前</button>
-        </div>
-      </div>
+      <div class="settings-body fx-rack-body">
+        <!-- 分组 1：均衡与动态 -->
+        <div class="fx-pane" data-fx-pane="eq">
+          <div class="fx-mod-card fx-mod-eq">
+            <div class="fx-mod-head"><label>核心 4 段均衡 (EQ)</label><span class="fx-mod-tag">常驻</span></div>
+            <div class="fx-row">
+              <label for="fxHp">低切 <span class="mono" id="fxHpVal">20 Hz</span></label>
+              <input type="range" id="fxHp" min="20" max="800" step="1" value="20" />
+            </div>
+            <div class="fx-row">
+              <label for="fxLp">高切 <span class="mono" id="fxLpVal">18 kHz</span></label>
+              <input type="range" id="fxLp" min="120" max="20000" step="10" value="18000" />
+            </div>
+            <div class="fx-row">
+              <label for="fxBellFreq">中频中心 <span class="mono" id="fxBellFreqVal">900 Hz</span></label>
+              <input type="range" id="fxBellFreq" min="120" max="9000" step="10" value="900" />
+            </div>
+            <div class="fx-row">
+              <label for="fxBellGain">中频增减 <span class="mono" id="fxBellGainVal">0.0 dB</span></label>
+              <input type="range" id="fxBellGain" min="-18" max="18" step="0.5" value="0" />
+            </div>
+          </div>
 
-      <div class="fx-row">
-        <label for="fxHp">低切 <span class="mono" id="fxHpVal">20 Hz</span></label>
-        <input type="range" id="fxHp" min="20" max="800" step="1" value="20" />
-      </div>
-      <div class="fx-row">
-        <label for="fxLp">高切 <span class="mono" id="fxLpVal">18 kHz</span></label>
-        <input type="range" id="fxLp" min="120" max="20000" step="10" value="18000" />
-      </div>
-      <div class="fx-row">
-        <label for="fxBellFreq">中频中心 <span class="mono" id="fxBellFreqVal">900 Hz</span></label>
-        <input type="range" id="fxBellFreq" min="120" max="9000" step="10" value="900" />
-      </div>
-      <div class="fx-row">
-        <label for="fxBellGain">中频增减 <span class="mono" id="fxBellGainVal">0.0 dB</span></label>
-        <input type="range" id="fxBellGain" min="-18" max="18" step="0.5" value="0" />
-      </div>
+          <div class="fx-col-stack">
+            <div class="fx-mod-card fx-group">
+              <div class="fx-mod-head">
+                <label>压缩 (Compressor)</label>
+                <label class="switch"><input id="fxCompOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+              </div>
+              <div class="fx-row">
+                <label for="fxCompThresh">阈值 <span class="mono" id="fxCompThreshVal">-24 dB</span></label>
+                <input type="range" id="fxCompThresh" min="-60" max="0" step="1" value="-24" />
+              </div>
+              <div class="fx-row">
+                <label for="fxCompRatio">比例 <span class="mono" id="fxCompRatioVal">4:1</span></label>
+                <input type="range" id="fxCompRatio" min="1" max="20" step="0.5" value="4" />
+              </div>
+            </div>
 
-      <div class="setting fx-group">
-        <div class="setting-row spread">
-          <label>压缩</label>
-          <label class="switch"><input id="fxCompOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+            <div class="fx-mod-card fx-group">
+              <div class="fx-mod-head">
+                <label>立体声场宽度 (M/S)</label>
+                <label class="switch"><input id="fxWidthOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+              </div>
+              <div class="fx-row">
+                <label for="fxWidth">宽度 <span class="mono" id="fxWidthVal">100%</span></label>
+                <input type="range" id="fxWidth" min="0" max="200" step="2" value="100" />
+              </div>
+            </div>
+          </div>
         </div>
-        <div class="fx-row">
-          <label for="fxCompThresh">阈值 <span class="mono" id="fxCompThreshVal">-24 dB</span></label>
-          <input type="range" id="fxCompThresh" min="-60" max="0" step="1" value="-24" />
-        </div>
-        <div class="fx-row">
-          <label for="fxCompRatio">比例 <span class="mono" id="fxCompRatioVal">4:1</span></label>
-          <input type="range" id="fxCompRatio" min="1" max="20" step="0.5" value="4" />
-        </div>
-      </div>
 
-      <div class="setting fx-group">
-        <div class="setting-row spread">
-          <label>混响</label>
-          <label class="switch"><input id="fxRevOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
-        </div>
-        <div class="fx-row">
-          <label for="fxRevMix">湿声 <span class="mono" id="fxRevMixVal">18%</span></label>
-          <input type="range" id="fxRevMix" min="0" max="100" step="1" value="18" />
-        </div>
-        <div class="fx-row">
-          <label for="fxRevTime">时长 <span class="mono" id="fxRevTimeVal">1.6 s</span></label>
-          <input type="range" id="fxRevTime" min="0.2" max="8" step="0.1" value="1.6" />
-        </div>
-      </div>
+        <!-- 分组 2：空间与时间 -->
+        <div class="fx-pane hidden" data-fx-pane="space">
+          <div class="fx-mod-card fx-group">
+            <div class="fx-mod-head">
+              <label>混响 (Reverb)</label>
+              <label class="switch"><input id="fxRevOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+            </div>
+            <div class="fx-row">
+              <label for="fxRevMix">湿声 <span class="mono" id="fxRevMixVal">18%</span></label>
+              <input type="range" id="fxRevMix" min="0" max="100" step="1" value="18" />
+            </div>
+            <div class="fx-row">
+              <label for="fxRevTime">时长 <span class="mono" id="fxRevTimeVal">1.6 s</span></label>
+              <input type="range" id="fxRevTime" min="0.2" max="8" step="0.1" value="1.6" />
+            </div>
+          </div>
 
-      <div class="setting fx-group">
-        <div class="setting-row spread">
-          <label>延时</label>
-          <label class="switch"><input id="fxDelayOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+          <div class="fx-mod-card fx-group">
+            <div class="fx-mod-head">
+              <label>延时 (Delay)</label>
+              <label class="switch"><input id="fxDelayOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+            </div>
+            <div class="fx-row">
+              <label for="fxDelayTime">时间 <span class="mono" id="fxDelayTimeVal">280 ms</span></label>
+              <input type="range" id="fxDelayTime" min="20" max="1500" step="10" value="280" />
+            </div>
+            <div class="fx-row">
+              <label for="fxDelayFb">反馈 <span class="mono" id="fxDelayFbVal">32%</span></label>
+              <input type="range" id="fxDelayFb" min="0" max="85" step="1" value="32" />
+            </div>
+            <div class="fx-row">
+              <label for="fxDelayMix">湿声 <span class="mono" id="fxDelayMixVal">25%</span></label>
+              <input type="range" id="fxDelayMix" min="0" max="100" step="1" value="25" />
+            </div>
+          </div>
         </div>
-        <div class="fx-row">
-          <label for="fxDelayTime">时间 <span class="mono" id="fxDelayTimeVal">280 ms</span></label>
-          <input type="range" id="fxDelayTime" min="20" max="1500" step="10" value="280" />
-        </div>
-        <div class="fx-row">
-          <label for="fxDelayFb">反馈 <span class="mono" id="fxDelayFbVal">32%</span></label>
-          <input type="range" id="fxDelayFb" min="0" max="85" step="1" value="32" />
-        </div>
-        <div class="fx-row">
-          <label for="fxDelayMix">湿声 <span class="mono" id="fxDelayMixVal">25%</span></label>
-          <input type="range" id="fxDelayMix" min="0" max="100" step="1" value="25" />
-        </div>
-      </div>
 
-      <div class="setting fx-group">
-        <div class="setting-row spread">
-          <label>质感 / 饱和</label>
-          <label class="switch"><input id="fxDriveOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
-        </div>
-        <div class="fx-row">
-          <label for="fxDrive">驱动 <span class="mono" id="fxDriveVal">35%</span></label>
-          <input type="range" id="fxDrive" min="0" max="100" step="1" value="35" />
-        </div>
-        <div class="fx-row">
-          <label for="fxDriveMix">混合 <span class="mono" id="fxDriveMixVal">50%</span></label>
-          <input type="range" id="fxDriveMix" min="0" max="100" step="1" value="50" />
-        </div>
-      </div>
+        <!-- 分组 3：质感与调制 -->
+        <div class="fx-pane hidden" data-fx-pane="color">
+          <div class="fx-mod-card fx-group">
+            <div class="fx-mod-head">
+              <label>质感 / 饱和</label>
+              <label class="switch"><input id="fxDriveOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+            </div>
+            <div class="fx-row">
+              <label for="fxDrive">驱动 <span class="mono" id="fxDriveVal">35%</span></label>
+              <input type="range" id="fxDrive" min="0" max="100" step="1" value="35" />
+            </div>
+            <div class="fx-row">
+              <label for="fxDriveMix">混合 <span class="mono" id="fxDriveMixVal">50%</span></label>
+              <input type="range" id="fxDriveMix" min="0" max="100" step="1" value="50" />
+            </div>
+          </div>
 
-      <div class="setting fx-group">
-        <div class="setting-row spread">
-          <label>立体声场宽度 (M/S)</label>
-          <label class="switch"><input id="fxWidthOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
-        </div>
-        <div class="fx-row">
-          <label for="fxWidth">宽度 <span class="mono" id="fxWidthVal">100%</span></label>
-          <input type="range" id="fxWidth" min="0" max="200" step="2" value="100" />
-        </div>
-      </div>
+          <div class="fx-mod-card fx-group">
+            <div class="fx-mod-head">
+              <label>合唱 / 调制</label>
+              <label class="switch"><input id="fxModOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+            </div>
+            <div class="fx-row">
+              <label for="fxModRate">速率 <span class="mono" id="fxModRateVal">1.8 Hz</span></label>
+              <input type="range" id="fxModRate" min="0.1" max="12" step="0.1" value="1.8" />
+            </div>
+            <div class="fx-row">
+              <label for="fxModDepth">深度 <span class="mono" id="fxModDepthVal">45%</span></label>
+              <input type="range" id="fxModDepth" min="0" max="100" step="1" value="45" />
+            </div>
+            <div class="fx-row">
+              <label for="fxModMix">混合 <span class="mono" id="fxModMixVal">45%</span></label>
+              <input type="range" id="fxModMix" min="0" max="100" step="1" value="45" />
+            </div>
+          </div>
 
-      <div class="setting fx-group">
-        <div class="setting-row spread">
-          <label>合唱 / 调制</label>
-          <label class="switch"><input id="fxModOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
-        </div>
-        <div class="fx-row">
-          <label for="fxModRate">速率 <span class="mono" id="fxModRateVal">1.8 Hz</span></label>
-          <input type="range" id="fxModRate" min="0.1" max="12" step="0.1" value="1.8" />
-        </div>
-        <div class="fx-row">
-          <label for="fxModDepth">深度 <span class="mono" id="fxModDepthVal">45%</span></label>
-          <input type="range" id="fxModDepth" min="0" max="100" step="1" value="45" />
-        </div>
-        <div class="fx-row">
-          <label for="fxModMix">混合 <span class="mono" id="fxModMixVal">45%</span></label>
-          <input type="range" id="fxModMix" min="0" max="100" step="1" value="45" />
-        </div>
-      </div>
+          <div class="fx-mod-card fx-group">
+            <div class="fx-mod-head">
+              <label>科幻环调 (RingMod)</label>
+              <label class="switch"><input id="fxRingOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+            </div>
+            <div class="fx-row">
+              <label for="fxRingFreq">载波 <span class="mono" id="fxRingFreqVal">180 Hz</span></label>
+              <input type="range" id="fxRingFreq" min="20" max="2000" step="5" value="180" />
+            </div>
+            <div class="fx-row">
+              <label for="fxRingMix">混合 <span class="mono" id="fxRingMixVal">50%</span></label>
+              <input type="range" id="fxRingMix" min="0" max="100" step="1" value="50" />
+            </div>
+          </div>
 
-      <div class="setting fx-group">
-        <div class="setting-row spread">
-          <label>科幻环调 (RingMod)</label>
-          <label class="switch"><input id="fxRingOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
-        </div>
-        <div class="fx-row">
-          <label for="fxRingFreq">载波 <span class="mono" id="fxRingFreqVal">180 Hz</span></label>
-          <input type="range" id="fxRingFreq" min="20" max="2000" step="5" value="180" />
-        </div>
-        <div class="fx-row">
-          <label for="fxRingMix">混合 <span class="mono" id="fxRingMixVal">50%</span></label>
-          <input type="range" id="fxRingMix" min="0" max="100" step="1" value="50" />
-        </div>
-      </div>
-
-      <div class="setting fx-group">
-        <div class="setting-row spread">
-          <label>比特碎裂 / Lo-Fi</label>
-          <label class="switch"><input id="fxCrushOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
-        </div>
-        <div class="fx-row">
-          <label for="fxCrushAmt">碎裂度 <span class="mono" id="fxCrushAmtVal">45%</span></label>
-          <input type="range" id="fxCrushAmt" min="0" max="100" step="1" value="45" />
-        </div>
-        <div class="fx-row">
-          <label for="fxCrushMix">混合 <span class="mono" id="fxCrushMixVal">60%</span></label>
-          <input type="range" id="fxCrushMix" min="0" max="100" step="1" value="60" />
+          <div class="fx-mod-card fx-group">
+            <div class="fx-mod-head">
+              <label>比特碎裂 / Lo-Fi</label>
+              <label class="switch"><input id="fxCrushOn" type="checkbox" /><span class="track"><span class="knob"></span></span></label>
+            </div>
+            <div class="fx-row">
+              <label for="fxCrushAmt">碎裂度 <span class="mono" id="fxCrushAmtVal">45%</span></label>
+              <input type="range" id="fxCrushAmt" min="0" max="100" step="1" value="45" />
+            </div>
+            <div class="fx-row">
+              <label for="fxCrushMix">混合 <span class="mono" id="fxCrushMixVal">60%</span></label>
+              <input type="range" id="fxCrushMix" min="0" max="100" step="1" value="60" />
+            </div>
+          </div>
         </div>
       </div>
-
-      <div class="setting-row wrap">
-        <button class="btn small ghost" id="fxReset">重置参数</button>
-        <button class="btn small primary" id="fxExport">导出处理后的 WAV</button>
-      </div>
-      <p class="setting-desc small" id="fxNote">导出 24-bit WAV，原文件不动；开着效果器时拖进 DAW 的也是处理后的版本。</p>
     </div>
   </aside>
 
+  <div class="drop-overlay" id="dropOverlay">
+    <div class="drop-card">
+      <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <div class="drop-title">松手即导入</div>
+      <div class="drop-sub">文件保留在原位置，不会复制</div>
+      <div class="drop-hint" id="dropHint">想让它们进某个资料库？把文件夹拖到左侧那个库上</div>
+    </div>
+  </div>
   <div class="edge-strip hidden" id="edgeStrip" title="点一下展开面板"></div>
   <button type="button" class="curtain-handle hidden" id="curtainHandle" title="点击向上收起到屏幕顶部拉条 (Ctrl+Alt+C)">▲ 收起窗帘</button>
 
@@ -1339,6 +1372,28 @@
       <label class="fade-batch-chk"><input type="checkbox" id="fadeBatchChk" /> <span id="fadeBatchLabel">应用到已选 2 条（拖入 DAW 一并生效）</span></label>
     </div>
     <div class="pitch-pop-hint">按 F 淡入到播放指针 · 按 G 从指针淡出 · 拖拽斜线中点可自由弯折弧度</div>
+  </div>
+  <div class="audio-out-pop hidden" id="audioOutPop" role="dialog" aria-label="音频输出设备">
+    <div class="audio-out-pop-head">
+      <span class="audio-out-pop-title">音频输出设备</span>
+      <button type="button" class="pitch-pop-reset" id="audioOutPopTest" title="向当前所选设备发送短促测试音">测试发声</button>
+      <button type="button" class="pitch-pop-reset" id="audioOutPopRefresh" title="重新扫描系统外接声卡与虚拟声卡">刷新</button>
+    </div>
+    <div class="audio-out-pop-list" id="audioOutPopList"></div>
+    <div class="pitch-pop-hint">热切换实时生效于主播放器、多轨对比与采样器</div>
+  </div>
+  <div class="update-card hidden" id="updateCard" role="status" aria-live="polite">
+    <div class="update-card-head">
+      <span class="update-card-title" id="updateCardTitle">✦ 发现新版本</span>
+      <span class="update-card-size mono" id="updateCardSize"></span>
+      <button type="button" class="icon-btn tiny" id="updateCardClose" title="稍后提醒">✕</button>
+    </div>
+    <div class="update-card-desc" id="updateCardDesc">点击立即增量热更新，仅下载约 2~3 MB，保留全部数据与设置。</div>
+    <div class="update-card-bar hidden" id="updateCardBar"><i id="updateCardFill"></i></div>
+    <div class="update-card-actions">
+      <button type="button" class="btn small primary" id="updateCardGo">立即热更新</button>
+      <button type="button" class="btn small ghost" id="updateCardIgnore">忽略此版</button>
+    </div>
   </div>
 
   <!-- XY Control（2.8.0 迁至 body 顶层，彻底免疫磨砂玻璃 backdrop-filter 裁切） -->

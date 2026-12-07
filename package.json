@@ -1,7 +1,7 @@
 {
   "name": "soundbin",
   "productName": "SoundBin",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "SoundBin — 面向声音设计师的音效资产检索、实时试听调制与 DAW 交接工作台",
   "main": "src/main.js",
   "author": "SoundBin Contributors",

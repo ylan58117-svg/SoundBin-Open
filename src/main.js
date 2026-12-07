@@ -5,7 +5,7 @@ if (!process.env.UV_THREADPOOL_SIZE || Number(process.env.UV_THREADPOOL_SIZE) < 
   process.env.UV_THREADPOOL_SIZE = '12';
 }
 
-const { app, BrowserWindow, ipcMain, protocol, dialog, shell, Menu, screen, globalShortcut, safeStorage, nativeImage, net } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, dialog, shell, Menu, screen, globalShortcut, safeStorage, nativeImage, net, session } = require('electron');
 
 // 3.2.0 云端请求代理兼容：优先直连 Node fetch，网络失败（如系统代理/Clash 非 TUN 模式）自动回退 Electron Chromium net.fetch
 async function cloudFetch(url, init) {
@@ -33,6 +33,7 @@ const ucs = require('./ucs');
 const records = require('./records');
 const soundbox = require('./soundbox');
 const vault = require('./vault');
+const { createHotUpdater } = require('./updater');
 const { getLang, setLang, normalizeLang, mTr, mainErr } = require('./locales/main-i18n');
 
 // 2.8.0 桌面音效工作台允许悬停直接试听，避免首次点击前被 Chromium 自动播放策略静音
@@ -120,6 +121,7 @@ const WEB_ROOTS = [RENDERER_DIR, path.join(SRC_DIR, 'assets'), path.join(SRC_DIR
 const AUDIO_EXT_SET = audio.AUDIO_EXTS;
 
 let mainWindow = null;
+let curtainBarWin = null;
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -1182,6 +1184,24 @@ app.whenReady().then(async () => {
     try { app.dock.setIcon(path.join(SRC_DIR, 'assets', 'app.png')); } catch { /* 图标缺失不影响启动 */ }
   }
 
+  // 3.2.1 允许本地渲染层枚举音频输出设备并调用 AudioContext.setSinkId（外接/虚拟声卡热切换）
+  try {
+    session.defaultSession.setPermissionCheckHandler((_wc, permission, origin) => {
+      if (permission === 'media' || permission === 'speaker-selection') {
+        return !origin || String(origin).startsWith('snd://');
+      }
+      return true;
+    });
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback, details) => {
+      const origin = String(details?.requestingUrl || '');
+      if (permission === 'media' || permission === 'speaker-selection') {
+        callback(!origin || origin.startsWith('snd://'));
+        return;
+      }
+      callback(false);
+    });
+  } catch { /* ignore */ }
+
   protocol.handle('snd', async (request) => {
     let url;
     try {
@@ -1327,6 +1347,51 @@ ipcMain.handle('library:item-detail', (_e, p) => {
     return { ok: false, raw: null, error: String(err) };
   }
 });
+ipcMain.handle('library:ai-candidates', (_e, opts) => {
+  try {
+    return { ok: true, ...libDb.aiCandidates(opts || {}) };
+  } catch (err) {
+    return { ok: false, total: 0, items: [], error: String(err) };
+  }
+});
+ipcMain.handle('library:sample-catalog', (_e, maxDirs) => {
+  try {
+    return { ok: true, dirs: libDb.sampleCatalog(maxDirs || 60) };
+  } catch (err) {
+    return { ok: false, dirs: [], error: String(err) };
+  }
+});
+ipcMain.handle('library:sample-items', (_e, opts) => {
+  try {
+    return { ok: true, ...libDb.sampleItems(opts || {}) };
+  } catch (err) {
+    return { ok: false, total: 0, items: [], error: String(err) };
+  }
+});
+ipcMain.handle('library:unindexed-spectral', (_e, limit) => {
+  try {
+    return { ok: true, paths: libDb.getUnindexedSpectralPaths(limit || 600) };
+  } catch (err) {
+    return { ok: false, paths: [], error: String(err) };
+  }
+});
+ipcMain.handle('library:missing-items', (_e, limit) => {
+  try {
+    return { ok: true, items: libDb.getMissingItems(limit || 10000) };
+  } catch (err) {
+    return { ok: false, items: [], error: String(err) };
+  }
+});
+ipcMain.handle('library:batch-op', (_e, op) => {
+  try {
+    const res = libDb.batchOp(op || {});
+    const st = libDb.stats();
+    libraryLoadedCount = st.itemCount;
+    return { ...res, itemCount: st.itemCount };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
 ipcMain.handle('library:save', (_e, data) => saveLibrary(data));
 ipcMain.handle('library:save-delta', (_e, payload) => {
   try {
@@ -1398,6 +1463,18 @@ ipcMain.handle('app:check-update', async () => {
       : { ok: false, current, error: String(err?.message || err) };
   }
 });
+
+// 3.3.0 游戏式增量热更新 IPC（GitHub Releases，仅替换 resources/app，不触碰 data/ 与 runtime/）
+const hotUpdater = createHotUpdater({ app, cloudFetch, getUserDataDir: () => userDataDir() });
+ipcMain.handle('update:check', async () => hotUpdater.checkUpdate());
+ipcMain.handle('update:download', async (_e, opts) => {
+  return hotUpdater.downloadPatch(opts || {}, (prog) => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update:progress', prog);
+    } catch { /* ignore */ }
+  });
+});
+ipcMain.handle('update:apply', async () => hotUpdater.applyAndRestart());
 
 ipcMain.handle('db:stats', () => { try { return { ok: true, ...libDb.stats() }; } catch (e) { return { ok: false, error: String(e) }; } });
 ipcMain.handle('db:vacuum', () => { try { return { ok: true, ...libDb.vacuum() }; } catch (e) { return { ok: false, error: String(e) }; } });
@@ -1873,10 +1950,33 @@ ipcMain.handle('import:session-clear', async () => {
   return { ok: true };
 });
 
+ipcMain.handle('import:scan-pause', (_e, payload) => {
+  const key = String(payload?.jobId || '');
+  const paused = !!payload?.paused;
+  const j = scanJobs.get(key);
+  if (j) {
+    j.paused = paused;
+    if (!paused && typeof j.resumeWait === 'function') {
+      const fn = j.resumeWait;
+      j.resumeWait = null;
+      fn();
+    }
+  }
+  return { ok: true };
+});
+
 ipcMain.handle('import:scan-cancel', (_e, jobId) => {
   const key = String(jobId || '');
   const j = scanJobs.get(key);
-  if (j) j.canceled = true;
+  if (j) {
+    j.canceled = true;
+    j.paused = false;
+    if (typeof j.resumeWait === 'function') {
+      const fn = j.resumeWait;
+      j.resumeWait = null;
+      fn();
+    }
+  }
   const fn = scanBatchAcks.get(key);
   if (fn) { scanBatchAcks.delete(key); fn(); }
   return { ok: true };
@@ -1886,10 +1986,15 @@ ipcMain.handle('import:scan-start', async (_e, payload) => {
   if (spectralIndexJob.active) spectralIndexJob.canceled = true;
   const jobId = String(payload?.jobId || ('imp-' + Date.now()));
   const targets = Array.isArray(payload?.targets) ? payload.targets : [];
-  const job = { canceled: false, found: 0, dirs: 0, errors: [], lastPing: 0, lastFlush: Date.now() };
+  const job = { canceled: false, paused: false, resumeWait: null, found: 0, dirs: 0, errors: [], lastPing: 0, lastFlush: Date.now() };
   scanJobs.set(jobId, job);
   const batch = [];
   const yieldLoop = () => new Promise((r) => setImmediate(r));
+  const waitIfPaused = async () => {
+    while (job.paused && !job.canceled && mainWindow && !mainWindow.isDestroyed()) {
+      await new Promise((r) => { job.resumeWait = r; });
+    }
+  };
 
   const sendProgress = (curDir, force = false) => {
     const now = Date.now();
@@ -1904,11 +2009,14 @@ ipcMain.handle('import:scan-start', async (_e, payload) => {
   };
 
   const flushAndWait = async () => {
+    await waitIfPaused();
     if (!batch.length || !mainWindow || mainWindow.isDestroyed() || job.canceled) return;
     const chunk = batch.splice(0, batch.length);
     job.lastFlush = Date.now();
+    // 3.3.1 严格背压：等待渲染层完成本批落盘（含 5 万条自动切换 SQLite 分页全量落盘）后再发下一批，
+    // 彻底杜绝 2.5s 误超时导致的批次洪泛与丢数据；窗口销毁/取消会立即唤醒退出。
     const ackP = new Promise((resolve) => {
-      const timer = setTimeout(() => { scanBatchAcks.delete(jobId); resolve(); }, 2500);
+      const timer = setTimeout(() => { scanBatchAcks.delete(jobId); resolve(); }, 120000);
       scanBatchAcks.set(jobId, () => { clearTimeout(timer); resolve(); });
     });
     try {
@@ -1921,10 +2029,12 @@ ipcMain.handle('import:scan-start', async (_e, payload) => {
       return;
     }
     await ackP;
+    await waitIfPaused();
     await yieldLoop();
   };
 
   const walk = async (target, depth) => {
+    await waitIfPaused();
     if (job.canceled || depth > 18) return;
     let st;
     try {
@@ -1964,14 +2074,13 @@ ipcMain.handle('import:scan-start', async (_e, payload) => {
         files.push({ full, name: ent.name });
       }
     }
-    // 2.1.6 极速扫描：Stage 1/2 跳过逐文件 stat 系统调用（由 Stage 3 批量探针统一补齐 size/mtimeMs），
-    // 8.8 万文件扫描省掉 8.8 万次磁盘 stat + 动态批量（首批 120 条秒出，后续每批 1000 条），提速 5x！
+    // 2.1.6/3.3.1 极速扫描：首批 80 条秒出首屏，后续每批 1500 条严格背压串行落盘
     for (let i = 0; i < files.length; i++) {
       if (job.canceled) break;
       const { full, name } = files[i];
       batch.push({ path: full, name, size: 0, mtimeMs: 0 });
       job.found++;
-      const batchLimit = job.found <= 150 ? 120 : 1000;
+      const batchLimit = job.found <= 100 ? 80 : 1500;
       if (batch.length >= batchLimit || (batch.length >= 60 && (Date.now() - job.lastFlush) >= 180)) {
         await flushAndWait();
       }
@@ -3556,7 +3665,7 @@ function curtainAnimateTo(targetRect, onDone) {
 }
 
 // 2.1.2 独立无边框透明顶部拉条窗口：收起时完全没有 Windows 原生「- □ ×」按钮，彻底杜绝误点最小化
-let curtainBarWin = null;
+// curtainBarWin declared at top of file next to mainWindow to avoid TDZ on early IPC calls
 
 function ensureCurtainBar() {
   if (curtainBarWin && !curtainBarWin.isDestroyed()) return curtainBarWin;

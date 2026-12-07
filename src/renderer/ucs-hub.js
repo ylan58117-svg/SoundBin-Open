@@ -101,17 +101,19 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
       '  </div>',
       '  <div class="ucs-hub-listhead">',
       '    <span id="uhCountText">待导出清单（0 条）</span>',
+      '    <input type="text" id="uhFilter" class="uh-filter-input" placeholder="过滤清单（文件名 / CatID）…" spellcheck="false" />',
       '    <div class="ucs-hub-listops">',
       '      <button type="button" class="btn small ghost" id="uhSelAll">全选</button>',
       '      <button type="button" class="btn small ghost" id="uhSelInv">反选</button>',
       '      <button type="button" class="btn small ghost" id="uhClear">清空</button>',
       '    </div>',
       '  </div>',
+      '  <div class="uh-table-head"><span></span><span>试听</span><span>原文件名</span><span>导出新文件名（实时预览）</span><span>UCS CatID</span></div>',
       '  <div class="ucs-hub-list" id="uhList"></div>',
       '</div>',
       '<div class="ucs-hub-foot">',
       '  <button type="button" class="btn small ghost hidden" id="uhOpenDir">打开上次导出文件夹</button>',
-      '  <button type="button" class="btn primary" id="uhBtnExport">2. 复制重命名并导出到指定文件夹…</button>',
+      '  <button type="button" class="btn primary" id="uhBtnExport">复制重命名并导出到指定文件夹…</button>',
       '</div>'
     ].join('\n');
     document.body.appendChild(panel);
@@ -219,8 +221,8 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
       ? `已勾选 ${checkedCnt} / ${rows.length} 条 · ${validCnt}/${plan.length} 条符合官方 UCS`
       : '待导出清单（0 条）';
     elBtnExport.textContent = checkedCnt
-      ? `2. 复制重命名并导出（${checkedCnt} 条）到指定文件夹…`
-      : '2. 复制重命名并导出到指定文件夹…';
+      ? `复制重命名并导出（${checkedCnt} 条）到指定文件夹…`
+      : '复制重命名并导出到指定文件夹…';
     elBtnExport.disabled = checkedCnt === 0;
 
     elList.textContent = '';
@@ -234,8 +236,12 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
       return;
     }
 
+    const qFlt = String(panel.querySelector('#uhFilter')?.value || '').trim().toLowerCase();
+    const visibleRows = qFlt
+      ? rows.filter((r) => String(r.item?.name || '').toLowerCase().includes(qFlt) || String(r.catId || '').toLowerCase().includes(qFlt))
+      : rows;
     const frag = document.createDocumentFragment();
-    rows.slice(0, 200).forEach((r, idx) => {
+    visibleRows.slice(0, 200).forEach((r, idx) => {
       const res = computeEntry(r, idx);
       const itemEl = document.createElement('div');
       itemEl.className = 'uh-row' + (r.checked ? '' : ' muted-row');
@@ -347,6 +353,8 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
   }
 
   $p('#ucsHubClose').addEventListener('click', close);
+  const elUhFilter = $p('#uhFilter');
+  if (elUhFilter) elUhFilter.addEventListener('input', () => renderList());
   scrim.addEventListener('click', close);
   for (const b of panel.querySelectorAll('[data-uh-tab]')) b.addEventListener('click', () => setTab(b.dataset.uhTab));
   const UH_QUICK_BY_LANG = {
