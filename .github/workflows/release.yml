@@ -5,20 +5,18 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      attach_tag:
+        description: 'Optional existing release tag to attach macOS assets to (e.g. v3.3.0)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
 jobs:
   build-macos:
-    strategy:
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-latest
-          - arch: x64
-            runner: macos-latest
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -28,17 +26,33 @@ jobs:
           node-version: 22
       - name: Syntax check
         run: find src -name "*.js" -print0 | xargs -0 -n1 node --check
-      - name: Build macOS (${{ matrix.arch }})
-        run: bash scripts/build_mac.sh ${{ matrix.arch }}
+      - name: Build macOS (arm64 + x64)
+        run: |
+          bash scripts/build_mac.sh arm64
+          bash scripts/build_mac.sh x64
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: soundbin-macos-${{ matrix.arch }}
+          name: soundbin-macos-all
           path: |
-            dist/mac-${{ matrix.arch }}/SoundBin-*-macOS-${{ matrix.arch }}.zip
-            dist/mac-${{ matrix.arch }}/SoundBin-*-macOS-${{ matrix.arch }}.dmg
+            dist/mac-arm64/SoundBin-*-macOS-arm64.zip
+            dist/mac-arm64/SoundBin-*-macOS-arm64.dmg
+            dist/mac-x64/SoundBin-*-macOS-x64.zip
+            dist/mac-x64/SoundBin-*-macOS-x64.dmg
+      - name: Attach macOS builds to existing Release (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.attach_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ inputs.attach_tag }}" \
+            dist/mac-arm64/SoundBin-*-macOS-arm64.zip \
+            dist/mac-arm64/SoundBin-*-macOS-arm64.dmg \
+            dist/mac-x64/SoundBin-*-macOS-x64.zip \
+            dist/mac-x64/SoundBin-*-macOS-x64.dmg \
+            --clobber
 
   build-windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.attach_tag == ''
     runs-on: windows-latest
     steps:
       - name: Checkout
