@@ -2537,11 +2537,14 @@ function clearMegaPageCache() {
 }
 
 let _megaStatsInflight = null;
-async function refreshMegaStats() {
+async function refreshMegaStats({ force = false } = {}) {
   if (!state.megaMode) return null;
-  if (_megaStatsInflight) return _megaStatsInflight;
+  if (_megaStatsInflight) {
+    if (!force) return _megaStatsInflight;
+    try { await _megaStatsInflight; } catch { /* ignore */ }
+  }
   const aiCatIds = [AI_ROOT_ID, ...categoryDescendantIds(AI_ROOT_ID)];
-  _megaStatsInflight = sb.invoke('library:sidebar-stats', { aiCatIds })
+  const req = sb.invoke('library:sidebar-stats', { aiCatIds })
     .catch(() => null)
     .then((res) => {
       if (res && res.ok) {
@@ -2554,8 +2557,9 @@ async function refreshMegaStats() {
       }
       return res;
     })
-    .finally(() => { _megaStatsInflight = null; });
-  return _megaStatsInflight;
+    .finally(() => { if (_megaStatsInflight === req) _megaStatsInflight = null; });
+  _megaStatsInflight = req;
+  return req;
 }
 
 /** 3.2.1 仅拉取最新可见页 + 前后 1 页预取，快速拖滚动条自动丢弃沿途过期页防 IPC 堵车 */
@@ -3387,6 +3391,34 @@ function deleteCategory(id) {
   if (!cats.length) return;
   const idSet = new Set(cats.map((c) => c.id));
   const snaps = cats.map((c) => ({ cat: c, index: state.categories.indexOf(c) }));
+
+  if (state.megaMode) {
+    for (const c of cats) {
+      state.categories = state.categories.filter((x) => x.id !== c.id);
+      if (c.auto && !state.hiddenCategoryAutos.includes(c.auto)) state.hiddenCategoryAutos.push(c.auto);
+      setCatCollapsed(c.id, false);
+    }
+    evictMegaCachedItems((it) => !!(it && it.categoryId && idSet.has(it.categoryId)));
+    if (state.filter.type === 'category' && idSet.has(state.filter.value)) {
+      state.filter = { type: 'all', value: null };
+    }
+    clearMegaPageCache();
+    renderSidebar();
+    computeView();
+    scheduleRender();
+    sb.invoke('library:batch-op', { type: 'deleteCategoryItems', catIds: [...idSet] }).then(async (r) => {
+      const cnt = (r && r.ok) ? (Number(r.affected) || 0) : 0;
+      const rem = (r && r.ok && Number.isFinite(Number(r.remaining))) ? Number(r.remaining) : null;
+      await syncAfterMegaBulkDelete(rem);
+      scheduleSave();
+      const extraKids = cats.length > 1 ? `及其 ${cats.length - 1} 个子分类` : '';
+      toast(`已删除分类「${cat.name}」${extraKids}${cnt ? `，${cnt.toLocaleString()} 个音频一并移除` : ''}`);
+    }).catch(() => {
+      scheduleSave();
+    });
+    return;
+  }
+
   const snap = detachItems(state.items.filter((it) => it.categoryId && idSet.has(it.categoryId)));
 
   for (const c of cats) {
@@ -3526,7 +3558,9 @@ function renderCleanupStats() {
 function renderRelinkStats() {
   if (!dom.relinkStats) return;
   const miss = missingItemCount();
-  const total = state.items.length;
+  const total = state.megaMode
+    ? (Number(state.megaStats && state.megaStats.total) || Number(state.megaTotal) || 0)
+    : state.items.length;
   if (!miss) {
     dom.relinkStats.textContent = `${total} 条素材，全部能找到文件`;
     return;
@@ -3886,13 +3920,103 @@ function purgeEmptyCategories(opts = {}) {
   return { count: snaps.length, undo };
 }
 
+/** 3.3.1 大库批量删分类/清空分类前，清理渲染层缓存、脏队列与正在播放的已删音频 */
+function evictMegaCachedItems(shouldRemove) {
+  const removedPaths = new Set();
+  for (const [p, it] of state.byPath.entries()) {
+    if (shouldRemove(it, p)) {
+      state.byPath.delete(p);
+      pendingDirtyPaths.delete(p);
+      pendingDirtyItems.delete(p);
+      lastSavedItemJson.delete(p);
+      state.selection.delete(p);
+      removedPaths.add(p);
+    }
+  }
+  for (const [p, it] of pendingDirtyItems.entries()) {
+    if (shouldRemove(it, p)) {
+      pendingDirtyItems.delete(p);
+      pendingDirtyPaths.delete(p);
+      lastSavedItemJson.delete(p);
+      removedPaths.add(p);
+    }
+  }
+  if (state.items.length) {
+    state.items = state.items.filter((it) => !shouldRemove(it, it && it.path));
+  }
+  if (state.currentPath && (removedPaths.has(state.currentPath) || !state.byPath.has(state.currentPath))) {
+    player.stop();
+    state.currentPath = null;
+    state.playing = false;
+    state.focusPath = null;
+    state.anchorPath = null;
+    setFxForItem(null);
+    updateWavePanel();
+    updateTransport();
+    if (state.infoOpen) renderInfoPanel(null);
+  }
+}
+
+/** 3.3.1 大库批量删除落盘后同步统计；若已彻底清空（0 条）则干净退出 megaMode 并重置空库状态 */
+async function syncAfterMegaBulkDelete(remaining) {
+  clearMegaPageCache();
+  const rem = Number.isFinite(Number(remaining)) ? Number(remaining) : null;
+  if (rem === 0) {
+    state.megaMode = false;
+    state.megaTotal = 0;
+    state.megaStats = null;
+    state.items = [];
+    state.byPath.clear();
+    state.selection.clear();
+    pendingDirtyPaths.clear();
+    pendingDirtyItems.clear();
+    pendingDeletedPaths.clear();
+    lastSavedItemJson.clear();
+    emptyByUser = true;
+    if (state.currentPath || state.playing) {
+      player.stop();
+      state.currentPath = null;
+      state.playing = false;
+      state.focusPath = null;
+      state.anchorPath = null;
+      setFxForItem(null);
+      updateWavePanel();
+      updateTransport();
+      if (state.infoOpen) renderInfoPanel(null);
+    }
+  } else {
+    if (rem !== null) state.megaTotal = rem;
+    await refreshMegaStats({ force: true });
+  }
+  computeView();
+  renderSidebar();
+  scheduleRender();
+  scheduleStats();
+  renderCleanupStats();
+}
+
+/** 3.3.1 检测大库是否存在已脱离当前分类树的残留分类音频（例如旧版清空后遗留的孤儿 category_id） */
+function orphanCategorizedItemCount() {
+  if (!state.megaMode || !state.megaStats) return 0;
+  const cc = state.megaStats.catCounts || {};
+  const pinnedIds = new Set(state.categories.filter((c) => c.pinned).map((c) => c.id));
+  const validIds = new Set(state.categories.map((c) => c.id));
+  let n = 0;
+  for (const [cid, cnt] of Object.entries(cc)) {
+    if (!cid || pinnedIds.has(cid)) continue;
+    if (!validIds.has(cid)) n += Number(cnt) || 0;
+  }
+  return n;
+}
+
 /**
  * 清空所有分类：分类连同里面的音频一起删掉（和右键删分类一个语义，只是范围是全部分类）。
- * 内置「经过处理」永远保留；没归到任何分类的音频不受影响。整批可撤销。
+ * 内置「AI 音效库」「经过处理」永远保留；没归到任何分类的音频不受影响。整批可撤销（非大库模式）。
  */
 function clearAllCategories(opts = {}) {
   const targets = state.categories.filter((c) => !c.pinned);
-  if (!targets.length) {
+  const orphanCnt = orphanCategorizedItemCount();
+  if (!targets.length && !orphanCnt) {
     if (!opts.quiet) toast('没有可清空的分类');
     return { count: 0, items: 0, undo: null };
   }
@@ -3905,6 +4029,33 @@ function clearAllCategories(opts = {}) {
     }
   }
   const idSet = new Set(targets.map((c) => c.id));
+  if (state.megaMode) {
+    const keepCatIds = state.categories.filter((c) => c.pinned).map((c) => c.id);
+    const keepSet = new Set(keepCatIds);
+    state.categories = state.categories.filter((c) => c.pinned);
+    state.collapsedCats = [];
+    state.filter = { type: 'all', value: null };
+    if (state.sideSelection && state.sideSelection.type === 'category') state.sideSelection.ids.clear();
+    evictMegaCachedItems((it) => !!(it && it.categoryId && !keepSet.has(it.categoryId)));
+    clearMegaPageCache();
+    renderSidebar();
+    computeView();
+    scheduleRender();
+    sb.invoke('library:batch-op', { type: 'clearAllUserCategories', keepCatIds }).then(async (r) => {
+      const affected = (r && r.ok) ? (Number(r.affected) || 0) : 0;
+      const rem = (r && r.ok && Number.isFinite(Number(r.remaining))) ? Number(r.remaining) : null;
+      await syncAfterMegaBulkDelete(rem);
+      scheduleSave();
+      if (!opts.quiet) {
+        if (snaps.length) toast(`已清空 ${snaps.length} 个分类，连带移除 ${affected.toLocaleString()} 条音频`, { ms: 10000 });
+        else toast(`已清理 ${affected.toLocaleString()} 条残留分类音频`, { ms: 10000 });
+      }
+    }).catch(() => {
+      scheduleSave();
+    });
+    return { count: snaps.length, items: 0, undo: null };
+  }
+
   const snap = detachItems(state.items.filter((it) => it.categoryId && idSet.has(it.categoryId)));
   state.categories = state.categories.filter((c) => c.pinned);
   state.collapsedCats = [];
@@ -3945,12 +4096,12 @@ function clearAllCategories(opts = {}) {
 
 /** 一键：先摘掉丢失的音频，再清因为摘掉而变空的分类，一次撤销全回来。 */
 function cleanupMissingAndEmpty() {
-  const missItems = state.items.filter((it) => it.missing);
-  if (!missItems.length && !emptyCategoryIds().length) {
+  const missCount = state.megaMode ? missingCount() : state.items.filter((it) => it.missing).length;
+  if (!missCount && !emptyCategoryIds().length) {
     toast('没有需要清理的内容');
     return { missing: 0, empty: 0 };
   }
-  const missRes = missItems.length ? purgeMissingItems({ quiet: true }) : { count: 0, undo: null };
+  const missRes = missCount ? purgeMissingItems({ quiet: true }) : { count: 0, undo: null };
   // 摘完丢失条目会有分类变空，所以空分类要在这之后再算
   const emptyRes = purgeEmptyCategories({ quiet: true });
   renderSidebar();
@@ -3982,6 +4133,7 @@ function openCleanupMenu(anchor) {
   const miss = missingItemCount();
   const empty = emptyCategoryIds().length;
   const cats = state.categories.filter((c) => !c.pinned).length;
+  const orphanCnt = orphanCategorizedItemCount();
   const acts = [
     {
       label: miss ? `重新检查丢失素材（${miss} 条，只查文件在不在）` : '重新检查丢失素材',
@@ -3999,8 +4151,10 @@ function openCleanupMenu(anchor) {
     { label: `清除已丢失音频（${miss}）`, muted: !miss, run: () => purgeMissingItems() },
     { label: `清除空分类（${empty}）`, muted: !empty, run: () => purgeEmptyCategories() },
     {
-      label: `清空所有分类（${cats} 个，连同音频）`,
-      muted: !cats,
+      label: cats
+        ? `清空所有分类（${cats} 个，连同音频）`
+        : (orphanCnt ? `清空残留分类音频（${orphanCnt.toLocaleString()} 条）` : `清空所有分类（0 个，连同音频）`),
+      muted: !cats && !orphanCnt,
       danger: true,
       run: () => clearAllCategories()
     }
@@ -5220,24 +5374,22 @@ function deleteCategories(ids) {
   const removedIds = new Set(snaps.map((s) => s.cat.id));
   if (state.megaMode) {
     for (const s of snaps) doDeleteCategory(s.cat.id, { quiet: true, skipDbOp: true });
-    sb.invoke('library:batch-op', { type: 'deleteCategoryItems', catIds: [...removedIds] }).then((r) => {
-      for (const [p, it] of state.byPath.entries()) {
-        if (it && removedIds.has(it.categoryId)) state.byPath.delete(p);
-      }
-      clearMegaPageCache();
-      void refreshMegaStats();
-      computeView();
-      renderSidebar();
-      scheduleRender();
-      const cnt = (r && r.ok) ? (Number(r.affected) || 0) : 0;
-      toast(`已删除 ${snaps.length} 个分类${cnt ? `，${cnt} 个音频一并移除` : ''}`);
-    }).catch(() => {});
+    evictMegaCachedItems((it) => !!(it && it.categoryId && removedIds.has(it.categoryId)));
     clearSideSelection();
     state.filter = { type: 'all', value: null };
+    clearMegaPageCache();
     computeView();
     renderSidebar();
     scheduleRender();
-    scheduleSave();
+    sb.invoke('library:batch-op', { type: 'deleteCategoryItems', catIds: [...removedIds] }).then(async (r) => {
+      const cnt = (r && r.ok) ? (Number(r.affected) || 0) : 0;
+      const rem = (r && r.ok && Number.isFinite(Number(r.remaining))) ? Number(r.remaining) : null;
+      await syncAfterMegaBulkDelete(rem);
+      scheduleSave();
+      toast(`已删除 ${snaps.length} 个分类${cnt ? `，${cnt.toLocaleString()} 个音频一并移除` : ''}`);
+    }).catch(() => {
+      scheduleSave();
+    });
     return;
   }
 
@@ -7783,7 +7935,7 @@ function tickPlayhead() {
 // Library import
 // ---------------------------------------------------------------------------
 // 2.1.5 / 3.3.1 流式文件夹层级子分类树：O(1) 哈希索引按真实目录结构建立嵌套分类（消除 3700+ 分类时的 O(N^2) 卡顿）
-function resolveFolderTreeCategoryId(filePath, rootPaths, baseParentId, catCache) {
+function resolveFolderTreeCategoryId(filePath, rootPaths, baseParentId, catCache, createdCatIds = null) {
   if (!filePath || !Array.isArray(rootPaths) || !rootPaths.length) return null;
   const norm = (p) => String(p).replace(/[/\\]+$/, '').replace(/\//g, '\\');
   const fileNorm = norm(filePath);
@@ -7833,6 +7985,7 @@ function resolveFolderTreeCategoryId(filePath, rootPaths, baseParentId, catCache
     if (!cat) {
       cat = { id: newCategoryId(), name: seg, parentId: pid, auto: null };
       state.categories.push(cat);
+      if (createdCatIds && typeof createdCatIds.add === 'function') createdCatIds.add(cat.id);
       byId.set(cat.id, cat);
       _catByIdLen = state.categories.length;
       _catByIdLast = cat;
@@ -7849,6 +8002,47 @@ function resolveFolderTreeCategoryId(filePath, rootPaths, baseParentId, catCache
     pid = cat.id;
   }
   return pid;
+}
+
+/** 3.3.1 导入结束后自动裁掉本次新建但最终 0 条音频的空壳目录（例如重复拖入已被跳过），绝不产生孤儿 0 分类 */
+function pruneEmptyCreatedCategories(createdCatIds) {
+  if (!createdCatIds || !createdCatIds.size) return 0;
+  const directCount = new Map();
+  if (state.megaMode && state.megaStats && state.megaStats.catCounts) {
+    for (const [cid, cnt] of Object.entries(state.megaStats.catCounts)) {
+      if (cid) directCount.set(cid, Number(cnt) || 0);
+    }
+  } else {
+    for (let i = 0; i < state.items.length; i++) {
+      const cid = state.items[i] && state.items[i].categoryId;
+      if (cid) directCount.set(cid, (directCount.get(cid) || 0) + 1);
+    }
+  }
+  const removed = new Set();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const hasChild = new Set();
+    for (let i = 0; i < state.categories.length; i++) {
+      const c = state.categories[i];
+      if (!c || removed.has(c.id)) continue;
+      if (c.parentId && !removed.has(c.parentId)) hasChild.add(c.parentId);
+    }
+    for (let i = 0; i < state.categories.length; i++) {
+      const c = state.categories[i];
+      if (!c || c.pinned || removed.has(c.id)) continue;
+      if (!createdCatIds.has(c.id)) continue;
+      if ((directCount.get(c.id) || 0) === 0 && !hasChild.has(c.id)) {
+        removed.add(c.id);
+        changed = true;
+      }
+    }
+  }
+  if (!removed.size) return 0;
+  state.categories = state.categories.filter((c) => c && !removed.has(c.id));
+  state.collapsedCats = state.collapsedCats.filter((id) => !removed.has(id));
+  kvCategoriesDirty = true;
+  return removed.size;
 }
 
 let _megaPromoting = null;
@@ -7888,7 +8082,7 @@ async function promoteToMegaModeIfNeeded() {
   return _megaPromoting;
 }
 
-function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionId = null, categoryId = null, deferRender = false, deferSave = false, buildCategoryTree = false, rootPaths = null, catCache = null } = {}) {
+function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionId = null, categoryId = null, deferRender = false, deferSave = false, buildCategoryTree = false, rootPaths = null, catCache = null, createdCatIds = null } = {}) {
   const existing = state.byPath;
   let added = 0;
   let skipped = 0;
@@ -7906,7 +8100,7 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
       const p = f && f.path;
       if (!p) continue;
       const it = makeItem(f);
-      const treeCatId = buildCategoryTree ? resolveFolderTreeCategoryId(p, rootPaths, validCatId, treeCache) : null;
+      const treeCatId = buildCategoryTree ? resolveFolderTreeCategoryId(p, rootPaths, validCatId, treeCache, createdCatIds) : null;
       if (treeCatId) it.categoryId = treeCatId;
       else if (validCatId) it.categoryId = validCatId;
       else if (!buildCategoryTree) ensureCategory(it);
@@ -7921,17 +8115,20 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
     const catsGrew = state.categories.length !== catCountBefore;
     if (catsGrew) kvCategoriesDirty = true;
     megaImportBatchNo++;
-    // 非强制改归属的普通扫描使用 INSERT OR IGNORE：百万级零内存精准去重，且重复拖入绝不覆盖已有元数据/星级/备注
+    // 非强制改归属的普通扫描使用 INSERT OR IGNORE：百万级零内存精准去重，且重复拖入绝不覆盖已有元数据/星级/备注；
+    // 同时传入当前有效分类 ID 集合，若旧记录为孤儿分类（已删分类或未分类），自动自愈重新归类
     const canInsertOnly = !(validColId || (validCatId && !buildCategoryTree));
     const shouldWriteKv = !deferSave || (kvCategoriesDirty && (megaImportBatchNo % 6 === 0));
-    let writePromise = Promise.resolve({ ok: true, added: 0, skipped: 0, count: state.megaTotal || 0 });
+    const validCatIds = canInsertOnly ? state.categories.map((c) => c.id).filter(Boolean) : null;
+    let writePromise = Promise.resolve({ ok: true, added: 0, skipped: 0, rebound: 0, count: state.megaTotal || 0 });
     if (upserts.length) {
       writePromise = sb.invoke('library:save-delta', {
         upserts,
         deletes: [],
         kv: shouldWriteKv ? buildLibraryKv() : null,
         allowEmpty: false,
-        insertOnly: canInsertOnly
+        insertOnly: canInsertOnly,
+        validCatIds
       }).then((res) => {
         if (res && res.ok) {
           if (shouldWriteKv) kvCategoriesDirty = false;
@@ -7941,6 +8138,7 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
           emptyByUser = false;
           const realInserted = Number.isFinite(Number(res.inserted)) ? Number(res.inserted) : upserts.length;
           const realSkipped = Number.isFinite(Number(res.skipped)) ? Number(res.skipped) : 0;
+          const realRebound = Number.isFinite(Number(res.rebound)) ? Number(res.rebound) : 0;
           const realCount = Number.isFinite(Number(res.count)) ? Number(res.count) : state.megaTotal;
           if (state.filter && state.filter.type === 'all' && !state.search.trim() && countActiveAdvFilters(state.advFilter) === 0 && !aiRankMap()) {
             state.megaTotal = realCount;
@@ -7949,16 +8147,16 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
             void refreshMegaStats();
             computeView();
           }
-          return { ok: true, added: realInserted, skipped: realSkipped, count: realCount };
+          return { ok: true, added: realInserted, skipped: realSkipped, rebound: realRebound, count: realCount };
         }
-        return { ok: false, added: 0, skipped: 0, count: state.megaTotal || 0 };
-      }).catch(() => ({ ok: false, added: 0, skipped: 0, count: state.megaTotal || 0 }));
+        return { ok: false, added: 0, skipped: 0, rebound: 0, count: state.megaTotal || 0 };
+      }).catch(() => ({ ok: false, added: 0, skipped: 0, rebound: 0, count: state.megaTotal || 0 }));
     }
     if (analyzeFirst && fresh.length) {
       fresh.slice(0, 8).forEach((it) => requestAnalysis(it, true));
     }
     if (!silent && added) toast(`流式直写 SQLite：新增 ${added} 个音频`);
-    return { added, skipped, tagged: 0, fresh, streamedToDb: true, writePromise };
+    return { added, skipped, rebound: 0, tagged: 0, fresh, streamedToDb: true, writePromise };
   }
 
   for (const f of fileInfos) {
@@ -7966,7 +8164,7 @@ function addFiles(fileInfos, { silent = false, analyzeFirst = false, collectionI
     if (!p) continue;
     if (existing.has(p)) { skipped++; continue; }
     const it = makeItem(f);
-    const treeCatId = buildCategoryTree ? resolveFolderTreeCategoryId(p, rootPaths, validCatId, treeCache) : null;
+    const treeCatId = buildCategoryTree ? resolveFolderTreeCategoryId(p, rootPaths, validCatId, treeCache, createdCatIds) : null;
     if (treeCatId) {
       it.categoryId = treeCatId;
     } else if (validCatId) {
@@ -9218,9 +9416,10 @@ function infoRow(label, value, opts = {}) {
 
 const collapsedInfoSections = new Set();
 
-function infoSection(title) {
+function infoSection(title, secKey = '') {
   const sec = document.createElement('section');
   sec.className = 'info-sec' + (collapsedInfoSections.has(title) ? ' collapsed' : '');
+  if (secKey) sec.dataset.sec = secKey;
   const h = document.createElement('h4');
   h.className = 'info-sec-head';
   const span = document.createElement('span');
@@ -9325,7 +9524,7 @@ function renderInfoPanel(it) {
 
   // 封面置顶展示
   if (isInfoSecOn('cover')) {
-    const cover = infoSection('封面');
+    const cover = infoSection('封面', 'cover');
     const holder = document.createElement('div');
     holder.className = 'info-cover';
     holder.id = 'infoCover';
@@ -9336,7 +9535,7 @@ function renderInfoPanel(it) {
 
   // 2.2.0 评分与备注（支持本地 SQLite + 可选目录伴生 .soundbin.meta.json 跨设备同步）
   if (isInfoSecOn('rating')) {
-    const rSec = infoSection('评分与备注');
+    const rSec = infoSection('评分与备注', 'rating');
     const rBar = document.createElement('div');
     rBar.className = 'info-rate-bar';
     const starWrap = document.createElement('span');
@@ -9381,7 +9580,7 @@ function renderInfoPanel(it) {
 
   // 2.1.7 检查器快捷操作：频谱找相似 + UCS v8.2.1 官方 CatID 识别与归类
   if (isInfoSecOn('ucs')) {
-    const ucsSec = infoSection('UCS v8.2.1 与声学检索');
+    const ucsSec = infoSection('UCS v8.2.1 与声学检索', 'ucs');
     const curUcs = getUcsEntry(it.ucsCatId || it.ucs?.catId) || suggestUcsForItem(it);
     const bar = document.createElement('div');
     bar.className = 'info-ucs-card';
@@ -9453,14 +9652,14 @@ function renderInfoPanel(it) {
     pushIf(isAll || isRec, '日期', t.date, false);
     pushIf(isAll || isRec, '版权', t.copyright, false);
     if (metaRows.length) {
-      const mSec = infoSection('内容与制作元数据');
+      const mSec = infoSection('内容与制作元数据', 'meta');
       for (const [lbl, val, flt] of metaRows) mSec.appendChild(infoRow(lbl, val, { filter: flt }));
       body.appendChild(mSec);
     }
   }
 
   if (isInfoSecOn('file')) {
-    const basic = infoSection('文件');
+    const basic = infoSection('文件', 'file');
     basic.appendChild(infoRow('文件名', it.name, { skipI18n: true }));
     basic.appendChild(infoRow('路径', it.path, { mono: true, title: it.path, skipI18n: true }));
     basic.appendChild(infoRow('大小', fmtSize(it.size)));
@@ -9496,7 +9695,7 @@ function renderInfoPanel(it) {
     const lin = lineageOf(it.path);
     const kids = lineageChildrenOf(it.path);
     if (lin || kids.length) {
-      const src = infoSection('来源');
+      const src = infoSection('来源', 'lineage');
       if (lin) {
         if (lin.parent) {
           src.appendChild(infoRow('派生自', baseName(lin.parent), { title: lin.parent }));
@@ -9521,7 +9720,7 @@ function renderInfoPanel(it) {
   }
 
   if (isInfoSecOn('tech')) {
-    const tech = infoSection('技术参数');
+    const tech = infoSection('技术参数', 'tech');
     if (m.container) tech.appendChild(infoRow('容器', m.container));
     if (m.codec) tech.appendChild(infoRow('编码', m.codec));
     if (m.sampleRate) tech.appendChild(infoRow('采样率', `${m.sampleRate} Hz`));
@@ -9548,7 +9747,7 @@ function renderInfoPanel(it) {
 
   // 电平与响度 + 频谱图：本地算，异步填进来（几百 MB 的文件要一两秒）
   if (isInfoSecOn('loudness')) {
-    const lv = infoSection('电平与响度');
+    const lv = infoSection('电平与响度', 'loudness');
     const lufs = infoRow('响度（LUFS-I）', '计算中…');
     lufs.id = 'infoLufs';
     const pk = infoRow('数字峰值', '计算中…');
@@ -9670,6 +9869,9 @@ function syncInfoToggleBtn() {
 }
 
 function openInfoPanel(it) {
+  if (document.body.classList.contains('dock-docked') || window.innerWidth <= 960) {
+    closeOtherDrawers('info');
+  }
   state.infoOpen = true;
   state.autoInfo = true;
   document.body.classList.add('info-open');
@@ -9677,6 +9879,13 @@ function openInfoPanel(it) {
   syncInfoToggleBtn();
   renderInfoPanel(it);
   if (it) ensureTags(it);
+  if (typeof window.__sbSyncDeckH === 'function') requestAnimationFrame(window.__sbSyncDeckH);
+  requestAnimationFrame(() => {
+    scheduleRender();
+    if (studioImportMgr && typeof studioImportMgr.placeAtSidebarDefault === 'function') {
+      studioImportMgr.placeAtSidebarDefault();
+    }
+  });
   if (typeof xyPad !== 'undefined' && xyPad.open) requestAnimationFrame(() => xyLayout());
 }
 
@@ -9690,6 +9899,12 @@ function closeInfoPanel(keepAuto = false) {
   const pop = $('infoCustPopover');
   if (pop) pop.classList.add('hidden');
   syncInfoToggleBtn();
+  requestAnimationFrame(() => {
+    scheduleRender();
+    if (studioImportMgr && typeof studioImportMgr.placeAtSidebarDefault === 'function') {
+      studioImportMgr.placeAtSidebarDefault();
+    }
+  });
   if (typeof xyPad !== 'undefined' && xyPad.open) requestAnimationFrame(() => xyLayout());
 }
 
@@ -12386,6 +12601,9 @@ function closeOtherDrawers(except = '') {
   if (except !== 'synth' && typeof synth !== 'undefined' && synth && synth.open) { try { closeSynthPanel(); } catch { /* ignore */ } }
   if (except !== 'basket' && studioWorkflowCtl) { try { studioWorkflowCtl.toggleBasket(false); } catch { /* ignore */ } }
   if (except !== 'ucsHub' && studioUcsHubCtl) { try { studioUcsHubCtl.close(); } catch { /* ignore */ } }
+  if (except !== 'info' && state.infoOpen && (document.body.classList.contains('dock-docked') || window.innerWidth <= 960)) {
+    try { closeInfoPanel(true); } catch { /* ignore */ }
+  }
   if (typeof xyPad !== 'undefined' && xyPad.open) {
     if (except === '' || except === 'settings') { try { xyClose(); } catch { /* ignore */ } }
     else requestAnimationFrame(() => { try { xyLayout(); } catch { /* ignore */ } });
@@ -12476,6 +12694,10 @@ function applyDockMode(m) {
     });
   }
   syncAiPanelBounds();
+  if (typeof window.__sbSyncDeckH === 'function') {
+    requestAnimationFrame(window.__sbSyncDeckH);
+    setTimeout(window.__sbSyncDeckH, 160);
+  }
   // 被拖走了（或被外部关掉）：把偏好也存下来，下次启动别再贴回去
   if (wasEnabled && !d.enabled) scheduleSave();
 }
@@ -12564,10 +12786,11 @@ function aiRankMap() {
 function syncAiPanelBounds() {
   const root = document.documentElement;
   if (!root) return;
+  if (typeof window.__sbSyncDeckH === 'function') window.__sbSyncDeckH();
   const docked = document.body.classList.contains('dock-docked');
   const wave = $('wavePanel');
   let bottom = 0;
-  if (docked && state.ai.open && wave) {
+  if (docked && wave) {
     const r = wave.getBoundingClientRect();
     bottom = Math.max(0, Math.round(window.innerHeight - r.top));
   }
@@ -14285,6 +14508,7 @@ function openFxMenu(anchor) {
     label: '收起效果器窗口',
     run: () => {
       if (fxOpen) closeFxPanel();
+      if (typeof samplerUi !== 'undefined' && samplerUi && samplerUi.open) closeSamplerPanel();
       if (vstInfo && vstInfo.open) closeVstPanel();
       if (synth.open) closeSynthPanel();
     }
@@ -14940,10 +15164,22 @@ async function synthPlan(query, layersOverride) {
     } catch { /* 没网 / 接口挂了，下面走降级 */ }
   }
 
-  // 2) 本地召回：拿模型给的 where/keywords 去全库扫，最多留 200 条
+  // 2) 本地召回：拿模型给的 where/keywords 去全库扫，最多留 200 条（3.3.1 支持 megaMode SQLite 召回）
+  let sourceItems = state.items;
+  if (state.megaMode) {
+    try {
+      const kws = [];
+      if (expand && !expand.error) {
+        if (Array.isArray(expand.keywords)) kws.push(...expand.keywords);
+        if (Array.isArray(expand.where)) kws.push(...expand.where);
+      }
+      const fetched = await fetchMegaAiCandidates({ query: [q, ...kws].filter(Boolean).join(' '), limit: 400 });
+      if (fetched && Array.isArray(fetched.items) && fetched.items.length) sourceItems = fetched.items;
+    } catch { /* ignore */ }
+  }
   let pool = [];
   if (expand && !expand.error) {
-    pool = aiRecallByHints(state.items, expand)
+    pool = aiRecallByHints(sourceItems, expand)
       .slice(0, 200)
       .map((hit) => hit.item)
       .filter(Boolean);
@@ -14952,12 +15188,12 @@ async function synthPlan(query, layersOverride) {
     // 召回一条都没有：先用本地检索按需求抓一批（比整库前 200 条靠谱得多），
     // 再不行才退回整库——整库前 200 条往往全是同一套包，听感会跑偏。
     try {
-      const local = searchLibrary(state.items, q, { limit: 240 }) || [];
+      const local = searchLibrary(sourceItems, q, { limit: 240 }) || [];
       pool = local.map((r) => r.item).filter(Boolean);
     } catch { /* 检索挂了才用下面的兜底 */ }
   }
   if (!pool.length) {
-    pool = state.items.filter((it) => it && !it.missing).slice(0, 200);
+    pool = sourceItems.filter((it) => it && !it.missing).slice(0, 200);
   }
   // 生成出来的底噪自己也在库里，别拿它当原料（越叠越糊、也容易自指循环）
   pool = pool.filter((it) => it && !/[\\/]generated[\\/]/i.test(String(it.path || '')));
@@ -18861,13 +19097,15 @@ async function init() {
         categoryId: opts.categoryId,
         buildCategoryTree: opts.buildCategoryTree,
         rootPaths: opts.rootPaths,
-        catCache: opts.catCache
+        catCache: opts.catCache,
+        createdCatIds: opts.createdCatIds
       });
       if (res.writePromise) {
         const wr = await res.writePromise;
         if (wr && wr.ok) {
           res.added = wr.added;
           res.skipped = wr.skipped;
+          res.rebound = wr.rebound || 0;
         }
       }
       if (res.promotePromise) {
@@ -18878,10 +19116,18 @@ async function init() {
     flushView: async (opts = {}) => {
       const isFinal = !!(opts && opts.final);
       const isInitial = !!(opts && opts.initial);
+      const createdCatIds = opts && opts.createdCatIds;
       if (state.megaMode) {
         const now = performance.now();
         if (isFinal) {
-          await refreshMegaStats();
+          await refreshMegaStats({ force: true });
+          if (createdCatIds && createdCatIds.size) {
+            const pruned = pruneEmptyCreatedCategories(createdCatIds);
+            if (pruned > 0) {
+              await flushDirtyDbChunk(true, { writeKv: true }).catch(() => {});
+              await refreshMegaStats({ force: true });
+            }
+          }
           computeView();
           renderSidebar();
           scheduleRender();
@@ -18896,6 +19142,10 @@ async function init() {
           scheduleRender();
         }
       } else {
+        if (isFinal && createdCatIds && createdCatIds.size) {
+          const pruned = pruneEmptyCreatedCategories(createdCatIds);
+          if (pruned > 0) scheduleSave();
+        }
         computeView();
         renderSidebar();
         scheduleRender();
@@ -19167,6 +19417,7 @@ async function init() {
     playItem,
     startDragOut,
     startDragOutPaths,
+    hydratePaths: hydratePathsFromDb,
     aiAssignUcs: aiClassifyItemsUcs,
     onOpen: () => closeOtherDrawers('basket'),
     applySmartRule: (rule, name) => {
@@ -21946,6 +22197,7 @@ async function updatePerfSetting(patch) {
       : Math.max(120, Math.round(wh + th));
     document.documentElement.style.setProperty('--deck-h', total + 'px');
   };
+  window.__sbSyncDeckH = syncDeckH;
   syncDeckH();
   window.addEventListener('resize', syncDeckH);
   if (typeof ResizeObserver === 'function') {

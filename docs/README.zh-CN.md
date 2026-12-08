@@ -12,7 +12,7 @@
 > 把散落在各块硬盘里的海量音效收入同一座高速工作台——毫秒级检索、非破坏性实时调制、按 UCS 规范归档，选中后直接拖进 DAW 时间线。
 > **导入绝不复制文件，编辑绝不改写原文件**——SoundBin 始终保护你的原始素材库。
 
-[![Version](https://img.shields.io/badge/version-3.3.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.4.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#安装与快速上手)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-五语种智能整理与安全导出)
@@ -131,7 +131,7 @@
 ## 安装与快速上手
 
 ### Windows 64 位便携版（推荐）
-1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.3.0-Windows-x64.zip`。
+1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.4.0-Windows-x64.zip`。
 2. **解压到纯英文（ASCII）路径**，如 `D:\SoundBin`（路径含中文可能导致 Electron 启动报错 `0xc0000005`）。
 3. 双击 `SoundBin.exe` 即可运行，无需安装 Node.js 或任何系统依赖。
 
@@ -143,7 +143,7 @@ macOS 版本通过 GitHub Actions 免费构建并执行 Ad-hoc 自签名（零�
   brew install --cask ./packaging/homebrew/soundbin.rb
   ```
 - **方式二：下载压缩包 / DMG 手动安装**：
-  1. 从 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.3.0-macOS-arm64.zip`（M1/M2/M3/M4）或 `SoundBin-3.3.0-macOS-x64.zip`（Intel）。
+  1. 从 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.4.0-macOS-arm64.zip`（M1/M2/M3/M4）或 `SoundBin-3.4.0-macOS-x64.zip`（Intel）。
   2. 解压后将 `SoundBin.app` 拖入「应用程序（`/Applications`）」。
   3. 首次启动前在终端执行一次解除 macOS 隔离标记命令：
      ```bash

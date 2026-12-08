@@ -21,7 +21,7 @@ const BASKET_KEY = 'sbSoundBasketV1';
 const SMART_KEY = 'sbSmartColsV1';
 const UCS_PREF_KEY = 'sbUcsExportPrefV2';
 
-export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, startDragOut, startDragOutPaths, applySmartRule, getCurrentRule, aiAssignUcs, onOpen, toast }) {
+export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, startDragOut, startDragOutPaths, hydratePaths, applySmartRule, getCurrentRule, aiAssignUcs, onOpen, toast }) {
   // ---------------- Persistence ----------------
   let basket = [];
   let smartCols = [];
@@ -197,8 +197,14 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
       playBtn.className = 'basket-play';
       playBtn.textContent = '▶';
       playBtn.title = '立即试听';
-      playBtn.addEventListener('click', () => {
-        if (it && typeof playItem === 'function') playItem(it);
+      playBtn.addEventListener('click', async () => {
+        if (typeof playItem !== 'function') return;
+        let cur = state.byPath.get(entry.path);
+        if (!cur && typeof hydratePaths === 'function') {
+          try { await hydratePaths([entry.path]); } catch { /* ignore */ }
+          cur = state.byPath.get(entry.path);
+        }
+        if (cur) playItem(cur);
       });
 
       const info = document.createElement('div');

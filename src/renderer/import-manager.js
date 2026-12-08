@@ -551,7 +551,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
         try { await scheduleDbCheckpoint(true); } catch { /* ignore */ }
       }
       if (typeof flushView === 'function') {
-        try { await flushView({ final: true }); } catch { /* ignore */ }
+        try { await flushView({ final: true, createdCatIds: j.createdCatIds }); } catch { /* ignore */ }
       }
     } finally {
       j.finishing = false;
@@ -561,13 +561,15 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     if (j.canceled) persistSession('canceled', true);
     else clearSavedSession();
     const ms = Math.max(1, Math.round(performance.now() - j.startedAt));
-    logLine(j, `${j.canceled ? '任务已取消' : '导入完成'}：新增 ${j.added}，跳过 ${j.skipped}，元数据 ${j.probed}/${j.probeTotal}，失败 ${j.errors.length}（耗时 ${(ms / 1000).toFixed(1)}s）`);
+    const rebindNote = j.rebound ? `，重新归类 ${j.rebound}` : '';
+    logLine(j, `${j.canceled ? '任务已取消' : '导入完成'}：新增 ${j.added}${rebindNote}，跳过 ${j.skipped}，元数据 ${j.probed}/${j.probeTotal}，失败 ${j.errors.length}（耗时 ${(ms / 1000).toFixed(1)}s）`);
     scheduleDockRender(true);
     if (toast) {
       if (j.canceled) toast(`导入已取消（已保留 ${j.added} 条，可随时点「继续导入」续传剩余）`);
+      else if (j.added === 0 && j.rebound > 0) toast(`已将 ${j.rebound} 条已有音频重新归类到导入目录`);
       else if (j.added === 0 && j.skipped > 0) toast(`全部 ${j.skipped} 条音频已在库中，已跳过重复`);
       else if (j.added === 0) toast('没有找到可导入的音频文件');
-      else toast(`导入完成：新增 ${j.added} 条音频` + (j.errors.length ? `（${j.errors.length} 条失败，可点圆环查看日志）` : ''));
+      else toast(`导入完成：新增 ${j.added} 条音频${j.rebound ? `，重新归类 ${j.rebound} 条` : ''}` + (j.errors.length ? `（${j.errors.length} 条失败，可点圆环查看日志）` : ''));
     }
   }
 
@@ -592,10 +594,12 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
         categoryId: j.categoryId,
         buildCategoryTree: j.buildCategoryTree,
         rootPaths: j.rootPaths,
-        catCache: j.catCache
+        catCache: j.catCache,
+        createdCatIds: j.createdCatIds
       }));
       j.added += (res && res.added) || 0;
       j.skipped += (res && res.skipped) || 0;
+      j.rebound += (res && res.rebound) || 0;
       // 3.2.0 两段式极速入库：前景探针队列上限 2000 条，
       // 保证百万级文件瞬间进库可搜且渲染内存平稳，剩余元数据在滚动/点选时按需懒加载
       const PROBE_QUEUE_CAP = 2000;
@@ -719,8 +723,9 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
       buildCategoryTree: !!buildCategoryTree,
       rootPaths: Array.isArray(rootPaths) && rootPaths.length ? rootPaths.slice() : (buildCategoryTree ? targets.slice() : null),
       catCache: new Map(),
+      createdCatIds: new Set(),
       startedAt: performance.now(),
-      found: 0, dirs: 0, currentDir: '', added: 0, skipped: 0,
+      found: 0, dirs: 0, currentDir: '', added: 0, skipped: 0, rebound: 0,
       probeTotal: 0, probed: 0, pumpActive: 0, probeQueue: [],
       failedItems: [], errors: [], logs: [],
       pendingAckJobId: null,
@@ -899,7 +904,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     isImporting: () => !!(active && !active.done),
     getState: () => ({
       ...(active ? {
-        id: active.id, found: active.found, dirs: active.dirs, added: active.added, skipped: active.skipped,
+        id: active.id, found: active.found, dirs: active.dirs, added: active.added, skipped: active.skipped, rebound: active.rebound || 0,
         probed: active.probed, probeTotal: active.probeTotal, errors: active.errors.length,
         paused: active.paused, canceled: active.canceled, done: active.done,
         canResume: !!(active.done && active.canceled && active.targets && active.targets.length)

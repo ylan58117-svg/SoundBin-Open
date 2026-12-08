@@ -1141,9 +1141,10 @@ body.dock-docked .xy-readout { font-size: 9.5px; padding: 1px 5px; }
 
 .imp-hover-tip {
   position: absolute;
-  top: 2px;
+  bottom: 0;
+  top: auto;
   right: 52px;
-  width: 268px;
+  width: min(268px, calc(100vw - 130px));
   padding: 9px 11px;
   border-radius: 10px;
   border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
@@ -1157,6 +1158,18 @@ body.dock-docked .xy-readout { font-size: 9.5px; padding: 1px 5px; }
 .import-float:not(.expanded):hover .imp-hover-tip { opacity: 1; transform: translateX(0); }
 .import-float.tip-right .imp-hover-tip { right: auto; left: 52px; transform: translateX(-6px); }
 .import-float.tip-right:not(.expanded):hover .imp-hover-tip { transform: translateX(0); }
+body.dock-docked .import-float .imp-hover-tip {
+  left: 0 !important;
+  right: auto !important;
+  bottom: 50px !important;
+  top: auto !important;
+  width: min(204px, calc(100vw - 132px)) !important;
+  transform: translateY(4px);
+}
+body.dock-docked .import-float:not(.expanded):hover .imp-hover-tip,
+body.dock-docked .import-float.imp-attention:not(.expanded) .imp-hover-tip {
+  transform: translateY(0);
+}
 /* 3.0.0 导入开始时悬浮球 3 次柔和脉冲高光 + 短暂浮出进度气泡提醒 */
 @keyframes impOrbPulse {
   0%, 100% {
@@ -3108,6 +3121,7 @@ body:not(.dock-docked) #fxPanel {
   grid-template-columns: 184px minmax(0, 1fr);
   flex: 1 1 auto;
   min-height: 0;
+  overflow: hidden;
 }
 .fx-nav {
   display: flex;
@@ -3116,6 +3130,8 @@ body:not(.dock-docked) #fxPanel {
   padding: 12px 10px;
   background: var(--bg-0);
   border-right: 1px solid var(--line);
+  min-height: 0;
+  overflow-y: auto;
 }
 .fx-nav-btn {
   display: flex;
@@ -3872,3 +3888,368 @@ body:not(.dock-docked) #samplerPanel {
 .update-card-bar i { display: block; height: 100%; width: 0%; background: var(--accent); border-radius: 99px; transition: width .15s linear; }
 .update-card-actions { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
 .update-card-actions .btn.primary { flex: 1 1 auto; justify-content: center; }
+
+/* ==========================================================================
+   3.3.1 贴边模式（Dock）& 窄窗 & 拉帘模式全套防溢出 / 防遮波形 / 防叠压加固
+   ========================================================================== */
+
+/* 1) 顶部 .dock-tabs 高度对齐 Windows 原生最小化/关闭按钮（30px），胶囊永不竖向折行 */
+body.dock-docked {
+  grid-template-rows: 30px auto minmax(0, 1fr) auto auto !important;
+}
+body.dock-docked .dock-tabs {
+  height: 30px !important;
+  padding: 0 104px 0 8px !important;
+  gap: 5px !important;
+  overflow: hidden;
+  flex-wrap: nowrap;
+}
+body.dock-docked.platform-darwin .dock-tabs {
+  padding: 0 10px 0 82px !important;
+}
+body.dock-docked .dock-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap !important;
+  flex: 0 0 auto !important;
+  height: 21px;
+  padding: 0 8px;
+  line-height: 1;
+  font-size: 11px;
+}
+@media (max-width: 440px) {
+  body.dock-docked .dock-tabs-hint { display: none !important; }
+  body.dock-docked .dock-tab { padding: 0 7px; font-size: 10.5px; }
+}
+
+/* 2) 贴边模式标题栏与搜索工具栏：清爽双行自适应，永不挤瘪输入框或右溢裁切 */
+body.dock-docked .titlebar {
+  padding: 5px 8px !important;
+  gap: 4px !important;
+}
+body.dock-docked .titlebar-actions {
+  gap: 4px !important;
+}
+body.dock-docked .titlebar-actions .tb-sep { display: none; }
+body.dock-docked .titlebar-actions .btn {
+  height: 24px !important;
+  padding: 0 7px !important;
+  font-size: 11px !important;
+  white-space: nowrap;
+}
+body.dock-docked .titlebar-actions .btn.icon-only {
+  width: 24px !important;
+  padding: 0 !important;
+}
+body.dock-docked .search-toolbar {
+  flex-wrap: wrap !important;
+  gap: 5px !important;
+  padding: 6px 8px !important;
+  min-width: 0;
+}
+body.dock-docked .search-toolbar .search-wrap {
+  flex: 1 1 100% !important;
+  min-width: 0 !important;
+  width: 100%;
+}
+body.dock-docked .search-toolbar .search-kbd { display: none !important; }
+body.dock-docked .search-toolbar #search {
+  height: 27px;
+  font-size: 11.5px;
+  padding-right: 52px;
+}
+body.dock-docked .search-toolbar .search-scope-btn,
+body.dock-docked .search-toolbar .filter-toggle-btn {
+  height: 23px !important;
+  padding: 0 6px !important;
+  font-size: 10.5px !important;
+}
+body.dock-docked .search-toolbar #btnColConfig {
+  width: 23px !important;
+  height: 23px !important;
+  padding: 0 !important;
+}
+@media (max-width: 820px) {
+  /* 3.3.1 覆写内联 12 列 --cols：窄屏/贴边仅展示 4 列（#/封面/名称/时长），避免右侧大段空白与时长列裁切 */
+  .list-header,
+  .list-rows .row {
+    grid-template-columns: 22px 22px minmax(0, 1fr) 64px !important;
+    column-gap: 6px !important;
+    padding: 0 8px !important;
+  }
+}
+@media (max-width: 680px) {
+  /* 窄贴边仅展示精简核心列，隐藏冗余列定制按钮，防止独立掉行占高 */
+  body.dock-docked .search-toolbar #btnColConfig { display: none !important; }
+}
+
+/* 3) 贴边模式下所有工作台面板（效果器/采样器/AI/UCS/收集篮/相似/VST/设置）统一定位：
+      顶边严贴 .dock-tabs 下沿（30px），底边严停波形台上沿（var(--deck-h)），实色不透底，底部波形台与播控条 100% 永远可见可操作！ */
+body.dock-docked .settings-scrim {
+  top: 30px !important;
+  bottom: 0 !important;
+}
+body.dock-docked .settings,
+body.dock-docked #aiPanel,
+body.dock-docked #fxPanel,
+body.dock-docked #samplerPanel,
+body.dock-docked #ucsHubPanel,
+body.dock-docked #similarPanel,
+body.dock-docked #vstPanel,
+body.dock-docked #synthPanel,
+body.dock-docked #basketPanel {
+  position: fixed !important;
+  top: 30px !important;
+  left: 0 !important;
+  right: 0 !important;
+  bottom: var(--deck-h, 276px) !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  height: auto !important;
+  max-height: none !important;
+  transform: none !important;
+  border-radius: 0 !important;
+  border-left: 0 !important;
+  border-right: 0 !important;
+  background: var(--bg-1) !important;
+  backdrop-filter: none !important;
+  opacity: 1 !important;
+  animation: none !important;
+  z-index: 110 !important;
+  box-sizing: border-box !important;
+  overflow: hidden !important;
+}
+
+/* 4) 贴边模式 & 窄屏下的「信息」抽屉（#infoPanel）：
+      - 宽度 < 680px（含最小贴边 345px）：绝不遮挡音频列表！作为 .workspace 第 2 行嵌入列表与波形台之间，
+        精简展示核心元数据（评分/备注/UCS/描述/技术规格），上方列表可自由点选、下方波形台 100% 可见；
+      - 宽度 >= 680px：真实网格第三栏并排展示完整元数据（含封面、预设切换、响度/频谱图），零悬浮遮挡！ */
+@media (max-width: 679px) {
+  body.dock-docked.info-open .workspace {
+    grid-template-rows: minmax(112px, 1fr) minmax(140px, min(186px, 36%)) !important;
+  }
+  body.dock-docked.info-open .workspace > .sidebar {
+    grid-column: 1 !important;
+    grid-row: 1 !important;
+    min-height: 0 !important;
+  }
+  body.dock-docked.info-open .workspace > .content {
+    grid-column: 2 !important;
+    grid-row: 1 !important;
+    min-height: 0 !important;
+  }
+  body.dock-docked.info-open .side-info {
+    position: relative !important;
+    grid-column: 1 / -1 !important;
+    grid-row: 2 !important;
+    top: auto !important;
+    left: auto !important;
+    right: auto !important;
+    bottom: auto !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-height: 100% !important;
+    min-height: 0 !important;
+    background: var(--bg-1) !important;
+    z-index: 10 !important;
+    border-left: 0 !important;
+    border-top: 1px solid var(--line-2) !important;
+    border-radius: 0 !important;
+    box-shadow: 0 -4px 14px rgba(0, 0, 0, 0.28) !important;
+  }
+  body.dock-docked.info-open .side-info .info-splitter { display: none !important; }
+  body.dock-docked.info-open .side-info .settings-head {
+    padding: 4px 10px !important;
+    min-height: 28px !important;
+  }
+  body.dock-docked.info-open .side-info .settings-head h3 {
+    font-size: 11.5px !important;
+  }
+  body.dock-docked.info-open .side-info .settings-body {
+    padding: 6px 8px 8px !important;
+    gap: 6px !important;
+  }
+  body.dock-docked.info-open .side-info .info-presets,
+  body.dock-docked.info-open .side-info .info-sec[data-sec="cover"],
+  body.dock-docked.info-open .side-info .info-sec[data-sec="loudness"],
+  body.dock-docked.info-open .side-info .info-sec[data-sec="lineage"],
+  body.dock-docked.info-open .side-info .info-ucs-pick,
+  body.dock-docked.info-open .side-info .info-note-hint,
+  body.dock-docked.info-open .side-info .info-convert-bar,
+  body.dock-docked.info-open .side-info .info-sec .setting-desc {
+    display: none !important;
+  }
+  body.dock-docked.info-open .side-info .info-sec {
+    padding: 6px 8px !important;
+    margin-bottom: 6px !important;
+  }
+  body.dock-docked.info-open .side-info .info-sec-head {
+    font-size: 10.5px !important;
+    margin-bottom: 4px !important;
+  }
+  body.dock-docked.info-open .side-info .info-note-input {
+    min-height: 28px !important;
+    height: 28px !important;
+    padding: 4px 7px !important;
+    font-size: 11px !important;
+  }
+  body.dock-docked.info-open .side-info .info-ucs-top {
+    flex-wrap: wrap;
+    gap: 4px !important;
+  }
+  body.dock-docked.info-open .side-info .info-row {
+    padding: 2px 0 !important;
+    font-size: 11px !important;
+  }
+}
+@media (min-width: 680px) {
+  body.dock-docked.info-open .workspace {
+    grid-template-columns: clamp(110px, var(--side-w, 128px), 22vw) minmax(240px, 1fr) clamp(248px, 36vw, 310px) !important;
+  }
+  body.dock-docked.info-open .side-info {
+    position: relative !important;
+    top: auto !important;
+    left: auto !important;
+    right: auto !important;
+    bottom: auto !important;
+    width: auto !important;
+    height: 100% !important;
+    z-index: 10 !important;
+    border-left: 1px solid var(--line-2) !important;
+  }
+}
+@media (max-width: 960px) {
+  body:not(.dock-docked).info-open .side-info {
+    position: fixed !important;
+    top: 42px !important;
+    right: 0 !important;
+    bottom: var(--deck-h, 276px) !important;
+    width: min(340px, calc(100vw - 12px)) !important;
+    background: var(--bg-1) !important;
+    z-index: 108 !important;
+    border-radius: 0 !important;
+  }
+}
+
+/* 5) 贴边模式下各工具面板内部响应式：零横向挤压、零内容裁切 */
+body.dock-docked #fxPanel .fx-modal-head,
+body.dock-docked #samplerPanel .sp-modal-head,
+body.dock-docked #aiPanel .ai-modal-head {
+  flex-wrap: wrap;
+  padding: 8px 10px !important;
+  gap: 6px;
+}
+body.dock-docked #fxPanel .fx-head-preset {
+  max-width: 130px;
+}
+body.dock-docked #fxPanel .fx-shell {
+  grid-template-columns: minmax(0, 1fr) !important;
+  grid-template-rows: auto minmax(0, 1fr) !important;
+}
+body.dock-docked #fxPanel .fx-nav {
+  flex-direction: row !important;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-right: 0;
+  border-bottom: 1px solid var(--line);
+}
+body.dock-docked #fxPanel .fx-nav-btn {
+  width: auto !important;
+  flex: 1 1 auto;
+  padding: 5px 8px;
+  font-size: 11px;
+  justify-content: center;
+  gap: 6px;
+}
+body.dock-docked #fxPanel .fx-nav-preset-save {
+  width: 100%;
+  margin-top: 2px;
+  padding-top: 6px;
+  flex-direction: row;
+  align-items: center;
+}
+body.dock-docked #fxPanel .fx-nav-preset-save .fx-nav-note,
+body.dock-docked #fxPanel .fx-nav-foot { display: none; }
+body.dock-docked #fxPanel .fx-rack-body {
+  padding: 10px !important;
+}
+body.dock-docked #fxPanel .fx-pane {
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)) !important;
+  gap: 8px;
+}
+
+body.dock-docked #samplerPanel .sp-source-pill { max-width: 180px; }
+body.dock-docked #samplerPanel .sp-studio-body {
+  padding: 8px 10px 10px !important;
+  gap: 8px;
+}
+body.dock-docked #samplerPanel .sp-modules {
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)) !important;
+  gap: 8px;
+}
+body.dock-docked #samplerPanel .sp-key {
+  height: 38px;
+  font-size: 10.5px;
+  min-width: 0;
+  padding: 0;
+}
+body.dock-docked #samplerPanel .sp-kb-hint { display: none; }
+
+body.dock-docked #aiPanel .ai-studio-grid {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 8px;
+  padding: 8px 10px !important;
+  overflow-y: auto !important;
+}
+body.dock-docked #aiPanel .ai-col-left { overflow: visible; flex: 0 0 auto; }
+body.dock-docked #aiPanel .ai-col-right { flex: 1 1 auto; min-height: 160px; }
+
+body.dock-docked #ucsHubPanel .uh-table-head { display: none; }
+body.dock-docked #ucsHubPanel .uh-filter-input { width: 130px; }
+
+/* 6) 贴边模式窄宽（320~440px）底部播控条防右溢：确保 0.0 dB 旋钮与输出设备选择按钮完整可见 */
+@media (max-width: 440px) {
+  body.dock-docked .transport { padding: 5px 6px !important; gap: 4px !important; }
+  body.dock-docked .transport-left { gap: 3px !important; flex-wrap: nowrap; overflow: hidden; }
+  body.dock-docked .transport .tbtn { width: 24px !important; height: 24px !important; }
+  body.dock-docked .transport .tbtn.primary { width: 29px !important; height: 29px !important; }
+  body.dock-docked .transport .time-display {
+    margin-left: 2px !important;
+    padding: 2px 5px !important;
+    font-size: 10px !important;
+    gap: 2px !important;
+  }
+  body.dock-docked .transport #tcTotal,
+  body.dock-docked .transport .tc-sep { display: none !important; }
+  body.dock-docked .transport .gain-knob {
+    margin-left: 2px !important;
+    padding: 0 5px !important;
+    gap: 3px !important;
+    height: 24px;
+  }
+  body.dock-docked .transport .knob-value { min-width: 34px !important; font-size: 10px !important; }
+  body.dock-docked .transport-center .chip { height: 20px; padding: 0 5px; font-size: 10px; }
+}
+
+/* 7) 非贴边居中模态窗（含拉帘矮屏）安全高度夹紧，绝不压顶栏或波形台 */
+body:not(.dock-docked) #ucsHubPanel,
+body:not(.dock-docked) #aiPanel,
+body:not(.dock-docked) #fxPanel,
+body:not(.dock-docked) #samplerPanel {
+  top: calc((100vh - var(--deck-h, 276px) + 38px) / 2) !important;
+  max-height: calc(100vh - var(--deck-h, 276px) - 66px) !important;
+}
+body:not(.dock-docked) #fxPanel .fx-rack-body,
+body:not(.dock-docked) #samplerPanel .sp-studio-body {
+  min-height: 0;
+  overflow-y: auto;
+}
+@media (max-width: 720px) {
+  .search-toolbar { flex-wrap: wrap !important; gap: 5px !important; }
+  .search-toolbar .search-wrap { flex: 1 1 100% !important; min-width: 0 !important; }
+  .search-toolbar .search-kbd { display: none !important; }
+}

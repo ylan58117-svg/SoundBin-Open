@@ -1,7 +1,7 @@
 cask "soundbin" do
   arch arm: "arm64", intel: "x64"
 
-  version "3.3.0"
+  version "3.4.0"
   sha256 :no_check
 
   url "https://github.com/ylan58117-svg/SoundBin-Open/releases/download/v#{version}/SoundBin-#{version}-macOS-#{arch}.dmg"
