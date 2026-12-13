@@ -518,6 +518,84 @@ export function candidateRows(results, max = 60, spectralMap = null) {
   });
 }
 
+/** 3.5.0 流式极简短序号候选表：不传冗长磁盘路径，输出 token 直降 65%，出一条即播一条。 */
+export function buildStreamRankMessages(query, rows, opts = {}) {
+  const target = opts.target ? `\n当前选中的素材：${opts.target}` : '';
+  const ucsHint = Array.isArray(opts.ucsCatIds) && opts.ucsCatIds.length ? `\n匹配到的官方 UCS v8.2.1 分类：${opts.ucsCatIds.join(', ')}` : '';
+  const outLang = aiLangName(opts.lang);
+  const compactRows = rows.map((r, idx) => [
+    idx,
+    r[1] || '',
+    r[2] || '',
+    r[3] || '',
+    r[4] || 0,
+    r[5] || 0,
+    r[6] || 0,
+    r[7] || ''
+  ]);
+  const system = [
+    'You are a film/game sound design SFX library search assistant.',
+    'The user provides a query and indexed candidates [i, name, ucs, desc, durSec, sr, ch, hints].',
+    'Pick ONLY matching candidates by their integer index i (0-based). Never invent indices.',
+    'Strictly exclude candidates matching anything the user asked to avoid/exclude.',
+    'CRITICAL OUTPUT FORMAT: Output ONE compact JSON object per line (NDJSON), NO markdown fences, NO array wrapper, NO commentary, best match FIRST, up to 12 lines:',
+    `{"i":0,"s":95,"r":"concise reason in ${outLang}"}`,
+    `Optionally emit one final summary line: {"note":"one-sentence summary in ${outLang}"}`,
+    'If nothing matches, output only: {"note":"no match"}'
+  ].join('\n');
+
+  const user = [
+    '需求：' + query + target + ucsHint,
+    '候选 [i, 名称, UCS, 描述, 时长s, 采样率, 声道, 依据]：',
+    JSON.stringify(compactRows),
+    '立即逐行输出 NDJSON（最匹配先输出），只用短序号 i：'
+  ].join('\n');
+
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: user }
+  ];
+}
+
+/** 解析流式 NDJSON 单行（容忍前缀符号、逗号结尾、字段别名）。 */
+export function parseStreamRankLine(rawLine) {
+  const s = String(rawLine || '').trim().replace(/^[-*•]\s*/, '').replace(/,\s*$/, '');
+  if (!s.startsWith('{') || !s.endsWith('}')) return null;
+  let obj;
+  try { obj = JSON.parse(s); } catch { return null; }
+  if (!obj || typeof obj !== 'object') return null;
+  if (typeof obj.note === 'string' && obj.i === undefined && obj.id === undefined) {
+    return { kind: 'note', note: obj.note };
+  }
+  const idxVal = obj.i !== undefined ? obj.i : (obj.idx !== undefined ? obj.idx : obj.index);
+  const scoreRaw = obj.s !== undefined ? obj.s : obj.score;
+  const reasonRaw = obj.r !== undefined ? obj.r : (obj.reason !== undefined ? obj.reason : '');
+  const score = Number.isFinite(Number(scoreRaw)) ? Math.max(0, Math.min(100, Number(scoreRaw))) : 75;
+  if (Number.isInteger(Number(idxVal)) && String(idxVal).trim() !== '') {
+    return { kind: 'pick', i: Number(idxVal), id: String(idxVal), score, reason: String(reasonRaw || '') };
+  }
+  const id = obj.id || obj.path || obj.file || obj.name;
+  if (typeof id === 'string' && id.trim()) {
+    return { kind: 'pick', id: id.trim(), score, reason: String(reasonRaw || '') };
+  }
+  return null;
+}
+
+/** 兜底整包解析（同时兼容 NDJSON 与传统 {"picks":[...]} JSON）。 */
+export function parseStreamRankFull(text) {
+  const cleaned = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const picks = [];
+  let note = '';
+  for (const line of cleaned.split(/\r?\n/)) {
+    const item = parseStreamRankLine(line);
+    if (!item) continue;
+    if (item.kind === 'note' && item.note) note = item.note;
+    else if (item.kind === 'pick') picks.push(item);
+  }
+  if (picks.length || note) return { picks, note, error: '' };
+  return parseAgentReply(cleaned);
+}
+
 export function buildAgentMessages(query, rows, opts = {}) {
   const target = opts.target ? `\n当前选中的素材：${opts.target}` : '';
   const ucsHint = Array.isArray(opts.ucsCatIds) && opts.ucsCatIds.length ? `\n匹配到的官方 UCS v8.2.1 分类：${opts.ucsCatIds.join(', ')}` : '';
@@ -584,33 +662,57 @@ export function parseAgentReply(text) {
   return { picks: clean, note: typeof obj.note === 'string' ? obj.note : '', error: '' };
 }
 
-/** 把 Agent 的 picks 映射回条目（支持反斜杠、大小写与纯文件名宽松匹配）。 */
-export function resolvePicks(picks, items) {
+/** 把 Agent 的 picks 映射回条目（支持短序号 i、反斜杠、大小写与纯文件名宽松匹配）。 */
+export function resolvePicks(picks, items, candidateItems = null) {
   const byPath = new Map();
   const byPathLow = new Map();
   const byName = new Map();
   const byNameLow = new Map();
-  for (const it of items) {
-    const fwd = it.path.replace(/\\/g, '/');
-    byPath.set(it.path, it);
-    byPath.set(fwd, it);
-    byPathLow.set(fwd.toLowerCase(), it);
-    byName.set(it.name, it);
-    byNameLow.set(it.name.toLowerCase(), it);
-  }
+  const addPool = (list) => {
+    if (!list) return;
+    for (const it of list) {
+      if (!it || !it.path) continue;
+      const fwd = it.path.replace(/\\/g, '/');
+      if (!byPath.has(it.path)) byPath.set(it.path, it);
+      if (!byPath.has(fwd)) byPath.set(fwd, it);
+      const low = fwd.toLowerCase();
+      if (!byPathLow.has(low)) byPathLow.set(low, it);
+      if (it.name) {
+        if (!byName.has(it.name)) byName.set(it.name, it);
+        const nLow = it.name.toLowerCase();
+        if (!byNameLow.has(nLow)) byNameLow.set(nLow, it);
+      }
+    }
+  };
+  addPool(candidateItems);
+  addPool(items);
+
+  const candArr = Array.isArray(candidateItems) ? candidateItems : null;
   const out = [];
   for (const p of picks) {
-    const pid = String(p.id || '').trim().replace(/^["']+|["']+$/g, '');
-    const fwd = pid.replace(/\\/g, '/');
-    const bn = baseName(pid);
-    const it = byPath.get(pid)
-      || byPath.get(pid.replace(/\//g, '\\'))
-      || byPathLow.get(fwd.toLowerCase())
-      || byName.get(pid)
-      || byName.get(bn)
-      || byNameLow.get(bn.toLowerCase());
+    let it = null;
+    if (candArr && Number.isInteger(p.i) && p.i >= 0 && p.i < candArr.length) {
+      it = candArr[p.i];
+    }
+    if (!it && p.id != null) {
+      const pid = String(p.id || '').trim().replace(/^["']+|["']+$/g, '');
+      if (candArr && /^\d+$/.test(pid)) {
+        const idx = Number(pid);
+        if (idx >= 0 && idx < candArr.length) it = candArr[idx];
+      }
+      if (!it && pid) {
+        const fwd = pid.replace(/\\/g, '/');
+        const bn = baseName(pid);
+        it = byPath.get(pid)
+          || byPath.get(pid.replace(/\//g, '\\'))
+          || byPathLow.get(fwd.toLowerCase())
+          || byName.get(pid)
+          || byName.get(bn)
+          || byNameLow.get(bn.toLowerCase());
+      }
+    }
     if (!it) continue;
-    if (out.some((o) => o.item === it)) continue;
+    if (out.some((o) => o.item && o.item.path === it.path)) continue;
     out.push({ item: it, score: p.score / 100, pct: Math.round(p.score), reason: p.reason, agent: true });
   }
   return out;

@@ -166,5 +166,23 @@ export const EN_RULES_B = [
   [/^Y 深度\s*(.+)$/, 'Y Depth $1'],
   [/^X 载波\s*(.+)$/, 'X Carrier $1'],
   [/^X 碎裂\s*(.+)$/, 'X Crush $1'],
-  [/^Y 声场\s*(.+)$/, 'Y Width $1']
+  [/^Y 声场\s*(.+)$/, 'Y Width $1'],
+  // 3.5.0 Mega-mode, import & column toasts
+  [/^音库已超过\s*([\d,]+)\s*条，已自动切换\s*6–8 TB SQLite\s*流式虚拟分页引擎（低内存运行）$/, 'Library exceeded $1 items — switched to 6–8 TB SQLite virtual streaming engine (low-memory mode)'],
+  [/^导入已取消（已保留\s*(\d[\d,]*)\s*条，可随时点「继续导入」续传剩余）$/, 'Import canceled ($1 kept — click "Resume Import" anytime)'],
+  [/^已将\s*(\d[\d,]*)\s*条已有音频重新归类到导入目录$/, 'Re-categorized $1 existing item(s) to imported folders'],
+  [/^全部\s*(\d[\d,]*)\s*条音频已在库中，已跳过重复$/, 'All $1 item(s) already in library (duplicates skipped)'],
+  [/^导入完成：新增\s*(\d[\d,]*)\s*条音频(.*)$/, (_, n, tail) => `Import complete: +${n} added${tail.replace(/，重新归类\s*(\d[\d,]*)\s*条/, ', $1 re-categorized').replace(/（(\d[\d,]*)\s*条失败，可点圆环查看日志）/, ' ($1 failed — click orb for log)')}`],
+  [/^已清空\s*(\d[\d,]*)\s*个分类，连带(?:移除|删除)\s*(\d[\d,]*)\s*条音频$/, 'Cleared $1 categories and removed $2 audio item(s)'],
+  [/^已清理\s*(\d[\d,]*)\s*条残留分类音频$/, 'Cleaned up $1 orphaned audio item(s)'],
+  [/^列宽与显示列已恢复默认$/, 'Column widths & visibility reset to default'],
+  [/^列表只显示这\s*(\d[\d,]*)\s*条$/, 'Showing only these $1 item(s)'],
+  [/^已忽略上次中断的导入任务$/, 'Dismissed interrupted import session'],
+  [/^后台静默听感学习：开$/, 'Background acoustic learning: ON'],
+  [/^后台静默听感学习：关$/, 'Background acoustic learning: OFF'],
+  [/^低配防卡顿保护已开启（降低后台并发）$/, 'Low-spec smooth mode enabled (lower background concurrency)'],
+  [/^已切换为标准性能模式$/, 'Switched to standard performance mode'],
+  [/^Agent\s*流式精选出\s*(\d+)\s*条(.*)$/, 'AI streamed top $1 matches$2'],
+  [/^同专辑「(.+?)」·\s*共\s*([\d,]+)\s*条音频$/, 'Album "$1" · $2 items'],
+  [/^同素材包「(.+?)」·\s*共\s*([\d,]+)\s*条音频$/, 'Pack "$1" · $2 items']
 ];

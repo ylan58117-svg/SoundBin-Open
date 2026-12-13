@@ -733,8 +733,9 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
       }
     }
 
+    const isLight = currentThemeId === 'light-studio' || currentThemeId === 'apple-light';
     // 半透明底衬，让频谱折线和下层波形都清晰可辨
-    ctx.fillStyle = currentThemeId === 'light-studio'
+    ctx.fillStyle = isLight
       ? 'rgba(242, 246, 251, 0.72)'
       : 'rgba(6, 9, 14, 0.62)';
     ctx.fillRect(0, rh, W, H - rh);
@@ -749,7 +750,7 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
 
     ctx.font = '9.5px "Cascadia Mono", Consolas, monospace';
     ctx.textBaseline = 'middle';
-    ctx.strokeStyle = currentThemeId === 'light-studio' ? 'rgba(20, 35, 60, 0.09)' : 'rgba(155, 200, 255, 0.09)';
+    ctx.strokeStyle = isLight ? 'rgba(20, 35, 60, 0.09)' : 'rgba(155, 200, 255, 0.09)';
     ctx.lineWidth = 1;
     for (const hz of marks) {
       const x = Math.round(normAtFreq(hz) * W) + 0.5;
@@ -819,6 +820,38 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
     for (let i = 1; i < points; i++) ctx.lineTo(xs[i], ys[i]);
     ctx.stroke();
 
+    // 3.5.0 实时 RMS 参考虚线与右上角 PEAK / RMS / CREST 专业读数徽章
+    const rmsLineDb = Math.max(minDb, Math.min(maxDb, lastRmsDb));
+    if (isPlaying() && rmsLineDb > minDb + 4) {
+      const ry = Math.round(rh + ((maxDb - rmsLineDb) / (maxDb - minDb)) * plotH) + 0.5;
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = isLight ? 'rgba(14, 165, 104, 0.52)' : 'rgba(46, 229, 157, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, ry);
+      ctx.lineTo(W, ry);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const fmtMeterDb = (v) => (v <= -59.5 ? '-∞' : `${v.toFixed(1)}`);
+    const hudText = `PEAK ${fmtMeterDb(lastPeakDb)} dB · RMS ${fmtMeterDb(lastRmsDb)} dB · CREST ${lastCrestDb.toFixed(1)} dB`;
+    ctx.font = '600 9.5px "Cascadia Mono", Consolas, monospace';
+    const hudW = ctx.measureText(hudText).width + 14;
+    const hudX = Math.max(6, W - hudW - 8);
+    const hudY = rh + 5;
+    ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.86)' : 'rgba(9, 13, 21, 0.78)';
+    ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.12)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(hudX, hudY, hudW, 18, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = isLight ? '#0f172a' : '#d7e3f5';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(hudText, hudX + 7, hudY + 9);
+
     // 悬停读数（频率 + dBFS）
     if (hoverX >= 0 && hoverX <= W && hoverY >= rh && hoverY <= H) {
       const hz = freqAtNorm(hoverX / W);
@@ -833,7 +866,7 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
       ctx.font = '600 10px "Cascadia Mono", Consolas, monospace';
       const tw = ctx.measureText(label).width;
       const bx = Math.max(6, Math.min(hoverX + 10, W - tw - 16));
-      const by = Math.max(rh + 4, Math.min(hoverY - 22, H - padB - 20));
+      const by = Math.max(rh + 26, Math.min(hoverY - 22, H - padB - 20));
       ctx.fillStyle = pal.laneBadgeBg;
       ctx.beginPath();
       ctx.roundRect(bx, by, tw + 12, 18, 4);
@@ -843,6 +876,11 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
       ctx.fillText(label, bx + 6, by + 9);
     }
   }
+
+  let meterRmsLevel = 0;
+  let lastPeakDb = -60;
+  let lastRmsDb = -60;
+  let lastCrestDb = 0;
 
   function drawMeterFrame() {
     if (!meterCanvas) return;
@@ -860,13 +898,27 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
     if (isPlaying()) {
       analyser.getFloatTimeDomainData(timeBuf);
       let peak = 0;
+      let sumSq = 0;
+      let cnt = 0;
       for (let i = 0; i < timeBuf.length; i += 2) {
-        const a = Math.abs(timeBuf[i]);
+        const s = timeBuf[i];
+        const a = Math.abs(s);
         if (a > peak) peak = a;
+        sumSq += s * s;
+        cnt++;
       }
+      const rms = cnt > 0 ? Math.sqrt(sumSq / cnt) : 0;
       const db = peak > 1e-5 ? 20 * Math.log10(peak) : -60;
+      const rDb = rms > 1e-5 ? 20 * Math.log10(rms) : -60;
+      lastPeakDb = db > lastPeakDb ? db : lastPeakDb * 0.85 + db * 0.15;
+      // 300ms 滑动窗近似平滑 RMS
+      lastRmsDb = lastRmsDb * 0.91 + rDb * 0.09;
+      lastCrestDb = Math.max(0, Math.min(36, lastPeakDb - lastRmsDb));
+
       const norm = Math.max(0, Math.min(1, (db + 54) / 54));
+      const rmsNorm = Math.max(0, Math.min(1, (lastRmsDb + 54) / 54));
       meterLevel = norm > meterLevel ? norm : meterLevel * 0.86 + norm * 0.14;
+      meterRmsLevel = meterRmsLevel * 0.88 + rmsNorm * 0.12;
       if (meterLevel >= meterPeak) {
         meterPeak = meterLevel;
         meterHoldFrames = 28;
@@ -877,25 +929,34 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
       }
     } else {
       meterLevel *= 0.82;
+      meterRmsLevel *= 0.82;
       meterPeak *= 0.88;
+      lastPeakDb = Math.max(-60, lastPeakDb - 1.5);
+      lastRmsDb = Math.max(-60, lastRmsDb - 1.2);
+      lastCrestDb = Math.max(0, lastPeakDb - lastRmsDb);
       if (meterLevel < 0.004) meterLevel = 0;
+      if (meterRmsLevel < 0.004) meterRmsLevel = 0;
       if (meterPeak < 0.004) meterPeak = 0;
     }
 
-    const trackBg = currentThemeId === 'light-studio' ? 'rgba(15, 23, 42, 0.10)' : 'rgba(255, 255, 255, 0.07)';
+    const isLight = currentThemeId === 'light-studio' || currentThemeId === 'apple-light';
+    const trackBg = isLight ? 'rgba(15, 23, 42, 0.10)' : 'rgba(255, 255, 255, 0.07)';
     ctx.fillStyle = trackBg;
     ctx.beginPath();
     ctx.roundRect(0, 2, W, H - 4, 3);
     ctx.fill();
 
+    // 双层电平表：外层半透明为 Peak 瞬态峰值，内层实色为 300ms RMS 平均响度
+    const grad = ctx.createLinearGradient(0, 0, W, 0);
+    grad.addColorStop(0, '#2ee59d');
+    grad.addColorStop(0.72, '#3b9eff');
+    grad.addColorStop(0.90, '#ffb454');
+    grad.addColorStop(1, '#ff5f6d');
+
     if (meterLevel > 0.005) {
       const fw = Math.max(2, meterLevel * W);
-      const grad = ctx.createLinearGradient(0, 0, W, 0);
-      grad.addColorStop(0, '#2ee59d');
-      grad.addColorStop(0.72, '#3b9eff');
-      grad.addColorStop(0.90, '#ffb454');
-      grad.addColorStop(1, '#ff5f6d');
       ctx.save();
+      ctx.globalAlpha = 0.42;
       ctx.beginPath();
       ctx.roundRect(0, 2, fw, H - 4, 3);
       ctx.clip();
@@ -903,9 +964,19 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
       ctx.fillRect(0, 2, W, H - 4);
       ctx.restore();
     }
+    if (meterRmsLevel > 0.005) {
+      const rw = Math.max(2, meterRmsLevel * W);
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(0, 3, rw, Math.max(2, H - 6), 2);
+      ctx.clip();
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 3, W, Math.max(2, H - 6));
+      ctx.restore();
+    }
 
     // -24 / -12 / -6 dB 微刻度线，提升监听参考精度
-    ctx.fillStyle = currentThemeId === 'light-studio' ? 'rgba(15, 23, 42, 0.18)' : 'rgba(255, 255, 255, 0.16)';
+    ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.18)' : 'rgba(255, 255, 255, 0.16)';
     for (const db of [-24, -12, -6]) {
       const tx = Math.round(((db + 54) / 54) * W);
       ctx.fillRect(tx, 2, 1, H - 4);
@@ -913,15 +984,35 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
 
     if (meterPeak > 0.015) {
       const px = Math.min(W - 2, Math.max(1, meterPeak * W));
-      ctx.fillStyle = meterPeak > 0.92 ? '#ff5f6d' : (currentThemeId === 'light-studio' ? '#1a73e8' : '#a8d5ff');
+      ctx.fillStyle = meterPeak > 0.92 ? '#ff5f6d' : (isLight ? '#1a73e8' : '#a8d5ff');
       ctx.fillRect(px, 1, 2, H - 2);
     }
   }
 
+  let meterRafId = 0;
+  function hasResidualSignal() {
+    if (meterLevel > 0.004 || meterRmsLevel > 0.004 || meterPeak > 0.004) return true;
+    if (liveOn) {
+      for (let i = 0; i < smoothBars.length; i++) {
+        if (smoothBars[i] > 0.006 || peakBars[i] > 0.006) return true;
+      }
+    }
+    return false;
+  }
+
   function loop() {
+    meterRafId = 0;
+    const playing = !!isPlaying();
     drawMeterFrame();
-    if (liveOn) drawSpecFrame(!isPlaying());
-    requestAnimationFrame(loop);
+    if (liveOn) drawSpecFrame(!playing);
+    // 3.5.0 暂停且电平完全衰减归零后自动休眠 rAF，彻底消除空闲 60/144Hz 耗电
+    if (playing || hasResidualSignal()) {
+      meterRafId = requestAnimationFrame(loop);
+    }
+  }
+
+  function wake() {
+    if (!meterRafId) meterRafId = requestAnimationFrame(loop);
   }
 
   const setLiveSpec = (on) => {
@@ -929,6 +1020,7 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
     try { localStorage.setItem('sbLiveSpec', liveOn ? '1' : '0'); } catch { /* ignore */ }
     syncChip();
     if (liveOn) drawSpecFrame(!isPlaying());
+    wake();
   };
 
   if (chipLiveSpec) {
@@ -936,12 +1028,13 @@ export function initAudioVisualizers({ player, waveWrap, chipLiveSpec, meterCanv
   }
 
   syncChip();
-  requestAnimationFrame(loop);
+  wake();
 
   return {
     setLiveSpec,
     isLiveSpec: () => liveOn,
-    redraw: () => { if (liveOn) drawSpecFrame(!isPlaying()); drawMeterFrame(); }
+    wake,
+    redraw: () => { if (liveOn) drawSpecFrame(!isPlaying()); drawMeterFrame(); wake(); }
   };
 }
 

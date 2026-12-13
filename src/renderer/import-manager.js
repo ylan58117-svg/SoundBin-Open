@@ -9,7 +9,7 @@
    ========================================================================== */
 
 const RING_CIRC = 2 * Math.PI * 17; // r=17 -> 106.814
-const POS_KEY = 'sbImportFloatPosV3';
+const POS_KEY = 'sbImportFloatPosV4';
 
 export function createImportManager({ sb, state, addFilesChunk, probeItem, probeBatch, flushView, flushDbChunk, isPlaybackBusy, onProgressUi, onImportStateChange, toolbox, toast }) {
   const root = ensureDom();
@@ -19,6 +19,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
   let seq = 0;
   let expanded = false;
   let dockRaf = 0;
+  let dockTimer = 0;
   let lastDockPaint = 0;
   let lastViewFlush = 0;
   let lastSessionSave = 0;
@@ -153,13 +154,24 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     lowSpecBtn: root.querySelector('#orbLowSpecBtn')
   };
 
+  function safeWaveCeiling() {
+    const waveEl = document.getElementById('wavePanel');
+    if (waveEl) {
+      const wr = waveEl.getBoundingClientRect();
+      if (wr.height > 24 && wr.top > 110) return Math.round(wr.top);
+    }
+    return window.innerHeight - 10;
+  }
+
   function clampPos(left, top) {
     const r = root.getBoundingClientRect();
     const w = Math.max(44, r.width || (expanded ? 390 : 44));
-    const h = Math.max(44, r.height || (expanded ? 96 : 44));
+    const h = Math.max(44, r.height || (expanded ? 220 : 44));
+    const ceil = safeWaveCeiling();
+    const maxTop = Math.max(46, Math.min(window.innerHeight - h - 10, ceil - h - 10));
     return {
       left: Math.max(8, Math.min(window.innerWidth - w - 8, Math.round(left))),
-      top: Math.max(46, Math.min(window.innerHeight - h - 10, Math.round(top)))
+      top: Math.max(46, Math.min(maxTop, Math.round(top)))
     };
   }
 
@@ -171,19 +183,19 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
 
   function placeAtSidebarDefault() {
     if (root.classList.contains('custom-pos')) { syncTipSide(); return; }
-    // 3.2.1 默认停靠在主列表左下角，与左侧栏右缘保持 >=16px 安全间距，绝不贴边或压住左侧「全部音频」计数角标
+    // 3.5.0 默认停靠在主列表右下角（避开行号 # 与滚动条），展开工具箱严格向上生长，绝不遮挡波形台
     const listEl = document.querySelector('.list-body') || document.querySelector('.content');
-    const sideEl = document.querySelector('.sidebar');
-    const sideRight = sideEl ? sideEl.getBoundingClientRect().right : 230;
-    const waveEl = document.getElementById('wavePanel');
-    const waveTop = waveEl ? waveEl.getBoundingClientRect().top : (window.innerHeight - 280);
-    let left = Math.round(sideRight + 16);
-    let top = Math.max(54, Math.round(waveTop - 58));
+    const waveTop = safeWaveCeiling();
+    const r = root.getBoundingClientRect();
+    const w = Math.max(44, r.width || (expanded ? 390 : 44));
+    const h = Math.max(44, r.height || (expanded ? 220 : 44));
+    let left = Math.round(window.innerWidth - w - 22);
+    let top = Math.max(54, Math.round(waveTop - h - 12));
     if (listEl) {
       const lr = listEl.getBoundingClientRect();
       if (lr.width > 120 && lr.height > 70) {
-        left = Math.max(Math.round(lr.left + 16), Math.round(sideRight + 16));
-        top = Math.round(Math.min(lr.bottom, waveTop) - 56);
+        left = Math.round(lr.right - w - 18);
+        top = Math.round(Math.min(lr.bottom, waveTop) - h - 12);
       }
     }
     const p = clampPos(left, top);
@@ -209,8 +221,9 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     const savedPos = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
     const sideEl = document.querySelector('.sidebar');
     const sideRight = sideEl ? sideEl.getBoundingClientRect().right : 230;
-    // 3.2.1 若缓存的悬浮球坐标压在左侧栏或贴边角标区上，自动迁回列表安全位
-    if (savedPos && Number.isFinite(savedPos.left) && savedPos.left < sideRight + 10) {
+    const waveTop = safeWaveCeiling();
+    // 3.5.0 若缓存坐标仍停在旧版左侧行号区或波形台下方，自动迁回主列表右下角安全位
+    if (savedPos && Number.isFinite(savedPos.left) && (savedPos.left < sideRight + 56 || (Number.isFinite(savedPos.top) && savedPos.top > waveTop - 44))) {
       try { localStorage.removeItem(POS_KEY); } catch { /* ignore */ }
     } else if (savedPos) {
       applyCustomPos(savedPos);
@@ -274,6 +287,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
   }
 
   function setExpanded(want) {
+    const anchorBefore = root.getBoundingClientRect();
     expanded = !!want;
     ui.orb.classList.toggle('hidden', expanded);
     ui.card.classList.toggle('hidden', !expanded);
@@ -283,7 +297,10 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     requestAnimationFrame(() => {
       if (root.classList.contains('custom-pos')) {
         const r = root.getBoundingClientRect();
-        applyCustomPos({ left: r.left, top: r.top });
+        // 保持锚点底边/右边对齐：展开工具箱时向上/向左生长，绝不盖住底部波形台
+        const nextLeft = expanded ? Math.round(anchorBefore.right - r.width) : Math.round(anchorBefore.right - 44);
+        const nextTop = expanded ? Math.round(anchorBefore.bottom - r.height) : Math.round(anchorBefore.bottom - 44);
+        applyCustomPos({ left: nextLeft, top: nextTop });
       } else {
         placeAtSidebarDefault();
       }
@@ -319,16 +336,17 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
   function scheduleDockRender(immediate = false) {
     if (immediate) {
       if (dockRaf) { cancelAnimationFrame(dockRaf); dockRaf = 0; }
+      if (dockTimer) { clearTimeout(dockTimer); dockTimer = 0; }
       lastDockPaint = performance.now();
       renderDock();
       return;
     }
-    if (dockRaf) return;
+    if (dockRaf || dockTimer) return;
     const now = performance.now();
     if (now - lastDockPaint >= 100) {
       dockRaf = requestAnimationFrame(() => { dockRaf = 0; lastDockPaint = performance.now(); renderDock(); });
     } else {
-      dockRaf = setTimeout(() => { dockRaf = 0; lastDockPaint = performance.now(); renderDock(); }, 100);
+      dockTimer = setTimeout(() => { dockTimer = 0; lastDockPaint = performance.now(); renderDock(); }, 100);
     }
   }
 

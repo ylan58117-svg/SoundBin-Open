@@ -146,6 +146,7 @@ const INVOKE = new Set([
   'agent:profile-save',
   'agent:profile-delete',
   'agent:chat',
+  'agent:chat-stream',
   'agent:test',
   // 云端音频生成：同样只拿 hasKey / keyTail，密钥不出主进程
   'gen:profiles',
@@ -180,6 +181,16 @@ const INVOKE = new Set([
   'vst:names',
   'vst:params',
   'vst:render',
+  'vst:open-editor',
+  'vst:close-editor',
+  'vst:pin-editor',
+  'vst:center-editor',
+  'vst:live-cmd',
+  // 3.5.0 DAW 深度联动（全局剪贴板文件流 / REAPER Spot / Pro Tools PTSL Spot）
+  'daw:status',
+  'daw:copy-files',
+  'daw:reaper-spot',
+  'daw:pt-spot',
   // Resolves only once the OS drag has ended, which is what tells the renderer
   // its own drag is over.
   'drag:start'
@@ -204,7 +215,12 @@ const EVENTS = new Set([
   'spectral:progress',
   'soundbox:progress',
   'folder:watch-event',
-  'update:progress'
+  'update:progress',
+  'agent:stream-chunk',
+  'vst:hotkey',
+  'vst:live-ready',
+  'vst:live-pcm',
+  'vst:live-ended'
 ]);
 
 contextBridge.exposeInMainWorld('sb', {

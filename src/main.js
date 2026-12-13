@@ -1071,6 +1071,29 @@ function createWindow() {
     }
   });
 
+  // 3.5.0 主窗移动时让停靠在软件内部的原厂 VST3 插件窗同步跟随平移
+  let lastMainScreenX = null;
+  let lastMainScreenY = null;
+  mainWindow.on('move', () => {
+    try {
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized()) return;
+      const b = mainWindow.getBounds();
+      if (b.x <= -20000 || b.y <= -20000) return;
+      const phys = (process.platform === 'win32' && typeof screen.dipToScreenRect === 'function')
+        ? screen.dipToScreenRect(mainWindow, b)
+        : b;
+      if (lastMainScreenX != null && lastMainScreenY != null) {
+        const dx = Math.round(phys.x - lastMainScreenX);
+        const dy = Math.round(phys.y - lastMainScreenY);
+        if ((dx !== 0 || dy !== 0) && Math.abs(dx) < 8000 && Math.abs(dy) < 8000 && activeVstEditorHelper && !activeVstEditorHelper.killed && activeVstEditorHelper.exitCode === null && activeVstEditorHelper.stdin && !activeVstEditorHelper.stdin.destroyed) {
+          activeVstEditorHelper.stdin.write(`move:${dx},${dy}\n`);
+        }
+      }
+      lastMainScreenX = phys.x;
+      lastMainScreenY = phys.y;
+    } catch { /* ignore */ }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
     // 2.1.3 彻底清理隐藏拉帘窗口、定时器与 Worker，防止关闭主窗口后进程残留占用单实例锁
@@ -1082,6 +1105,14 @@ function createWindow() {
 }
 
 function shutdownBackgroundResources() {
+  try {
+    if (typeof closeVstLiveSocket === 'function') closeVstLiveSocket();
+    if (typeof stopWin32VstWindowHelper === 'function') stopWin32VstWindowHelper();
+    if (activeVstEditorChild && !activeVstEditorChild.killed && activeVstEditorChild.exitCode === null) {
+      activeVstEditorChild.kill();
+    }
+    activeVstEditorChild = null;
+  } catch { /* ignore */ }
   try {
     if (curtainBarWin && !curtainBarWin.isDestroyed()) curtainBarWin.destroy();
     curtainBarWin = null;
@@ -2686,41 +2717,131 @@ function sniffImageMime(data, fallback) {
   return fallback || 'image/jpeg';
 }
 
+// 3.5.0 封面高速缓存：路径级 + 目录级共享缓存 + 96×96 轻量缩略图（提速 5–10×）
+const ART_PATH_MEM = new Map();
+const ART_DIR_MEM = new Map();
+const ART_MEM_MAX = 4000;
+function artMemSet(map, k, v) {
+  if (map.size >= ART_MEM_MAX) {
+    const first = map.keys().next().value;
+    if (first !== undefined) map.delete(first);
+  }
+  map.set(k, v);
+}
+
+const ART_THUMB_INFLIGHT = new Map();
+async function ensureCoverThumb(key, rawData, fullPath = '') {
+  const thumbDest = path.join(artCacheDir(), `${key}_t96.jpg`);
+  const thumbUrl = `snd://app/audio?p=${encodeURIComponent(thumbDest)}`;
+  try {
+    const st = await fsp.stat(thumbDest);
+    if (st.size > 32) return thumbUrl;
+  } catch { /* generate */ }
+  if (ART_THUMB_INFLIGHT.has(key)) return ART_THUMB_INFLIGHT.get(key);
+  const job = (async () => {
+    try {
+      let img = nativeImage.createFromBuffer(rawData);
+      if ((!img || img.isEmpty()) && fullPath) img = nativeImage.createFromPath(fullPath);
+      if (!img || img.isEmpty()) return null;
+      const sz = img.getSize();
+      const resized = (sz.width > 96 || sz.height > 96)
+        ? (sz.width >= sz.height ? img.resize({ width: 96, quality: 'good' }) : img.resize({ height: 96, quality: 'good' }))
+        : img;
+      const jpg = resized.toJPEG(82);
+      if (jpg && jpg.length > 32) {
+        await fsp.mkdir(artCacheDir(), { recursive: true });
+        const tmp = `${thumbDest}.${process.pid}_${Math.random().toString(36).slice(2, 7)}.tmp`;
+        await fsp.writeFile(tmp, jpg);
+        try { await fsp.rename(tmp, thumbDest); } catch { await fsp.unlink(tmp).catch(() => {}); }
+        return thumbUrl;
+      }
+    } catch { /* fallback to full image */ }
+    return null;
+  })().finally(() => ART_THUMB_INFLIGHT.delete(key));
+  ART_THUMB_INFLIGHT.set(key, job);
+  return job;
+}
+
+const ART_FULL_INFLIGHT = new Map();
+
+async function ensureCoverFullAtomic(dest, data) {
+  try {
+    const st = await fsp.stat(dest);
+    if (st.size > 32) return;
+  } catch { /* need write */ }
+  const inflight = ART_FULL_INFLIGHT.get(dest);
+  if (inflight) return inflight;
+  const job = (async () => {
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    const tmp = `${dest}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+    try {
+      await fsp.writeFile(tmp, data);
+      await fsp.rename(tmp, dest).catch(async () => {
+        try {
+          const st2 = await fsp.stat(dest);
+          if (st2.size > 32) { await fsp.unlink(tmp).catch(() => {}); return; }
+        } catch { /* ignore */ }
+        await fsp.copyFile(tmp, dest).catch(() => {});
+        await fsp.unlink(tmp).catch(() => {});
+      });
+    } catch {
+      await fsp.unlink(tmp).catch(() => {});
+    }
+  })().finally(() => ART_FULL_INFLIGHT.delete(dest));
+  ART_FULL_INFLIGHT.set(dest, job);
+  return job;
+}
+
 ipcMain.handle('art:cover', async (_e, opts) => {
   const filePath = typeof opts === 'string' ? opts : (opts && opts.path);
+  const wantThumb = !!(opts && typeof opts === 'object' && opts.thumb);
   if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
+
+  const pathHit = ART_PATH_MEM.get(filePath);
+  if (pathHit !== undefined) return pathHit;
+
+  // 列表缩略图快速复用目录封面，但不把 dirHit 写进 ART_PATH_MEM，避免遮蔽单条 WAV 的内嵌封面
+  const dir = path.dirname(filePath);
+  const extLo = path.extname(filePath).toLowerCase();
+  const dirHit = ART_DIR_MEM.get(dir);
+  if (dirHit !== undefined && wantThumb && (extLo === '.wav' || extLo === '.aif' || extLo === '.aiff')) {
+    return dirHit;
+  }
+
   try {
     const art = await audio.extractCover(filePath);
-    if (!art.ok) return art;
+    if (!art.ok) {
+      const miss = { ok: false, reason: art.reason || 'none' };
+      artMemSet(ART_PATH_MEM, filePath, miss);
+      if (extLo === '.wav' || extLo === '.aif' || extLo === '.aiff') artMemSet(ART_DIR_MEM, dir, miss);
+      return miss;
+    }
     if (art.data.length > MAX_COVER_BYTES) return { ok: false, reason: 'too-big' };
 
     const mime = sniffImageMime(art.data, art.mime);
     const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp'
       : mime === 'image/gif' ? 'gif' : mime === 'image/bmp' ? 'bmp' : 'jpg';
 
-    // 2.1.2 内容哈希去重：同一音效包上千条共享封面只落一份缓存，避免 10TB 大库膨胀
+    // 内容哈希去重 + 原子写入：防止并发列表读取撕裂缓存图
     const key = crypto.createHash('sha1').update(art.data).digest('hex').slice(0, 24);
-
     const dest = path.join(artCacheDir(), `${key}.${ext}`);
-    let have = false;
-    try {
-      const st = await fsp.stat(dest);
-      have = st.size > 32;
-    } catch { /* write it */ }
-    if (!have) {
-      await fsp.mkdir(artCacheDir(), { recursive: true });
-      await fsp.writeFile(dest, art.data);
-    }
+    await ensureCoverFullAtomic(dest, art.data);
 
-    return {
+    const fullUrl = `snd://app/audio?p=${encodeURIComponent(dest)}`;
+    const thumbUrl = (await ensureCoverThumb(key, art.data, dest)) || fullUrl;
+    const payload = {
       ok: true,
-      url: `snd://app/audio?p=${encodeURIComponent(dest)}`,
+      url: fullUrl,
+      thumbUrl,
       mime,
       bytes: art.data.length,
       source: art.source,
       from: art.from,
       rel: art.rel || null
     };
+    artMemSet(ART_PATH_MEM, filePath, payload);
+    if (art.source !== 'embedded') artMemSet(ART_DIR_MEM, dir, payload);
+    return payload;
   } catch {
     return { ok: false, reason: 'error' };
   }
@@ -5459,10 +5580,146 @@ async function agentRequest(messages, opts = {}) {
   }
 }
 
+async function agentStreamRequest(sender, streamId, messages, opts = {}) {
+  const cfg = agentPublic();
+  const url = agentEndpoint(cfg.baseUrl);
+  if (!url) return mainErr('ERR_AGENT_NO_URL');
+  if (!cfg.model) return mainErr('ERR_AGENT_NO_MODEL');
+
+  const key = agentKey();
+  const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' };
+  if (key) headers.Authorization = 'Bearer ' + key;
+
+  const body = {
+    model: cfg.model,
+    messages,
+    temperature: Number.isFinite(opts.temperature) ? opts.temperature : cfg.temperature,
+    stream: true
+  };
+  if (Number.isFinite(opts.maxTokens)) body.max_tokens = opts.maxTokens;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 65000);
+  const started = Date.now();
+  const emit = (payload) => {
+    try {
+      if (sender && !sender.isDestroyed()) sender.send('agent:stream-chunk', { streamId, ...payload });
+    } catch { /* window closed */ }
+  };
+
+  try {
+    const res = await cloudFetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: ctrl.signal
+    });
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      // 部分老中转站若不支持 stream=true，自动无感回退标准非流式接口
+      if (res.status === 400 || res.status === 422 || /stream/i.test(errTxt)) {
+        const fb = await agentRequest(messages, opts);
+        if (fb && fb.ok && fb.text) emit({ delta: fb.text, done: true });
+        return fb;
+      }
+      return { ok: false, status: res.status, ms: Date.now() - started, error: errTxt.slice(0, 400) || ('HTTP ' + res.status) };
+    }
+
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    const isJsonResp = ct.includes('application/json');
+    if (isJsonResp || !res.body || typeof res.body.getReader !== 'function') {
+      const text = await res.text();
+      if (/^\s*data:/m.test(text)) {
+        let fullTxt = '';
+        for (const rawLine of text.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const ds = line.slice(5).trim();
+          if (!ds || ds === '[DONE]') continue;
+          try {
+            const ev = JSON.parse(ds);
+            const piece = ev?.choices?.[0]?.delta?.content || ev?.choices?.[0]?.message?.content || '';
+            if (typeof piece === 'string' && piece) { fullTxt += piece; emit({ delta: piece, done: false }); }
+          } catch { /* ignore */ }
+        }
+        emit({ delta: '', done: true });
+        if (fullTxt.trim()) return { ok: true, text: fullTxt, ms: Date.now() - started, streamed: true };
+      }
+      let json;
+      try { json = JSON.parse(text); } catch { return mainErr('ERR_AGENT_BAD_JSON', null, { ms: Date.now() - started }); }
+      const content = json?.choices?.[0]?.message?.content;
+      if (typeof content !== 'string' || !content.trim()) {
+        return mainErr('ERR_AGENT_EMPTY_CONTENT', { tokens: '' }, { ms: Date.now() - started });
+      }
+      emit({ delta: content, done: true });
+      return { ok: true, text: content, ms: Date.now() - started, streamed: false };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buf = '';
+    let full = '';
+    let hasReasoning = false;
+    const consumeSseLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data:')) return;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr || dataStr === '[DONE]') return;
+      try {
+        const ev = JSON.parse(dataStr);
+        const deltaObj = ev?.choices?.[0]?.delta;
+        const piece = typeof deltaObj?.content === 'string' ? deltaObj.content : '';
+        if (deltaObj?.reasoning_content) hasReasoning = true;
+        if (piece) {
+          full += piece;
+          emit({ delta: piece, done: false });
+        }
+      } catch { /* ignore keepalive or partial SSE comment */ }
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        consumeSseLine(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+      }
+    }
+    buf += decoder.decode();
+    if (buf.trim()) {
+      for (const tail of buf.split(/\r?\n/)) consumeSseLine(tail);
+    }
+    emit({ delta: '', done: true });
+    if (!full.trim()) {
+      return mainErr('ERR_AGENT_EMPTY_CONTENT', { tokens: hasReasoning ? ' (reasoning only)' : '' }, { ms: Date.now() - started });
+    }
+    return { ok: true, text: full, ms: Date.now() - started, streamed: true };
+  } catch (err) {
+    const aborted = err && (err.name === 'AbortError' || /abort/i.test(String(err)));
+    return aborted
+      ? mainErr('ERR_REQ_TIMEOUT', null, { ms: Date.now() - started })
+      : { ok: false, error: String(err), ms: Date.now() - started };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 ipcMain.handle('agent:chat', (_e, payload) => {
   const messages = Array.isArray(payload?.messages) ? payload.messages : [];
   if (!messages.length) return mainErr('ERR_AGENT_NO_MESSAGES');
   return agentRequest(messages, { temperature: payload?.temperature, maxTokens: payload?.maxTokens, timeoutMs: payload?.timeoutMs });
+});
+
+ipcMain.handle('agent:chat-stream', (e, payload) => {
+  const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+  const streamId = String(payload?.streamId || '');
+  if (!messages.length) return mainErr('ERR_AGENT_NO_MESSAGES');
+  return agentStreamRequest(e.sender, streamId, messages, {
+    temperature: payload?.temperature,
+    maxTokens: payload?.maxTokens,
+    timeoutMs: payload?.timeoutMs
+  });
 });
 
 ipcMain.handle('agent:test', async () => {
@@ -5482,20 +5739,54 @@ ipcMain.handle('agent:test', async () => {
 // 不是这个项目该背的。这里扫出来只是让你知道这台机器上有什么，
 // 效果器本身用的是 Web Audio 自带的那几个节点。
 // ===========================================================================
-const PLUGIN_DIRS = [
-  ['VST3', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Common Files', 'VST3')],
-  ['VST3', path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Common Files', 'VST3')],
-  ['VST3', path.join(process.env.APPDATA || '', 'VST3')],
-  ['VST2', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'VstPlugins')],
-  ['VST2', path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Steinberg', 'VstPlugins')],
-  ['CLAP', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Common Files', 'CLAP')],
-  ['CLAP', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'CLAP')]
-];
+function getPluginDirs() {
+  if (process.platform === 'darwin') {
+    const home = os.homedir();
+    return [
+      ['VST3', '/Library/Audio/Plug-Ins/VST3'],
+      ['VST3', path.join(home, 'Library', 'Audio', 'Plug-Ins', 'VST3')],
+      ['AU', '/Library/Audio/Plug-Ins/Components'],
+      ['AU', path.join(home, 'Library', 'Audio', 'Plug-Ins', 'Components')],
+      ['VST2', '/Library/Audio/Plug-Ins/VST'],
+      ['VST2', path.join(home, 'Library', 'Audio', 'Plug-Ins', 'VST')],
+      ['CLAP', '/Library/Audio/Plug-Ins/CLAP'],
+      ['CLAP', path.join(home, 'Library', 'Audio', 'Plug-Ins', 'CLAP')]
+    ];
+  }
+  if (process.platform === 'linux') {
+    const home = os.homedir();
+    return [
+      ['VST3', path.join(home, '.vst3')],
+      ['VST3', '/usr/lib/vst3'],
+      ['VST3', '/usr/local/lib/vst3'],
+      ['CLAP', path.join(home, '.clap')],
+      ['CLAP', '/usr/lib/clap'],
+      ['VST2', path.join(home, '.vst')],
+      ['VST2', '/usr/lib/vst']
+    ];
+  }
+  const winDirs = [
+    ['VST3', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Common Files', 'VST3')],
+    ['VST3', path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Common', 'VST3')],
+    ['VST3', path.join(process.env.APPDATA || '', 'VST3')],
+    ['VST2', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'VstPlugins')],
+    ['VST2', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Steinberg', 'VstPlugins')],
+    ['CLAP', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Common Files', 'CLAP')],
+    ['CLAP', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'CLAP')]
+  ];
+  // 64 位 Windows 上排除 Program Files (x86) 的 32 位插件目录，避免 64 位 pedalboard 加载必败
+  if (process.arch !== 'x64') {
+    winDirs.push(['VST3', path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Common Files', 'VST3')]);
+    winDirs.push(['VST2', path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Steinberg', 'VstPlugins')]);
+  }
+  return winDirs;
+}
 
 async function scanPlugins() {
   const plugins = [];
   const dirs = [];
   const seen = new Set();
+  const seenDirs = new Set();
   let truncated = false;
 
   async function walk(dir, format, depth) {
@@ -5511,12 +5802,23 @@ async function scanPlugins() {
       const full = path.join(dir, ent.name);
       const lower = ent.name.toLowerCase();
       if (lower.endsWith('.vst3')) {
-        // Windows 上 .vst3 是目录；把包名当插件名，不再往里钻
         if (seen.has(full)) continue;
         seen.add(full);
         let size = 0;
         try { size = (await fsp.stat(full)).size; } catch { /* ignore */ }
         plugins.push({ name: ent.name.replace(/\.vst3$/i, ''), path: full, format: 'VST3', kind: ent.isDirectory() ? 'bundle' : 'file', size });
+      } else if (lower.endsWith('.component') && format === 'AU') {
+        if (seen.has(full)) continue;
+        seen.add(full);
+        plugins.push({ name: ent.name.replace(/\.component$/i, ''), path: full, format: 'AU', kind: ent.isDirectory() ? 'bundle' : 'file', size: 0 });
+      } else if (lower.endsWith('.clap')) {
+        if (seen.has(full)) continue;
+        seen.add(full);
+        plugins.push({ name: ent.name.replace(/\.clap$/i, ''), path: full, format: 'CLAP', kind: ent.isDirectory() ? 'bundle' : 'file', size: 0 });
+      } else if (lower.endsWith('.vst') && format === 'VST2') {
+        if (seen.has(full)) continue;
+        seen.add(full);
+        plugins.push({ name: ent.name.replace(/\.vst$/i, ''), path: full, format: 'VST2', kind: ent.isDirectory() ? 'bundle' : 'file', size: 0 });
       } else if (ent.isDirectory()) {
         await walk(full, format, depth + 1);
       } else if (lower.endsWith('.dll') && format === 'VST2') {
@@ -5525,16 +5827,15 @@ async function scanPlugins() {
         let size = 0;
         try { size = (await fsp.stat(full)).size; } catch { /* ignore */ }
         plugins.push({ name: ent.name.replace(/\.dll$/i, ''), path: full, format: 'VST2', kind: 'file', size });
-      } else if (lower.endsWith('.clap')) {
-        if (seen.has(full)) continue;
-        seen.add(full);
-        plugins.push({ name: ent.name.replace(/\.clap$/i, ''), path: full, format: 'CLAP', kind: 'file', size: 0 });
       }
     }
   }
 
-  for (const [format, dir] of PLUGIN_DIRS) {
+  for (const [format, dir] of getPluginDirs()) {
     if (!dir) continue;
+    const normKey = `${format}|${path.resolve(dir).toLowerCase()}`;
+    if (seenDirs.has(normKey)) continue;
+    seenDirs.add(normKey);
     let exists = false;
     try { exists = (await fsp.stat(dir)).isDirectory(); } catch { exists = false; }
     if (!exists) continue;
@@ -5723,16 +6024,30 @@ ipcMain.handle('synth:open-folder', async () => {
 // 渲染结果写到 <userData>\cache\vst\<签名>\ 下，拖出/试听都用这个文件。
 // ---------------------------------------------------------------------------
 
-/** 内置运行时位置：打包后 resources\py，开发时项目根 pyrt\。 */
+/** 内置运行时位置：打包后 resources/py，开发时项目根 pyrt/；macOS/Linux 自动回退系统 python3。 */
 function vstRuntimeExe() {
   const roots = [];
   if (process.resourcesPath) roots.push(path.join(process.resourcesPath, 'py'));
   roots.push(path.join(SRC_DIR, '..', 'pyrt'));
+  if (process.platform === 'win32') {
+    for (const dir of roots) {
+      const exe = path.join(dir, 'python.exe');
+      if (fs.existsSync(exe)) return exe;
+    }
+    return null;
+  }
+  const relCandidates = ['bin/python3', 'bin/python', 'python3'];
   for (const dir of roots) {
-    const exe = path.join(dir, 'python.exe');
+    for (const rel of relCandidates) {
+      const exe = path.join(dir, rel);
+      if (fs.existsSync(exe)) return exe;
+    }
+  }
+  const sysCandidates = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3'];
+  for (const exe of sysCandidates) {
     if (fs.existsSync(exe)) return exe;
   }
-  return null;
+  return 'python3';
 }
 
 /** 渲染脚本：打包后在 resources\py 里，开发时用 src\vst。 */
@@ -5744,8 +6059,555 @@ function vstRenderScript() {
   return null;
 }
 
-/** 跑一次 sidecar，返回脚本最后一行 JSON。 */
-async function vstRunJob(job, timeoutMs = 240000) {
+let activeVstEditorChild = null;
+
+function closeVstLiveSocket() { /* 3.5.0 已升级为 stdin/stdout 零依赖管道，无需额外 socket */ }
+
+function sendVstLiveCmd(obj) {
+  const c = activeVstEditorChild;
+  if (!c || c.killed || c.exitCode !== null || !c.stdin || c.stdin.destroyed) return false;
+  try {
+    c.stdin.write(JSON.stringify(obj) + '\n');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getMainWindowHwndInt() {
+  try {
+    if (!mainWindow || mainWindow.isDestroyed() || process.platform !== 'win32') return 0;
+    const buf = mainWindow.getNativeWindowHandle();
+    if (!buf || !buf.length) return 0;
+    if (buf.length >= 8 && typeof buf.readBigUInt64LE === 'function') {
+      return Number(buf.readBigUInt64LE(0));
+    }
+    return buf.readUInt32LE(0);
+  } catch {
+    return 0;
+  }
+}
+
+/** 计算 SoundBin 软件内部的默认原厂插件停靠框（避开顶栏和底部波形台，转换为物理屏幕像素）。 */
+function computeVstDockScreenRect() {
+  try {
+    if (!mainWindow || mainWindow.isDestroyed()) return { x: 160, y: 120, w: 920, h: 560 };
+    const b = mainWindow.getContentBounds();
+    const padX = Math.max(24, Math.round(b.width * 0.06));
+    const topBar = 64;
+    const bottomDeck = Math.min(250, Math.round(b.height * 0.30));
+    const dipRect = {
+      x: b.x + padX,
+      y: b.y + topBar,
+      width: Math.max(420, b.width - padX * 2),
+      height: Math.max(260, b.height - topBar - bottomDeck)
+    };
+    const phys = (process.platform === 'win32' && typeof screen.dipToScreenRect === 'function')
+      ? screen.dipToScreenRect(mainWindow, dipRect)
+      : dipRect;
+    return {
+      x: Math.round(phys.x),
+      y: Math.round(phys.y),
+      w: Math.max(360, Math.round(phys.width)),
+      h: Math.max(240, Math.round(phys.height))
+    };
+  } catch {
+    return { x: 160, y: 120, w: 920, h: 560 };
+  }
+}
+
+let activeVstEditorHelper = null;
+
+function stopWin32VstWindowHelper() {
+  const h = activeVstEditorHelper;
+  activeVstEditorHelper = null;
+  if (!h || h.killed || h.exitCode !== null) return;
+  try {
+    if (h.stdin && !h.stdin.destroyed) h.stdin.write('exit\n');
+  } catch { /* ignore */ }
+  setTimeout(() => {
+    try { if (h.exitCode === null) h.kill(); } catch { /* ignore */ }
+  }, 500);
+}
+
+/** 3.5.0 Windows 原生 .NET P/Invoke 插件窗辅助器（不依赖 Python _ctypes）：
+ * 1) 过滤 IME/UAC 浮层，精准锁定真正主插件窗口；
+ * 2) 补全可拖标题栏与可缩放边框 (WS_CAPTION|WS_SYSMENU|WS_THICKFRAME)，精准居中停靠到 SoundBin 软件内部；
+ * 3) 绑定 Owned Floating Window、支持随主窗平移 (move)、一键归位 (dock)、优雅关闭 (WM_CLOSE)、Pin 置顶与安全热键透传。 */
+function startWin32VstWindowHelper(targetPid, ownerHwnd = 0, initialPinned = false, dockRect = null, pluginTitle = '') {
+  if (process.platform !== 'win32' || !targetPid) return null;
+  stopWin32VstWindowHelper();
+  const r = dockRect || computeVstDockScreenRect();
+  const safeTitle = String(pluginTitle || 'VST3 插件').replace(/[\r\n'"]/g, ' ').slice(0, 60);
+  const cs = `
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public class SbVstHelperV2 {
+  const int GWL_STYLE = -16;
+  const int GWL_EXSTYLE = -20;
+  const int GWLP_HWNDPARENT = -8;
+  const uint GW_OWNER = 4;
+  const long WS_CAPTION = 0x00C00000L;
+  const long WS_SYSMENU = 0x00080000L;
+  const long WS_THICKFRAME = 0x00040000L;
+  const long WS_MAXIMIZEBOX = 0x00010000L;
+  const long WS_EX_TOPMOST = 0x00000008L;
+  const uint WM_CLOSE = 0x0010;
+  const uint WM_QUIT = 0x0012;
+  const int WH_KEYBOARD_LL = 13;
+  const int WM_KEYDOWN = 0x0100;
+  const int WM_SYSKEYDOWN = 0x0104;
+  static readonly IntPtr HWND_TOP = new IntPtr(0);
+  static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+  static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+  const uint SWP_NOSIZE = 0x0001;
+  const uint SWP_NOMOVE = 0x0002;
+  const uint SWP_NOZORDER = 0x0004;
+  const uint SWP_NOACTIVATE = 0x0010;
+  const uint SWP_FRAMECHANGED = 0x0020;
+  const uint SWP_SHOWWINDOW = 0x0040;
+
+  delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public UIntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct GUITHREADINFO {
+    public uint cbSize, flags;
+    public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+    public RECT rcCaret;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct MSG { public IntPtr hwnd; public uint message; public UIntPtr wParam; public IntPtr lParam; public uint time; public int ptX, ptY; }
+
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr64(IntPtr h, int idx);
+  [DllImport("user32.dll", EntryPoint="GetWindowLongW")] static extern IntPtr GetWindowLong32(IntPtr h, int idx);
+  [DllImport("user32.dll", EntryPoint="SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr64(IntPtr h, int idx, IntPtr val);
+  [DllImport("user32.dll", EntryPoint="SetWindowLongW")] static extern IntPtr SetWindowLong32(IntPtr h, int idx, IntPtr val);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool SetWindowTextW(IntPtr h, string text);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern bool PostThreadMessageW(uint tid, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+  [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GUITHREADINFO info);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder sb, int max);
+  [DllImport("user32.dll")] static extern IntPtr SetWindowsHookExW(int id, LowLevelKeyboardProc fn, IntPtr hMod, uint tid);
+  [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hhk);
+  [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern int GetMessageW(out MSG msg, IntPtr h, uint min, uint max);
+  [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG msg);
+  [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG msg);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+
+  static volatile IntPtr _pluginHwnd = IntPtr.Zero;
+  static volatile uint _hookTid = 0;
+  static volatile bool _stop = false;
+  static volatile bool _userPinned = false;
+  static volatile int _dockX = 160, _dockY = 120, _dockW = 920, _dockH = 560;
+  static LowLevelKeyboardProc _hookDelegate;
+
+  static long GetLong(IntPtr h, int idx) {
+    return IntPtr.Size == 8 ? GetWindowLongPtr64(h, idx).ToInt64() : GetWindowLong32(h, idx).ToInt64();
+  }
+  static void SetLong(IntPtr h, int idx, long val) {
+    try {
+      if (IntPtr.Size == 8) SetWindowLongPtr64(h, idx, new IntPtr(val));
+      else SetWindowLong32(h, idx, new IntPtr(val));
+    } catch {}
+  }
+
+  static void EnsureOwnerAndZ(IntPtr h, IntPtr owner, bool bringAboveOwner) {
+    if (h == IntPtr.Zero || !IsWindow(h)) return;
+    try {
+      if (owner != IntPtr.Zero && IsWindow(owner)) {
+        if (GetWindow(h, GW_OWNER) != owner) {
+          SetLong(h, GWLP_HWNDPARENT, owner.ToInt64());
+        }
+        bool ownerTopMost = (GetLong(owner, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        bool wantTopMost = _userPinned || ownerTopMost;
+        bool isTopMost = (GetLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (wantTopMost != isTopMost) {
+          SetWindowPos(h, wantTopMost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else if (bringAboveOwner) {
+          SetWindowPos(h, wantTopMost ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+      } else {
+        SetWindowPos(h, _userPinned ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      }
+    } catch {}
+  }
+
+  static void DockWindow(IntPtr h, int dx, int dy, int dw, int dh, string title, IntPtr owner) {
+    if (h == IntPtr.Zero || !IsWindow(h)) return;
+    try {
+      long st = GetLong(h, GWL_STYLE);
+      long want = st | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX;
+      if (want != st) SetLong(h, GWL_STYLE, want);
+      if (!string.IsNullOrEmpty(title)) SetWindowTextW(h, "SoundBin · " + title);
+      RECT cur;
+      GetWindowRect(h, out cur);
+      int w = Math.Max(300, cur.Right - cur.Left);
+      int hh = Math.Max(200, cur.Bottom - cur.Top);
+      if (dw > 360 && w > dw) w = dw;
+      if (dh > 240 && hh > dh) hh = dh;
+      int x = dx + Math.Max(0, (dw - w) / 2);
+      int y = dy + Math.Max(0, (dh - hh) / 2);
+      // 兼容多屏负坐标：仅当目标区域位于主屏正坐标且标题栏被顶出屏幕顶边时做下限夹紧
+      if (dy >= 0 && y < 12) y = 12;
+      if (dx >= 0 && x < 12) x = 12;
+      SetWindowPos(h, IntPtr.Zero, x, y, w, hh, SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+      EnsureOwnerAndZ(h, owner, true);
+    } catch {}
+  }
+
+  static void ShiftWindow(IntPtr h, int deltaX, int deltaY) {
+    if (h == IntPtr.Zero || !IsWindow(h)) return;
+    try {
+      RECT cur;
+      if (!GetWindowRect(h, out cur)) return;
+      SetWindowPos(h, IntPtr.Zero, cur.Left + deltaX, cur.Top + deltaY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    } catch {}
+  }
+
+  static IntPtr FindPluginWindow(uint targetPid) {
+    IntPtr best = IntPtr.Zero;
+    long bestArea = 0;
+    EnumWindows((h, lp) => {
+      if (!IsWindowVisible(h)) return true;
+      uint pid = 0;
+      GetWindowThreadProcessId(h, out pid);
+      if (pid != targetPid) return true;
+      var cl = new StringBuilder(128);
+      GetClassNameW(h, cl, 128);
+      string cls = cl.ToString();
+      if (cls.StartsWith("UAC_") || cls.Contains("Input Indicator") || cls.Contains("IME") || cls.Contains("MSCTFIME")) return true;
+      RECT r;
+      GetWindowRect(h, out r);
+      long w = r.Right - r.Left, hh = r.Bottom - r.Top;
+      if (w > 120 && hh > 80 && w * hh > bestArea) {
+        bestArea = w * hh;
+        best = h;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return best;
+  }
+
+  static bool IsEditFocused(IntPtr h) {
+    try {
+      uint dummy;
+      uint tid = GetWindowThreadProcessId(h, out dummy);
+      if (tid == 0) return false;
+      var gti = new GUITHREADINFO();
+      gti.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
+      if (!GetGUIThreadInfo(tid, ref gti)) return false;
+      IntPtr fh = gti.hwndFocus != IntPtr.Zero ? gti.hwndFocus : gti.hwndCaret;
+      if (fh == IntPtr.Zero) return false;
+      var sb = new StringBuilder(128);
+      GetClassNameW(fh, sb, 128);
+      string cls = sb.ToString().ToLowerInvariant();
+      return cls.Contains("edit") || cls.Contains("richedit") || cls.Contains("textbox");
+    } catch { return false; }
+  }
+
+  static IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam) {
+    try {
+      int wp = wParam.ToInt32();
+      if (nCode >= 0 && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
+        IntPtr cur = _pluginHwnd;
+        if (cur != IntPtr.Zero) {
+          IntPtr fg = GetForegroundWindow();
+          if (fg == cur || GetAncestor(fg, 2) == cur) {
+            var kb = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+            int vk = (int)kb.vkCode;
+            bool ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
+            bool shift = (GetAsyncKeyState(0x10) & 0x8000) != 0;
+            bool alt = (GetAsyncKeyState(0x12) & 0x8000) != 0;
+            if (!IsEditFocused(cur)) {
+              string action = null;
+              if (vk == 0x20 && !ctrl && !shift && !alt) action = "play-toggle";
+              else if (vk == 0x26 && !ctrl && !shift && !alt) action = "prev-track";
+              else if (vk == 0x28 && !ctrl && !shift && !alt) action = "next-track";
+              else if (vk == 0x4C && ctrl && !shift && !alt) action = "loop-toggle";
+              else if (vk == 0x42 && ctrl && shift && !alt) action = "fx-bypass";
+              if (action != null) {
+                Console.WriteLine("{\\"event\\":\\"hotkey\\",\\"action\\":\\"" + action + "\\"}");
+                Console.Out.Flush();
+                return new IntPtr(1);
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+    return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+  }
+
+  public static void Run(int targetPid, long ownerHwnd, bool pinned, int dx, int dy, int dw, int dh, string title) {
+    _userPinned = pinned;
+    _dockX = dx; _dockY = dy; _dockW = dw; _dockH = dh;
+    IntPtr ownerPtr = ownerHwnd != 0 ? new IntPtr(ownerHwnd) : IntPtr.Zero;
+
+    var tWatch = new Thread(() => {
+      try {
+        var proc = Process.GetProcessById(targetPid);
+        proc.WaitForExit();
+      } catch {}
+      _stop = true;
+      if (_hookTid != 0) PostThreadMessageW(_hookTid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+    });
+    tWatch.IsBackground = true;
+    tWatch.Start();
+
+    var tIn = new Thread(() => {
+      try {
+        string line;
+        while (!_stop && (line = Console.ReadLine()) != null) {
+          string cmd = line.Trim();
+          string low = cmd.ToLowerInvariant();
+          if (low == "close") {
+            IntPtr h = _pluginHwnd != IntPtr.Zero ? _pluginHwnd : FindPluginWindow((uint)targetPid);
+            if (h != IntPtr.Zero) PostMessageW(h, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+          } else if (low == "pin:1") {
+            _userPinned = true;
+            IntPtr h = _pluginHwnd != IntPtr.Zero ? _pluginHwnd : FindPluginWindow((uint)targetPid);
+            EnsureOwnerAndZ(h, ownerPtr, true);
+          } else if (low == "pin:0") {
+            _userPinned = false;
+            IntPtr h = _pluginHwnd != IntPtr.Zero ? _pluginHwnd : FindPluginWindow((uint)targetPid);
+            EnsureOwnerAndZ(h, ownerPtr, false);
+          } else if (low.StartsWith("move:")) {
+            var parts = cmd.Substring(5).Split(',');
+            int mx, my;
+            if (parts.Length == 2 && int.TryParse(parts[0], out mx) && int.TryParse(parts[1], out my)) {
+              _dockX += mx; _dockY += my;
+              ShiftWindow(_pluginHwnd, mx, my);
+            }
+          } else if (low.StartsWith("dock:")) {
+            var parts = cmd.Substring(5).Split(',');
+            int rx, ry, rw, rh;
+            if (parts.Length == 4 && int.TryParse(parts[0], out rx) && int.TryParse(parts[1], out ry) && int.TryParse(parts[2], out rw) && int.TryParse(parts[3], out rh)) {
+              _dockX = rx; _dockY = ry; _dockW = rw; _dockH = rh;
+              IntPtr h = _pluginHwnd != IntPtr.Zero ? _pluginHwnd : FindPluginWindow((uint)targetPid);
+              DockWindow(h, rx, ry, rw, rh, title, ownerPtr);
+            }
+          } else if (low == "exit") {
+            _stop = true;
+            if (_hookTid != 0) PostThreadMessageW(_hookTid, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            break;
+          }
+        }
+      } catch {}
+    });
+    tIn.IsBackground = true;
+    tIn.Start();
+
+    // 3.5.0 持续守护线程：彻底根治概率性左上角卡死（插件晚建主窗/首帧重置位置）与点击主窗后插件被盖住！
+    var tGuard = new Thread(() => {
+      DateTime dockedAt = DateTime.MinValue;
+      IntPtr lastFg = IntPtr.Zero;
+      while (!_stop) {
+        try {
+          IntPtr found = FindPluginWindow((uint)targetPid);
+          if (found != IntPtr.Zero) {
+            if (found != _pluginHwnd) {
+              _pluginHwnd = found;
+              dockedAt = DateTime.UtcNow;
+              DockWindow(found, _dockX, _dockY, _dockW, _dockH, title, ownerPtr);
+            } else {
+              // 出现后的前 4 秒内持续防回弹到屏幕外 (兼容多屏负坐标：相对停靠区判断) 或丢失标题栏，4 秒后尊重用户手动拖动
+              bool inGrace = (DateTime.UtcNow - dockedAt).TotalSeconds < 4.0;
+              if (inGrace) {
+                RECT rc;
+                long st = GetLong(found, GWL_STYLE);
+                bool badPos = GetWindowRect(found, out rc) && (
+                  (_dockY >= 0 && rc.Top < 6) ||
+                  (_dockX >= 0 && rc.Left < -2) ||
+                  (rc.Top < _dockY - 80 || rc.Left < _dockX - 80)
+                );
+                bool badStyle = (st & WS_CAPTION) == 0 || (st & WS_THICKFRAME) == 0;
+                if (badPos || badStyle) {
+                  DockWindow(found, _dockX, _dockY, _dockW, _dockH, title, ownerPtr);
+                }
+              }
+              // 每次核对 Owner 与置顶一致性：当用户点击 SoundBin 主窗时，插件窗绝不被主窗覆盖
+              IntPtr fg = GetForegroundWindow();
+              bool ownerJustActivated = (ownerPtr != IntPtr.Zero && fg == ownerPtr && lastFg != ownerPtr);
+              lastFg = fg;
+              EnsureOwnerAndZ(found, ownerPtr, ownerJustActivated);
+            }
+          }
+        } catch {}
+        Thread.Sleep(180);
+      }
+    });
+    tGuard.IsBackground = true;
+    tGuard.Start();
+
+    _hookTid = GetCurrentThreadId();
+    _hookDelegate = new LowLevelKeyboardProc(HookProc);
+    IntPtr hhk = SetWindowsHookExW(WH_KEYBOARD_LL, _hookDelegate, IntPtr.Zero, 0);
+    if (hhk == IntPtr.Zero) {
+      while (!_stop) Thread.Sleep(100);
+      return;
+    }
+    try {
+      MSG msg;
+      while (!_stop && GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0) {
+        TranslateMessage(ref msg);
+        DispatchMessageW(ref msg);
+      }
+    } finally {
+      UnhookWindowsHookEx(hhk);
+    }
+  }
+}
+`;
+  const csHash = crypto.createHash('sha1').update(cs).digest('hex').slice(0, 8);
+  const psScript = `param([int]$TargetPid,[long]$OwnerHwnd,[int]$Pinned,[int]$Dx,[int]$Dy,[int]$Dw,[int]$Dh,[string]$Title,[string]$DllPath)
+$loaded = $false
+if ((Test-Path -LiteralPath $DllPath) -and ((Get-Item -LiteralPath $DllPath -ErrorAction SilentlyContinue).Length -gt 1024)) {
+  try { Add-Type -Path $DllPath -ErrorAction Stop; $loaded = $true } catch { Remove-Item -Force -LiteralPath $DllPath -ErrorAction SilentlyContinue }
+}
+if (-not $loaded) {
+  $src = @'
+${cs}
+'@
+  try {
+    $tmpDll = $DllPath + '.' + $PID + '.tmp'
+    Add-Type -TypeDefinition $src -OutputAssembly $tmpDll -ErrorAction Stop
+    try { Move-Item -Force -LiteralPath $tmpDll -Destination $DllPath } catch { Remove-Item -Force -LiteralPath $tmpDll -ErrorAction SilentlyContinue }
+    Add-Type -Path $DllPath -ErrorAction Stop
+    $loaded = $true
+  } catch {
+    Add-Type -TypeDefinition $src -ErrorAction Stop
+  }
+}
+[SbVstHelperV2]::Run($TargetPid, $OwnerHwnd, ($Pinned -ne 0), $Dx, $Dy, $Dw, $Dh, $Title)
+`;
+  try {
+    const helperDir = path.join(cacheDir(), 'vst');
+    fs.mkdirSync(helperDir, { recursive: true });
+    const psPath = path.join(helperDir, `sb_vst_helper_${csHash}.ps1`);
+    const dllPath = path.join(helperDir, `SbVstHelper_${csHash}.dll`);
+    if (!fs.existsSync(psPath)) {
+      fs.writeFileSync(psPath, '\uFEFF' + psScript, 'utf8');
+    }
+    const { spawn } = require('node:child_process');
+    const helper = spawn('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA',
+      '-File', psPath,
+      String(Number(targetPid)),
+      String(Number(ownerHwnd) || 0),
+      initialPinned ? '1' : '0',
+      String(r.x), String(r.y), String(r.w), String(r.h),
+      safeTitle,
+      dllPath
+    ], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore']
+    });
+    activeVstEditorHelper = helper;
+    let buf = '';
+    helper.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg && msg.event === 'hotkey' && msg.action && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('vst:hotkey', msg.action);
+          }
+        } catch { /* ignore */ }
+      }
+    });
+    helper.on('close', () => {
+      if (activeVstEditorHelper === helper) activeVstEditorHelper = null;
+    });
+    helper.on('error', () => {
+      if (activeVstEditorHelper === helper) activeVstEditorHelper = null;
+    });
+    return helper;
+  } catch {
+    return null;
+  }
+}
+
+let activeVstCloseKillTimer = null;
+
+function closeActiveVstEditor(opts = {}) {
+  const skipRender = !!(opts && opts.skipRender);
+  return new Promise((resolve) => {
+    closeVstLiveSocket();
+    const child = activeVstEditorChild;
+    const helper = activeVstEditorHelper;
+    if (!child || child.killed || child.exitCode !== null) {
+      activeVstEditorChild = null;
+      stopWin32VstWindowHelper();
+      resolve({ ok: true, wasOpen: false });
+      return;
+    }
+    let settled = false;
+    const clearKill = () => {
+      if (activeVstCloseKillTimer) {
+        clearTimeout(activeVstCloseKillTimer);
+        activeVstCloseKillTimer = null;
+      }
+    };
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearKill();
+      stopWin32VstWindowHelper();
+      resolve({ ok, wasOpen: true });
+    };
+    child.once('close', () => finish(true));
+    try {
+      if (skipRender && child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(JSON.stringify({ cmd: 'skip_render' }) + '\n');
+      }
+      if (helper && !helper.killed && helper.exitCode === null && helper.stdin && !helper.stdin.destroyed) {
+        helper.stdin.write('close\n');
+      }
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.write('close\n');
+      } else if (!helper) {
+        child.kill();
+      }
+    } catch {
+      try { child.kill(); } catch { /* ignore */ }
+    }
+    // 3.5.0 仅在插件窗卡死未响应 WM_CLOSE 时 2.5s 强杀；若收到 editor_closed 事件则自动切到 120s 渲染保护超时，绝不中断长音频直渲！
+    clearKill();
+    activeVstCloseKillTimer = setTimeout(() => {
+      activeVstCloseKillTimer = null;
+      try { child.kill(); } catch { /* ignore */ }
+      finish(true);
+    }, 2500);
+  });
+}
+
+/** 跑一次 sidecar，返回脚本最后一行 JSON（editor 模式实时转发插件热键事件与实时音频流）。 */
+async function vstRunJob(job, timeoutMs = 240000, { isEditor = false, pluginTitle = '' } = {}) {
   const exe = vstRuntimeExe();
   const script = vstRenderScript();
   if (!exe) return mainErr('ERR_VST_NO_PY');
@@ -5760,15 +6622,34 @@ async function vstRunJob(job, timeoutMs = 240000) {
     const { spawn } = require('node:child_process');
     const child = spawn(exe, [script, '--job', jobPath], {
       windowsHide: true,
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
     });
+    if (isEditor) {
+      activeVstEditorChild = child;
+      if (process.platform === 'win32' && child.pid) {
+        startWin32VstWindowHelper(
+          child.pid,
+          job.ownerHwnd || 0,
+          !!job.pinned,
+          computeVstDockScreenRect(),
+          pluginTitle || job.pluginName || path.basename(job.plugin || '', path.extname(job.plugin || ''))
+        );
+      }
+    }
     let out = '';
+    let lineBuf = '';
     let err = '';
     let done = false;
     const finish = (payload) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      if (isEditor && activeVstEditorChild === child) {
+        activeVstEditorChild = null;
+        if (activeVstCloseKillTimer) { clearTimeout(activeVstCloseKillTimer); activeVstCloseKillTimer = null; }
+        closeVstLiveSocket();
+        stopWin32VstWindowHelper();
+      }
       fsp.unlink(jobPath).catch(() => {});
       resolve(payload);
     };
@@ -5777,14 +6658,72 @@ async function vstRunJob(job, timeoutMs = 240000) {
       finish(mainErr('ERR_VST_TIMEOUT', { sec: Math.round(timeoutMs / 1000) }));
     }, timeoutMs);
 
-    child.stdout.on('data', (b) => { out += b.toString('utf8'); });
+    child.stdout.on('data', (b) => {
+      const chunk = b.toString('utf8');
+      if (!isEditor) {
+        out += chunk;
+        return;
+      }
+      lineBuf += chunk;
+      let nl;
+      while ((nl = lineBuf.indexOf('\n')) >= 0) {
+        const line = lineBuf.slice(0, nl).trim();
+        lineBuf = lineBuf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg && msg.event === 'editor_closed') {
+            // 原厂窗口已正常关闭，正在进行活体离线直渲：取消 2.5s 短强杀，改为 120s 长渲染保护
+            if (activeVstCloseKillTimer) {
+              clearTimeout(activeVstCloseKillTimer);
+              activeVstCloseKillTimer = setTimeout(() => {
+                activeVstCloseKillTimer = null;
+                try { child.kill(); } catch { /* ignore */ }
+              }, 120000);
+            }
+            continue;
+          }
+          if (msg && msg.event === 'live_pcm' && msg.b64) {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              const raw = Buffer.from(msg.b64, 'base64');
+              mainWindow.webContents.send('vst:live-pcm', {
+                pos: Number(msg.pos) || 0,
+                frames: Number(msg.frames) || 0,
+                sr: Number(msg.sr) || 48000,
+                pcm: new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+              });
+            }
+            continue;
+          }
+          if (msg && msg.event === 'hotkey' && msg.action && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('vst:hotkey', msg.action);
+            continue;
+          }
+          if (msg && msg.event === 'live_ready' && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('vst:live-ready', { ok: true, sr: Number(msg.sr) || 48000 });
+            continue;
+          }
+          if (msg && msg.event === 'live_ended' && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('vst:live-ended', {});
+            continue;
+          }
+          if (msg && typeof msg.ok === 'boolean') {
+            out = line;
+          }
+        } catch { /* ignore */ }
+      }
+    });
     child.stderr.on('data', (b) => { err += b.toString('utf8'); });
     child.on('error', (e) => finish(mainErr('ERR_VST_SPAWN', { detail: e.message })));
     child.on('close', () => {
       const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      const last = lines.length ? lines[lines.length - 1] : '';
       let parsed = null;
-      try { parsed = JSON.parse(last); } catch { /* 不是 JSON */ }
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const obj = JSON.parse(lines[i]);
+          if (obj && typeof obj.ok === 'boolean') { parsed = obj; break; }
+        } catch { /* continue */ }
+      }
       if (!parsed) {
         finish(mainErr('ERR_VST_NO_RESULT', null, { detail: (err || out).slice(-400) }));
         return;
@@ -5846,6 +6785,96 @@ ipcMain.handle('vst:params', async (_e, payload) => {
   }, 120000);
 });
 
+ipcMain.handle('vst:open-editor', async (_e, payload) => {
+  const opts = payload || {};
+  if (typeof opts.plugin !== 'string' || !opts.plugin) return mainErr('ERR_VST_NO_PLUGIN');
+  if (!fs.existsSync(opts.plugin)) return mainErr('ERR_VST_PLUGIN_MISSING', { detail: opts.plugin });
+  // 切换插件或重开前先自动关闭上一个原厂界面，彻底解决窗口关不掉/重叠问题
+  await closeActiveVstEditor();
+  let initWav = null;
+  if (opts.audioPath && typeof opts.audioPath === 'string' && fs.existsSync(opts.audioPath)) {
+    const prep = await vstInputWav({ path: opts.audioPath }).catch(() => null);
+    if (prep && prep.ok && prep.path) initWav = prep.path;
+  }
+  const renderOutDir = path.join(cacheDir(), 'vst', 'live_out');
+  const pluginTitle = opts.pluginName || path.basename(opts.plugin, path.extname(opts.plugin));
+  const res = await vstRunJob({
+    mode: 'editor',
+    plugin: opts.plugin,
+    pluginName: opts.pluginName || null,
+    paramValues: opts.params || {},
+    rawStateBase64: opts.rawStateBase64 || null,
+    applyParamValues: opts.applyParamValues !== undefined ? !!opts.applyParamValues : !opts.rawStateBase64,
+    ownerHwnd: getMainWindowHwndInt(),
+    pinned: !!opts.pinned,
+    liveAudio: opts.liveAudio !== false,
+    in: initWav,
+    renderOutDir,
+    tailSeconds: 0.6,
+    targetSampleRate: Number(opts.targetSampleRate) || 48000,
+    initPos: Number(opts.initPos) || 0,
+    initPlaying: !!opts.initPlaying,
+    initLoop: !!opts.initLoop,
+    wetDry: Number.isFinite(Number(opts.wetDry)) ? Math.max(0, Math.min(1, Number(opts.wetDry))) : 1,
+    initBypass: !!opts.initBypass,
+    clipStart: Number(opts.clipStart) || 0,
+    clipEnd: Number(opts.clipEnd) || 0
+  }, 1800000, { isEditor: true, pluginTitle });
+  if (res && res.ok && res.renderedPath && opts.audioPath) {
+    try {
+      noteDerived({
+        child: res.renderedPath,
+        parent: opts.audioPath,
+        kind: 'vst',
+        params: { plugin: res.name || pluginTitle, wetDry: res.wetDry }
+      });
+    } catch { /* ignore */ }
+  }
+  return res;
+});
+
+ipcMain.handle('vst:close-editor', async (_e, payload) => {
+  return await closeActiveVstEditor(payload || {});
+});
+
+ipcMain.handle('vst:center-editor', async () => {
+  const helper = activeVstEditorHelper;
+  if (!helper || helper.killed || helper.exitCode !== null || !helper.stdin || helper.stdin.destroyed) {
+    return { ok: false };
+  }
+  try {
+    const r = computeVstDockScreenRect();
+    helper.stdin.write(`dock:${r.x},${r.y},${r.w},${r.h}\n`);
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+});
+
+ipcMain.handle('vst:live-cmd', async (_e, payload) => {
+  const cmdObj = Object.assign({}, payload || {});
+  if (cmdObj.cmd === 'load' && cmdObj.path && typeof cmdObj.path === 'string') {
+    const prep = await vstInputWav({ path: cmdObj.path }).catch(() => null);
+    if (!prep || !prep.ok || !prep.path) return { ok: false, error: '解码音频失败' };
+    cmdObj.path = prep.path;
+  }
+  return { ok: sendVstLiveCmd(cmdObj) };
+});
+
+ipcMain.handle('vst:pin-editor', async (_e, payload) => {
+  const cmd = payload && payload.pinned ? 'pin:1\n' : 'pin:0\n';
+  let sent = false;
+  const helper = activeVstEditorHelper;
+  if (helper && !helper.killed && helper.exitCode === null && helper.stdin && !helper.stdin.destroyed) {
+    try { helper.stdin.write(cmd); sent = true; } catch { /* ignore */ }
+  }
+  const child = activeVstEditorChild;
+  if (child && !child.killed && child.exitCode === null && child.stdin && !child.stdin.destroyed) {
+    try { child.stdin.write(cmd); sent = true; } catch { /* ignore */ }
+  }
+  return { ok: sent };
+});
+
 ipcMain.handle('vst:render', async (_e, payload) => {
   const opts = payload || {};
   if (typeof opts.plugin !== 'string' || !opts.plugin) return mainErr('ERR_VST_NO_PLUGIN');
@@ -5856,6 +6885,10 @@ ipcMain.handle('vst:render', async (_e, payload) => {
   if (!prepared.ok) return prepared;
 
   const st = await fsp.stat(opts.path);
+  const wetDry = Number.isFinite(Number(opts.wetDry)) ? Math.max(0, Math.min(1, Number(opts.wetDry))) : 1;
+  const rawStateHash = opts.rawStateBase64
+    ? crypto.createHash('sha1').update(String(opts.rawStateBase64)).digest('hex').slice(0, 12)
+    : '';
   const sig = crypto.createHash('sha1')
     .update(JSON.stringify({
       p: opts.path,
@@ -5864,6 +6897,8 @@ ipcMain.handle('vst:render', async (_e, payload) => {
       plugin: opts.plugin,
       name: opts.pluginName || '',
       params: opts.params || {},
+      rawStateHash,
+      wetDry: Math.round(wetDry * 1000) / 1000,
       tail: opts.tailSeconds || 0,
     }))
     .digest('hex')
@@ -5883,7 +6918,7 @@ ipcMain.handle('vst:render', async (_e, payload) => {
         child: dest,
         parent: opts.path,
         kind: 'vst',
-        params: { plugin: opts.pluginName || path.basename(opts.plugin), params: opts.params || null },
+        params: { plugin: opts.pluginName || path.basename(opts.plugin), params: opts.params || null, wetDry },
       });
       return { ok: true, path: dest, cached: true, bytes: dst.size - 44, sig };
     }
@@ -5896,6 +6931,9 @@ ipcMain.handle('vst:render', async (_e, payload) => {
     in: prepared.path,
     out: dest,
     paramValues: opts.params || {},
+    rawStateBase64: opts.rawStateBase64 || null,
+    applyParamValues: opts.applyParamValues !== undefined ? !!opts.applyParamValues : !opts.rawStateBase64,
+    wetDry,
     tailSeconds: opts.tailSeconds || 0,
   });
   if (!res.ok) return res;
@@ -5910,4 +6948,420 @@ ipcMain.handle('vst:render', async (_e, payload) => {
     params: { plugin: opts.pluginName || path.basename(opts.plugin), params: opts.params || null },
   });
   return { ok: true, path: dest, bytes, sig };
+});
+
+// ===========================================================================
+// 3.5.0 DAW 深度联动（通用文件剪贴板 CF_HDROP / REAPER 原生 Spot / Pro Tools）
+// ===========================================================================
+function runPsEncoded(scriptText, timeoutMs = 6000) {
+  const { execFile } = require('node:child_process');
+  const b64 = Buffer.from(scriptText, 'utf16le').toString('base64');
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', b64], {
+      windowsHide: true,
+      timeout: timeoutMs
+    }, (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim(), error: err ? String(err.message || err) : '' });
+    });
+  });
+}
+
+function probeLocalTcpPort(port, timeoutMs = 250) {
+  const tcp = require('node:net');
+  return new Promise((resolve) => {
+    let settled = false;
+    const sock = tcp.createConnection({ host: '127.0.0.1', port });
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => done(true));
+    sock.once('timeout', () => done(false));
+    sock.once('error', () => done(false));
+  });
+}
+
+async function copyFilesToOsClipboard(filePaths) {
+  const valid = (Array.isArray(filePaths) ? filePaths : [])
+    .filter((p) => typeof p === 'string' && p && fs.existsSync(p));
+  if (!valid.length) return { ok: false, error: '没有可复制的有效音频文件' };
+
+  if (process.platform === 'win32') {
+    // 3.5.0 使用 .NET SetFileDropList，彻底解决 Set-Clipboard -Path 把文件名里的 [ ] 当通配符导致复制失败的 Bug
+    const addLines = valid
+      .map((p) => `[void]$col.Add('${p.replace(/'/g, "''")}')`)
+      .join('; ');
+    const ps = `Add-Type -AssemblyName System.Windows.Forms; ` +
+      `$col = New-Object System.Collections.Specialized.StringCollection; ` +
+      `${addLines}; ` +
+      `[System.Windows.Forms.Clipboard]::SetFileDropList($col)`;
+    const r = await runPsEncoded(ps, 6000);
+    if (!r.ok) return { ok: false, error: r.stderr || r.error || 'SetFileDropList 失败' };
+    return { ok: true, count: valid.length, files: valid };
+  }
+  if (process.platform === 'darwin') {
+    const { execFile } = require('node:child_process');
+    const jsonPaths = JSON.stringify(valid);
+    const jxa = `ObjC.import('AppKit'); ObjC.import('Foundation'); ` +
+      `var pb = $.NSPasteboard.generalPasteboard; pb.clearContents; ` +
+      `var arr = $.NSMutableArray.alloc.init; ` +
+      `var list = ${jsonPaths}; ` +
+      `for (var i = 0; i < list.length; i++) { arr.addObject($.NSURL.fileURLWithPath(list[i])); } ` +
+      `pb.writeObjects(arr);`;
+    const r = await new Promise((resolve) => {
+      execFile('osascript', ['-l', 'JavaScript', '-e', jxa], { timeout: 5000 }, (err, _o, stderr) => {
+        resolve({ ok: !err, error: stderr || (err ? err.message : '') });
+      });
+    });
+    return r.ok ? { ok: true, count: valid.length, files: valid } : { ok: false, error: r.error || 'osascript 失败' };
+  }
+  return { ok: false, error: '当前系统暂不支持文件剪贴板' };
+}
+
+async function detectRunningDaws() {
+  const ptslAlive = await probeLocalTcpPort(31416, 220);
+  if (process.platform === 'win32') {
+    // 3.5.0 进程存在判断与 .Path 读取解耦，避免 Pro Tools 管理员权限运行时 Path 抛 AccessDenied 导致误判未运行
+    const ps = `$rp = Get-Process -Name 'reaper' -ErrorAction SilentlyContinue | Select-Object -First 1; ` +
+      `$pp = Get-Process -Name 'ProTools' -ErrorAction SilentlyContinue | Select-Object -First 1; ` +
+      `$re = ''; if ($rp) { try { $re = [string]$rp.Path } catch {} }; ` +
+      `$pe = ''; if ($pp) { try { $pe = [string]$pp.Path } catch {} }; ` +
+      `@{ reaperRun = [bool]$rp; reaper = $re; ptRun = [bool]$pp; protools = $pe } | ConvertTo-Json -Compress`;
+    const r = await runPsEncoded(ps, 4000);
+    let info = { reaperRun: false, reaper: '', ptRun: false, protools: '' };
+    if (r.ok && r.stdout) {
+      try { info = JSON.parse(r.stdout); } catch { /* ignore */ }
+    }
+    return {
+      ok: true,
+      reaperRunning: !!(info.reaperRun || info.reaper),
+      reaperExe: info.reaper || '',
+      proToolsRunning: !!(info.ptRun || info.protools || ptslAlive),
+      proToolsExe: info.protools || '',
+      proToolsPtsl: ptslAlive
+    };
+  }
+  if (process.platform === 'darwin') {
+    const { execFile } = require('node:child_process');
+    const out = await new Promise((resolve) => {
+      execFile('ps', ['-axo', 'comm'], { timeout: 3000 }, (_e, stdout) => resolve(String(stdout || '')));
+    });
+    return {
+      ok: true,
+      reaperRunning: /\bREAPER\b/i.test(out),
+      reaperExe: fs.existsSync('/Applications/REAPER.app') ? '/Applications/REAPER.app' : '',
+      proToolsRunning: /Pro Tools/i.test(out) || ptslAlive,
+      proToolsExe: fs.existsSync('/Applications/Pro Tools.app') ? '/Applications/Pro Tools.app' : '',
+      proToolsPtsl: ptslAlive
+    };
+  }
+  return { ok: true, reaperRunning: false, reaperExe: '', proToolsRunning: ptslAlive, proToolsExe: '', proToolsPtsl: ptslAlive };
+}
+
+// ---------- 3.5.0 纯 Node HTTP/2 gRPC 客户端：Avid Pro Tools PTSL (端口 31416，零 npm 依赖) ----------
+function pbEncodeVarint(n) {
+  let v = Number(n) >>> 0;
+  const bytes = [];
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  bytes.push(v);
+  return Buffer.from(bytes);
+}
+function pbFieldVarint(fieldNum, val) {
+  if (!val) return Buffer.alloc(0);
+  return Buffer.concat([pbEncodeVarint((fieldNum << 3) | 0), pbEncodeVarint(val)]);
+}
+function pbFieldBytes(fieldNum, buf) {
+  if (!buf || !buf.length) return Buffer.alloc(0);
+  return Buffer.concat([pbEncodeVarint((fieldNum << 3) | 2), pbEncodeVarint(buf.length), buf]);
+}
+function pbFieldString(fieldNum, str) {
+  if (!str) return Buffer.alloc(0);
+  return pbFieldBytes(fieldNum, Buffer.from(String(str), 'utf8'));
+}
+function pbDecodeFields(buf) {
+  const out = {};
+  let i = 0;
+  const readVarint = () => {
+    let res = 0; let shift = 0;
+    while (i < buf.length) {
+      const b = buf[i++];
+      res += (b & 0x7f) * Math.pow(2, shift);
+      if ((b & 0x80) === 0) break;
+      shift += 7;
+    }
+    return res;
+  };
+  while (i < buf.length) {
+    const tag = readVarint();
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (wire === 0) {
+      out[field] = readVarint();
+    } else if (wire === 2) {
+      const len = readVarint();
+      out[field] = buf.subarray(i, i + len);
+      i += len;
+    } else if (wire === 5) {
+      i += 4;
+    } else if (wire === 1) {
+      i += 8;
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+let ptslSessionId = '';
+let ptslProtoVer = { major: 2025, minor: 6 };
+
+function ptslGrpcCall(commandId, bodyObj, { sessionId = '', version = ptslProtoVer, timeoutMs = 4500 } = {}) {
+  const http2 = require('node:http2');
+  return new Promise((resolve) => {
+    let settled = false;
+    let client = null;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { if (client) client.close(); } catch { /* ignore */ }
+      resolve(res);
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: 'PTSL 响应超时' }), timeoutMs);
+
+    try {
+      const headerBuf = Buffer.concat([
+        pbFieldString(1, `sb_${Date.now()}`),
+        pbFieldVarint(2, commandId),
+        pbFieldVarint(3, version.major),
+        pbFieldString(4, sessionId || ''),
+        pbFieldVarint(5, version.minor || 0)
+      ]);
+      const bodyStr = bodyObj ? JSON.stringify(bodyObj) : '';
+      const reqMsg = Buffer.concat([
+        pbFieldBytes(1, headerBuf),
+        pbFieldString(2, bodyStr)
+      ]);
+      const frame = Buffer.alloc(5 + reqMsg.length);
+      frame[0] = 0;
+      frame.writeUInt32BE(reqMsg.length, 1);
+      reqMsg.copy(frame, 5);
+
+      client = http2.connect('http://127.0.0.1:31416');
+      client.on('error', (err) => finish({ ok: false, error: String(err && err.message || err) }));
+
+      const req = client.request({
+        ':method': 'POST',
+        ':path': '/ptsl.PTSL/SendGrpcRequest',
+        'content-type': 'application/grpc',
+        'te': 'trailers'
+      });
+      const chunks = [];
+      let grpcStatus = '0';
+      let grpcMsg = '';
+      req.on('response', (hdrs) => {
+        if (hdrs && hdrs['grpc-status'] != null) grpcStatus = String(hdrs['grpc-status']);
+        if (hdrs && hdrs['grpc-message']) grpcMsg = decodeURIComponent(String(hdrs['grpc-message']));
+      });
+      req.on('trailers', (tr) => {
+        if (tr && tr['grpc-status'] != null) grpcStatus = String(tr['grpc-status']);
+        if (tr && tr['grpc-message']) grpcMsg = decodeURIComponent(String(tr['grpc-message']));
+      });
+      req.on('data', (c) => chunks.push(c));
+      req.on('error', (err) => finish({ ok: false, error: String(err && err.message || err) }));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        if (raw.length < 5) {
+          return finish({ ok: false, error: grpcMsg || `gRPC status ${grpcStatus}` });
+        }
+        const msgLen = raw.readUInt32BE(1);
+        const msgBuf = raw.subarray(5, 5 + msgLen);
+        const top = pbDecodeFields(msgBuf);
+        const respHeader = Buffer.isBuffer(top[1]) ? pbDecodeFields(top[1]) : {};
+        const bodyJsonStr = Buffer.isBuffer(top[2]) ? top[2].toString('utf8') : '';
+        const errJsonStr = Buffer.isBuffer(top[3]) ? top[3].toString('utf8') : '';
+        let body = null;
+        let errObj = null;
+        try { if (bodyJsonStr) body = JSON.parse(bodyJsonStr); } catch { /* ignore */ }
+        try { if (errJsonStr) errObj = JSON.parse(errJsonStr); } catch { /* ignore */ }
+        const statusNum = Number(respHeader[3]) || 0; // 3 = TStatus_Completed, 4 = TStatus_Failed
+        const hasErr = (grpcStatus !== '0') || statusNum === 4 || !!(errObj && Array.isArray(errObj.errors) && errObj.errors.length);
+        if (hasErr) {
+          const msg = (errObj && errObj.errors && errObj.errors[0] && errObj.errors[0].command_error_message)
+            || errJsonStr || grpcMsg || `PTSL status ${statusNum}`;
+          return finish({ ok: false, error: msg, errObj, body });
+        }
+        finish({ ok: true, body, status: statusNum });
+      });
+      req.end(frame);
+    } catch (err) {
+      finish({ ok: false, error: String(err && err.message || err) });
+    }
+  });
+}
+
+async function ptslEnsureSession() {
+  if (ptslSessionId) return { ok: true, sessionId: ptslSessionId };
+  const tryVersions = [
+    { major: 2025, minor: 6 },
+    { major: 2024, minor: 10 },
+    { major: 4, minor: 0 },
+    { major: 1, minor: 0 }
+  ];
+  let lastErr = '';
+  for (const ver of tryVersions) {
+    const r = await ptslGrpcCall(70, {
+      company_name: 'SoundBin',
+      application_name: 'SoundBin'
+    }, { version: ver, timeoutMs: 2500 });
+    if (r.ok && r.body && r.body.session_id) {
+      ptslSessionId = r.body.session_id;
+      ptslProtoVer = ver;
+      return { ok: true, sessionId: ptslSessionId };
+    }
+    lastErr = r.error || lastErr;
+    if (/refused|ECONNREFUSED|timeout/i.test(lastErr)) break;
+  }
+  return { ok: false, error: lastErr || 'PTSL RegisterConnection 失败' };
+}
+
+async function ptslImportAudio(files) {
+  const reg = await ptslEnsureSession();
+  if (!reg.ok) return reg;
+
+  // 先确认 Pro Tools 是否已打开工程（CId 43 = GetSessionPath）
+  const sp = await ptslGrpcCall(43, {}, { sessionId: ptslSessionId, version: ptslProtoVer, timeoutMs: 2500 });
+  const openSessionPath = (sp && sp.ok && sp.body && sp.body.session_path && sp.body.session_path.path) || '';
+  if (sp && !sp.ok && /no.*session|not.*open/i.test(String(sp.error || ''))) {
+    return { ok: false, error: 'Pro Tools 当前未打开工程，请先打开工程再直导' };
+  }
+
+  const tryPayloads = [
+    {
+      session_path: openSessionPath || '',
+      import_type: 'Audio',
+      audio_data: {
+        file_list: files,
+        audio_operations: 'CopyAudio',
+        destination: 'NewTrack',
+        location: 'Selection'
+      }
+    },
+    {
+      session_path: openSessionPath || '',
+      import_type: 'Audio',
+      audio_data: {
+        file_list: files,
+        audio_operations: 'CopyAudio',
+        destination: 'ClipList',
+        location: 'SessionStart'
+      }
+    }
+  ];
+
+  let lastErr = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    for (const payload of tryPayloads) {
+      const r = await ptslGrpcCall(2, payload, { sessionId: ptslSessionId, version: ptslProtoVer, timeoutMs: 8000 });
+      if (r.ok) return { ok: true, mode: payload.audio_data.destination };
+      lastErr = r.error || lastErr;
+      if (/RegisterConnection|session_id|SessionId/i.test(lastErr)) {
+        ptslSessionId = '';
+        const re = await ptslEnsureSession();
+        if (!re.ok) return re;
+        break;
+      }
+    }
+  }
+  return { ok: false, error: lastErr || 'PTSL 导入失败' };
+}
+
+ipcMain.handle('daw:status', () => detectRunningDaws());
+
+ipcMain.handle('daw:copy-files', async (_e, payload) => {
+  return await copyFilesToOsClipboard(payload && payload.files);
+});
+
+ipcMain.handle('daw:reaper-spot', async (_e, payload) => {
+  const valid = (Array.isArray(payload?.files) ? payload.files : [])
+    .filter((p) => typeof p === 'string' && p && fs.existsSync(p));
+  if (!valid.length) return { ok: false, error: '没有可发送的音频文件' };
+
+  const st = await detectRunningDaws();
+  const { spawn } = require('node:child_process');
+
+  if (process.platform === 'win32') {
+    const candidates = [
+      st.reaperExe,
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'REAPER (x64)', 'reaper.exe'),
+      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'REAPER', 'reaper.exe')
+    ].filter(Boolean);
+    const exe = candidates.find((p) => fs.existsSync(p));
+    if (!exe) {
+      await copyFilesToOsClipboard(valid);
+      return { ok: false, fallbackClipboard: true, error: '未检测到本机 REAPER（已将烘焙文件复制到系统剪贴板，可在 DAW 中粘贴）' };
+    }
+    try {
+      const child = spawn(exe, valid, { detached: true, stdio: 'ignore', windowsHide: true });
+      child.unref();
+      return { ok: true, count: valid.length, daw: 'REAPER', running: st.reaperRunning };
+    } catch (err) {
+      await copyFilesToOsClipboard(valid);
+      return { ok: false, fallbackClipboard: true, error: String(err) };
+    }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const child = spawn('open', ['-a', 'REAPER', ...valid], { detached: true, stdio: 'ignore' });
+      child.unref();
+      return { ok: true, count: valid.length, daw: 'REAPER', running: st.reaperRunning };
+    } catch (err) {
+      await copyFilesToOsClipboard(valid);
+      return { ok: false, fallbackClipboard: true, error: String(err) };
+    }
+  }
+  await copyFilesToOsClipboard(valid);
+  return { ok: false, fallbackClipboard: true, error: '已复制到剪贴板' };
+});
+
+ipcMain.handle('daw:pt-spot', async (_e, payload) => {
+  const valid = (Array.isArray(payload?.files) ? payload.files : [])
+    .filter((p) => typeof p === 'string' && p && fs.existsSync(p));
+  if (!valid.length) return { ok: false, error: '没有可发送的音频文件' };
+
+  const st = await detectRunningDaws();
+  let ptslImported = false;
+  let ptslDest = '';
+  let ptslError = '';
+
+  if (st.proToolsPtsl) {
+    const imp = await ptslImportAudio(valid);
+    if (imp && imp.ok) {
+      ptslImported = true;
+      ptslDest = imp.mode || 'NewTrack';
+    } else {
+      ptslError = (imp && imp.error) || '';
+    }
+  }
+
+  // 仅在 PTSL 未直导成功时同步写入剪贴板兜底；直导成功时不强切窗口焦点，方便在 SoundBin 连续挑素材直导
+  const clip = ptslImported ? { ok: true } : await copyFilesToOsClipboard(valid);
+
+  return {
+    ok: ptslImported || !!clip.ok,
+    ptslImported,
+    ptslDest,
+    ptslError,
+    count: valid.length,
+    daw: 'Pro Tools',
+    running: st.proToolsRunning,
+    ptslAlive: st.proToolsPtsl,
+    error: (!ptslImported && !clip.ok) ? (clip.error || ptslError || '发送 Pro Tools 失败') : ''
+  };
 });

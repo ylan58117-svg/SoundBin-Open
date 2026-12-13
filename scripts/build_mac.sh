@@ -33,6 +33,31 @@ cp "$ROOT_DIR/package.json" "$ROOT_DIR/LICENSE" "$ROOT_DIR/README.md" "$RES_APP/
 cp -R "$ROOT_DIR/src" "$RES_APP/src"
 rm -rf "$APP_BUNDLE/Contents/Resources/default_app.asar"
 
+# Optional bundled standalone Python + pedalboard for zero-setup macOS VST3/AU rendering
+PY_DEST="$APP_BUNDLE/Contents/Resources/py"
+mkdir -p "$PY_DEST"
+cp "$ROOT_DIR/src/vst/vst_render.py" "$PY_DEST/vst_render.py"
+if [ -d "$ROOT_DIR/pyrt-mac-${ARCH}" ]; then
+  echo "==> Copying local macOS Python runtime (pyrt-mac-${ARCH})..."
+  cp -R "$ROOT_DIR/pyrt-mac-${ARCH}/." "$PY_DEST/"
+elif [ "${BUNDLE_PYRT:-1}" = "1" ]; then
+  PY_TAG="20250317"
+  PY_ARCH="$( [ "$ARCH" = "arm64" ] && echo "aarch64" || echo "x86_64" )"
+  PY_TAR="/tmp/cpython-3.12.9+${PY_TAG}-${PY_ARCH}-apple-darwin-install_only_stripped.tar.gz"
+  PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PY_TAG}/cpython-3.12.9%2B${PY_TAG}-${PY_ARCH}-apple-darwin-install_only_stripped.tar.gz"
+  echo "==> Bundling relocatable Python 3.12 + pedalboard for macOS (${ARCH})..."
+  if [ ! -f "$PY_TAR" ]; then
+    curl -fL "$PY_URL" -o "$PY_TAR" || echo "WARN: Failed to download standalone Python; macOS build will fall back to system python3"
+  fi
+  if [ -f "$PY_TAR" ]; then
+    tar -xzf "$PY_TAR" -C "$PY_DEST" --strip-components=1
+    if [ "$(uname -m)" = "$ARCH" ] || [ "$ARCH" = "x64" ]; then
+      "$PY_DEST/bin/python3" -m pip install --no-cache-dir --quiet pedalboard || echo "WARN: pedalboard install skipped for cross-arch ${ARCH}"
+    fi
+    rm -rf "$PY_DEST/lib/python3.12/test" "$PY_DEST/share" "$PY_DEST/include"
+  fi
+fi
+
 # Rename executable & patch Info.plist
 mv "$APP_BUNDLE/Contents/MacOS/Electron" "$APP_BUNDLE/Contents/MacOS/SoundBin"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName SoundBin" "$APP_BUNDLE/Contents/Info.plist"

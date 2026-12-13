@@ -76,5 +76,21 @@ export const EN_HTML_E = {
   '展开 / 收起组合式技术参数筛选条': 'Toggle structured technical filter bar',
   '自定义列表显示列（也可右键表头）': 'Customize visible columns (or right-click header)',
   '最小s': 'Min s',
-  '最大s': 'Max s'
+  '最大s': 'Max s',
+  '5 段交互参量均衡 (5-Band EQ)': '5-Band Parametric EQ',
+  '实时频谱 · 拖拽节点': 'Live Spectrum · Drag Nodes',
+  '1 低切': '1 HPF',
+  '2 低中频': '2 Low-Mid',
+  '2 增减': '2 Gain',
+  '3 中频': '3 Mid',
+  '3 增减': '3 Gain',
+  '4 高中频': '4 High-Mid',
+  '4 增减': '4 Gain',
+  '5 高切': '5 LPF',
+  '衰减': 'Decay',
+  '阻尼': 'Damp',
+  '原厂界面…': 'Native GUI…',
+  'VST3 / AU 插件…': 'VST3 / AU Plugins…',
+  '显示全部 ✕': 'Show All ✕',
+  '同专辑筛选': 'Same Album Filter'
 };

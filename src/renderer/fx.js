@@ -17,9 +17,15 @@ export const FX_DEFAULTS = {
   enabled: false,
   hp: 20,            // Hz，低切（XY 面板的高通模式能一路推到 18 kHz）
   lp: 18000,         // Hz，高切
-  bellFreq: 900,     // Hz，中频中心
+  lowMidFreq: 250,   // Hz，3.5.0 5段均衡第2段：低中频
+  lowMidGain: 0,     // dB，-18..+18
+  lowMidQ: 1.0,
+  bellFreq: 900,     // Hz，中频中心（第3段）
   bellGain: 0,       // dB，-18..+18
   bellQ: 0.9,
+  highMidFreq: 3600, // Hz，3.5.0 5段均衡第4段：高中频
+  highMidGain: 0,    // dB，-18..+18
+  highMidQ: 1.0,
   compOn: false,
   compThreshold: -24, // dB
   compRatio: 4,
@@ -61,9 +67,15 @@ export function clampFx(p) {
     enabled: !!src.enabled,
     hp: num(src.hp, FX_DEFAULTS.hp, 20, 18000),
     lp: num(src.lp, FX_DEFAULTS.lp, 120, 20000),
+    lowMidFreq: num(src.lowMidFreq, FX_DEFAULTS.lowMidFreq, 60, 1200),
+    lowMidGain: num(src.lowMidGain, FX_DEFAULTS.lowMidGain, -18, 18),
+    lowMidQ: num(src.lowMidQ, FX_DEFAULTS.lowMidQ, 0.25, 8),
     bellFreq: num(src.bellFreq, FX_DEFAULTS.bellFreq, 120, 9000),
     bellGain: num(src.bellGain, FX_DEFAULTS.bellGain, -18, 18),
     bellQ: num(src.bellQ, FX_DEFAULTS.bellQ, 0.2, 8),
+    highMidFreq: num(src.highMidFreq, FX_DEFAULTS.highMidFreq, 800, 14000),
+    highMidGain: num(src.highMidGain, FX_DEFAULTS.highMidGain, -18, 18),
+    highMidQ: num(src.highMidQ, FX_DEFAULTS.highMidQ, 0.25, 8),
     compOn: !!src.compOn,
     compThreshold: num(src.compThreshold, FX_DEFAULTS.compThreshold, -60, 0),
     compRatio: num(src.compRatio, FX_DEFAULTS.compRatio, 1, 20),
@@ -165,16 +177,28 @@ export function createFxChain(ctx, params) {
   hp.frequency.value = p0.hp;
   hp.Q.value = 0.707;
 
-  const lp = ctx.createBiquadFilter();
-  lp.type = 'lowpass';
-  lp.frequency.value = p0.lp;
-  lp.Q.value = 0.707;
+  const lowMid = ctx.createBiquadFilter();
+  lowMid.type = 'peaking';
+  lowMid.frequency.value = p0.lowMidFreq;
+  lowMid.gain.value = p0.lowMidGain;
+  lowMid.Q.value = p0.lowMidQ;
 
   const bell = ctx.createBiquadFilter();
   bell.type = 'peaking';
   bell.frequency.value = p0.bellFreq;
   bell.gain.value = p0.bellGain;
   bell.Q.value = p0.bellQ;
+
+  const highMid = ctx.createBiquadFilter();
+  highMid.type = 'peaking';
+  highMid.frequency.value = p0.highMidFreq;
+  highMid.gain.value = p0.highMidGain;
+  highMid.Q.value = p0.highMidQ;
+
+  const lp = ctx.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.value = p0.lp;
+  lp.Q.value = 0.707;
 
   const comp = ctx.createDynamicsCompressor();
   comp.threshold.value = p0.compThreshold;
@@ -211,11 +235,13 @@ export function createFxChain(ctx, params) {
   const delayWet = ctx.createGain();
   delayWet.gain.value = p0.delayOn ? p0.delayMix : 0;
 
-  // 串联主链
+  // 串联主链（5 段均衡 → 压缩）
   input.connect(hp);
-  hp.connect(lp);
-  lp.connect(bell);
-  bell.connect(comp);
+  hp.connect(lowMid);
+  lowMid.connect(bell);
+  bell.connect(highMid);
+  highMid.connect(lp);
+  lp.connect(comp);
 
   // 质感：干湿并联后再汇合
   comp.connect(driveDry);
@@ -370,9 +396,16 @@ export function createFxChain(ctx, params) {
   function update(params) {
     const p = clampFx(params);
     ramp(hp.frequency, p.hp);
-    ramp(lp.frequency, p.lp);
+    ramp(lowMid.frequency, p.lowMidFreq);
+    ramp(lowMid.gain, p.lowMidGain);
+    ramp(lowMid.Q, p.lowMidQ);
     ramp(bell.frequency, p.bellFreq);
     ramp(bell.gain, p.bellGain);
+    ramp(bell.Q, p.bellQ);
+    ramp(highMid.frequency, p.highMidFreq);
+    ramp(highMid.gain, p.highMidGain);
+    ramp(highMid.Q, p.highMidQ);
+    ramp(lp.frequency, p.lp);
 
     // 压缩器关掉的时候把阈值推到顶、比例 1:1，等于直通
     if (p.compOn) {
@@ -461,8 +494,62 @@ export function createFxChain(ctx, params) {
   return {
     input, output, update, dispose, flushImpulse,
     impulseInfo: () => ({ seconds: builtRevTime, damp: builtDamp, pending: !!impulseTimer }),
-    nodes: { hp, lp, bell, comp, driveDry, drivePre, driveShaper, driveWet, driveOut, dry, wet, conv, delay, delayTone, delayFb, delayWet }
+    nodes: { hp, lowMid, bell, highMid, lp, comp, driveDry, drivePre, driveShaper, driveWet, driveOut, dry, wet, conv, delay, delayTone, delayFb, delayWet }
   };
+}
+
+/** 3.5.0 纯数学 RBJ Biquad 5 段 EQ 总幅频响应（dB），无音频播放也能精确绘制曲线。 */
+export function evalEqResponseDb(params, freqs, sampleRate = 48000) {
+  const p = clampFx(params);
+  const sr = Math.max(8000, Number(sampleRate) || 48000);
+  const out = new Float32Array(freqs.length);
+  const coeffs = [];
+
+  const addFilter = (type, f0, Q, gainDb = 0) => {
+    const fc = Math.max(10, Math.min(sr * 0.49, Number(f0) || 1000));
+    const w0 = (2 * Math.PI * fc) / sr;
+    const cosw = Math.cos(w0);
+    const sinw = Math.sin(w0);
+    const alpha = sinw / (2 * Math.max(0.1, Q));
+    let b0, b1, b2, a0, a1, a2;
+    if (type === 'highpass') {
+      b0 = (1 + cosw) / 2; b1 = -(1 + cosw); b2 = (1 + cosw) / 2;
+      a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+    } else if (type === 'lowpass') {
+      b0 = (1 - cosw) / 2; b1 = 1 - cosw; b2 = (1 - cosw) / 2;
+      a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+    } else {
+      if (Math.abs(gainDb) < 0.01) return;
+      const A = Math.pow(10, gainDb / 40);
+      b0 = 1 + alpha * A; b1 = -2 * cosw; b2 = 1 - alpha * A;
+      a0 = 1 + alpha / A; a1 = -2 * cosw; a2 = 1 - alpha / A;
+    }
+    coeffs.push([b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0]);
+  };
+
+  if (p.hp > 20.5) addFilter('highpass', p.hp, 0.707);
+  addFilter('peaking', p.lowMidFreq, p.lowMidQ, p.lowMidGain);
+  addFilter('peaking', p.bellFreq, p.bellQ, p.bellGain);
+  addFilter('peaking', p.highMidFreq, p.highMidQ, p.highMidGain);
+  if (p.lp < 19950) addFilter('lowpass', p.lp, 0.707);
+
+  for (let i = 0; i < freqs.length; i++) {
+    const w = (2 * Math.PI * Math.min(sr * 0.49, freqs[i])) / sr;
+    const c1 = Math.cos(w), s1 = Math.sin(w);
+    const c2 = Math.cos(2 * w), s2 = Math.sin(2 * w);
+    let magSq = 1;
+    for (let k = 0; k < coeffs.length; k++) {
+      const [b0, b1, b2, a1, a2] = coeffs[k];
+      const numRe = b0 + b1 * c1 + b2 * c2;
+      const numIm = -b1 * s1 - b2 * s2;
+      const denRe = 1 + a1 * c1 + a2 * c2;
+      const denIm = -a1 * s1 - a2 * s2;
+      const den = denRe * denRe + denIm * denIm;
+      if (den > 1e-18) magSq *= (numRe * numRe + numIm * numIm) / den;
+    }
+    out[i] = magSq > 1e-9 ? 10 * Math.log10(magSq) : -48;
+  }
+  return out;
 }
 
 /**

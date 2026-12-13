@@ -160,6 +160,36 @@ function createLibraryDb(getUserDataDir) {
       CREATE INDEX IF NOT EXISTS idx_items_miss_added ON items(missing, added_at DESC);
       CREATE INDEX IF NOT EXISTS idx_items_miss_ext ON items(missing, ext);
     `);
+    // 3.5.0 一次性回填历史库中缺失的 ucs_cat / ucs_cat_id 索引列
+    try {
+      const doneRow = db.prepare("SELECT value FROM kv WHERE key = 'ucs_backfill_v350'").get();
+      if (!doneRow) {
+        const emptyRows = db.prepare("SELECT id, payload_json FROM items WHERE (ucs_cat = '' OR ucs_cat IS NULL) AND payload_json LIKE '%\"ucs%'").all();
+        if (emptyRows.length) {
+          const upd = db.prepare('UPDATE items SET ucs_cat_id = ?, ucs_cat = ? WHERE id = ?');
+          db.exec('BEGIN');
+          try {
+            for (const r of emptyRows) {
+              try {
+                const it = JSON.parse(r.payload_json);
+                const cid = String(it.ucsCatId || (it.ucs && it.ucs.catId) || '');
+                const cats = [];
+                const addC = (v) => { const s = String(v || '').trim().toUpperCase(); if (s && !cats.includes(s)) cats.push(s); };
+                if (it.ucs) { addC(it.ucs.category); addC(it.ucs.catShort); }
+                if (Array.isArray(it.ucsTags)) for (const x of it.ucsTags) addC(x);
+                if (Array.isArray(it.ucsCats)) for (const x of it.ucsCats) addC(x);
+                const catStr = cats.join('|');
+                if (cid || catStr) upd.run(cid, catStr, r.id);
+              } catch { /* ignore */ }
+            }
+            db.exec('COMMIT');
+          } catch {
+            try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+          }
+        }
+        db.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES ('ucs_backfill_v350', '1')").run();
+      }
+    } catch { /* ignore */ }
     return db;
   }
 
@@ -173,7 +203,12 @@ function createLibraryDb(getUserDataDir) {
     const tagsText = extractTagsText(it);
     const jsonStr = typeof rawJson === 'string' ? rawJson : JSON.stringify(it);
     const ucsCatId = String(it.ucsCatId || (it.ucs && it.ucs.catId) || '');
-    const ucsCat = String((it.ucs && (it.ucs.category || it.ucs.catShort)) || (Array.isArray(it.ucsCats) && it.ucsCats[0]) || '').toUpperCase();
+    const ucsList = [];
+    const pushUcs = (v) => { const s = String(v || '').trim().toUpperCase(); if (s && !ucsList.includes(s)) ucsList.push(s); };
+    if (it.ucs) { pushUcs(it.ucs.category); pushUcs(it.ucs.catShort); }
+    if (Array.isArray(it.ucsTags)) for (const t of it.ucsTags) pushUcs(t);
+    if (Array.isArray(it.ucsCats)) for (const t of it.ucsCats) pushUcs(t);
+    const ucsCat = ucsList.join('|');
     const colStr = Array.isArray(it.collections) && it.collections.length ? ('|' + it.collections.join('|') + '|') : '';
     return {
       p, name, dir, ext,
@@ -471,7 +506,7 @@ function createLibraryDb(getUserDataDir) {
     else if (dp === '60-') where.push('(i.duration > 60)');
     else if (dp === 'custom') {
       if (Number.isFinite(Number(adv.durMin)) && adv.durMin !== '') { where.push('i.duration >= ?'); params.push(Number(adv.durMin)); }
-      if (Number.isFinite(Number(adv.durMax)) && adv.durMax !== '') { where.push('i.duration <= ?'); params.push(Number(adv.durMax)); }
+      if (Number.isFinite(Number(adv.durMax)) && adv.durMax !== '') { where.push('(i.duration > 0 AND i.duration <= ?)'); params.push(Number(adv.durMax)); }
     }
     if (adv.channels === '1') where.push('i.ch = 1');
     else if (adv.channels === '2') where.push('i.ch = 2');
@@ -480,16 +515,21 @@ function createLibraryDb(getUserDataDir) {
     else if (adv.sampleRate === '48000') where.push('i.sr = 48000');
     else if (adv.sampleRate === '96000+') where.push('i.sr >= 96000');
     if (adv.bitDepth === '16' || adv.bitDepth === '24' || adv.bitDepth === '32') { where.push('i.bits = ?'); params.push(Number(adv.bitDepth)); }
-    if (adv.format) { where.push('UPPER(i.ext) = ?'); params.push(String(adv.format).toUpperCase()); }
+    if (adv.format) {
+      const fmtUp = String(adv.format).toUpperCase();
+      const fmtLo = fmtUp.toLowerCase().replace(/"/g, '');
+      where.push('(UPPER(i.ext) = ? OR LOWER(i.payload_json) LIKE ?)');
+      params.push(fmtUp, `%"container":"${fmtLo}"%`);
+    }
     if (adv.rating === '5') where.push('i.rating = 5');
     else if (adv.rating === '4+') where.push('i.rating >= 4');
     else if (adv.rating === '3+') where.push('i.rating >= 3');
     else if (adv.rating === '1+') where.push('i.rating >= 1');
     else if (adv.rating === '0') where.push('i.rating = 0');
     if (adv.ucsCat) {
-      const u = String(adv.ucsCat).toUpperCase();
-      where.push('(UPPER(i.ucs_cat) = ? OR UPPER(i.ucs_cat_id) LIKE ? OR UPPER(i.name) LIKE ?)');
-      params.push(u, `${u}%`, `%${u}%`);
+      const u = String(adv.ucsCat).trim().toUpperCase();
+      where.push("((UPPER(i.ucs_cat) = ? OR ('|' || UPPER(i.ucs_cat) || '|') LIKE ? OR UPPER(i.ucs_cat_id) LIKE ?) OR ((i.ucs_cat = '' OR i.ucs_cat IS NULL) AND (i.ucs_cat_id = '' OR i.ucs_cat_id IS NULL) AND (UPPER(i.name) LIKE ? OR UPPER(i.name) LIKE ? OR UPPER(i.name) LIKE ?)))");
+      params.push(u, `%|${u}|%`, `${u}%`, `${u}%`, `%_${u}%`, `% ${u}%`);
     }
   }
 
@@ -565,8 +605,18 @@ function createLibraryDb(getUserDataDir) {
 
     const search = String(opts.search || '').trim();
     const terms = search ? search.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8) : [];
+    const advObj = opts.advFilter || null;
+    const hasAdvFilter = !!(advObj && (
+      (advObj.durPreset && advObj.durPreset !== 'custom') ||
+      (advObj.durPreset === 'custom' && (advObj.durMin !== '' || advObj.durMax !== '')) ||
+      advObj.channels || advObj.sampleRate || advObj.bitDepth || advObj.format || advObj.rating || advObj.ucsCat
+    ));
+    const hasPlanQuery = !!(opts.searchPlan && (
+      (Array.isArray(opts.searchPlan.groups) && opts.searchPlan.groups.length > 0) ||
+      (Array.isArray(opts.searchPlan.excludes) && opts.searchPlan.excludes.length > 0)
+    ));
     const filter = opts.filter || { type: 'all' };
-    const skipSide = terms.length > 0 && opts.searchGlobal !== false && filter.type !== 'missing';
+    const skipSide = (terms.length > 0 || hasPlanQuery || hasAdvFilter) && opts.searchGlobal !== false && filter.type !== 'missing';
 
     if (!skipSide) {
       if (filter.type === 'missing') {
@@ -589,21 +639,36 @@ function createLibraryDb(getUserDataDir) {
           params.push(...catIds);
         }
         if (sub.length) where.push('(' + sub.join(' OR ') + ')');
+        else return { total: 0, rows: [], offset: off, limit: lim };
       } else if (filter.type === 'collection') {
         const colIds = Array.isArray(opts.colIds) ? opts.colIds.filter(Boolean) : [];
         if (colIds.length) {
           where.push('(' + colIds.map(() => 'i.collections_json LIKE ?').join(' OR ') + ')');
           for (const id of colIds) params.push(`%|${id}|%`);
+        } else {
+          return { total: 0, rows: [], offset: off, limit: lim };
         }
       } else if (filter.type === 'format' && filter.value) {
-        where.push('UPPER(i.ext) = ?');
-        params.push(String(filter.value).toUpperCase());
+        const fv = String(filter.value).toUpperCase();
+        where.push('(UPPER(i.ext) = ? OR LOWER(i.payload_json) LIKE ?)');
+        params.push(fv, `%"container":"${fv.toLowerCase().replace(/"/g, '')}"%`);
+      } else if (filter.type === 'album') {
+        const alb = String(filter.album || '').trim();
+        const fDir = String(filter.dir || '').trim();
+        if (alb) {
+          const low = alb.toLowerCase().replace(/"/g, '');
+          where.push('LOWER(i.payload_json) LIKE ?');
+          params.push(`%"album":"%${low}%"%`);
+        } else if (fDir) {
+          where.push('LOWER(i.dir) = LOWER(?)');
+          params.push(fDir);
+        }
       }
     }
 
-    const plan = opts.searchPlan && Array.isArray(opts.searchPlan.groups) && opts.searchPlan.groups.length ? opts.searchPlan : null;
+    const plan = hasPlanQuery ? opts.searchPlan : null;
     if (plan) {
-      const parsedGroups = plan.groups.slice(0, 8).map((g) => {
+      const parsedGroups = (Array.isArray(plan.groups) ? plan.groups : []).slice(0, 8).map((g) => {
         const alts = Array.isArray(g.alts) && g.alts.length ? g.alts.slice(0, 16) : [g.raw];
         return splitSearchAlts(alts, !!g.exact);
       }).filter((g) => g.fts.length || g.likes.length);
@@ -677,7 +742,14 @@ function createLibraryDb(getUserDataDir) {
 
     let idRows;
     try {
-      idRows = d.prepare(`SELECT i.id ${fromSql} ${whereSql} ORDER BY ${orderSql}`).all(...params);
+      if (aiPaths) {
+        idRows = d.prepare(`SELECT i.id, i.path ${fromSql} ${whereSql}`).all(...params);
+        const rankMap = new Map();
+        for (let i = 0; i < aiPaths.length; i++) rankMap.set(aiPaths[i], i);
+        idRows.sort((a, b) => (rankMap.get(a.path) ?? 999999) - (rankMap.get(b.path) ?? 999999));
+      } else {
+        idRows = d.prepare(`SELECT i.id ${fromSql} ${whereSql} ORDER BY ${orderSql}`).all(...params);
+      }
     } catch {
       return { total: 0, offset: off, limit: lim, rows: [] };
     }
