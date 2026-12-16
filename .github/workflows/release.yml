@@ -109,6 +109,8 @@ jobs:
           New-Item -ItemType Directory -Path "$patchStage\src" -Force | Out-Null
           Copy-Item package.json "$patchStage\package.json" -Force
           robocopy "src" "$patchStage\src" /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+          $global:LASTEXITCODE = 0
           Compress-Archive -Path "$patchStage\*" -DestinationPath "dist\SoundBin-$appVer-AppPatch.zip" -Force
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
