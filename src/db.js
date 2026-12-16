@@ -140,6 +140,19 @@ function createLibraryDb(getUserDataDir) {
         updated_at INTEGER DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_spectral_ver ON spectral_features(algo_ver);
+
+      CREATE TABLE IF NOT EXISTS art_index (
+        path TEXT PRIMARY KEY,
+        ok INTEGER NOT NULL DEFAULT 0,
+        key TEXT DEFAULT '',
+        ext TEXT DEFAULT '',
+        mime TEXT DEFAULT '',
+        bytes INTEGER DEFAULT 0,
+        source TEXT DEFAULT '',
+        from_path TEXT DEFAULT '',
+        rel TEXT DEFAULT '',
+        updated_at INTEGER DEFAULT 0
+      );
     `);
     // 2.9.0 幂等迁移：补充多 TB 分页引擎所需的索引列（零损耗兼容旧 library.db）
     const cols = new Set(db.prepare('PRAGMA table_info(items)').all().map((c) => c.name));
@@ -148,6 +161,7 @@ function createLibraryDb(getUserDataDir) {
     if (!cols.has('ucs_cat')) db.exec("ALTER TABLE items ADD COLUMN ucs_cat TEXT DEFAULT '';");
     if (!cols.has('added_at')) db.exec('ALTER TABLE items ADD COLUMN added_at INTEGER DEFAULT 0;');
     if (!cols.has('collections_json')) db.exec("ALTER TABLE items ADD COLUMN collections_json TEXT DEFAULT '';");
+    if (!cols.has('audio_sig')) db.exec("ALTER TABLE items ADD COLUMN audio_sig TEXT DEFAULT '';");
     db.exec(`
       CREATE INDEX IF NOT EXISTS idx_items_missing ON items(missing);
       CREATE INDEX IF NOT EXISTS idx_items_rating ON items(rating);
@@ -159,10 +173,11 @@ function createLibraryDb(getUserDataDir) {
       CREATE INDEX IF NOT EXISTS idx_items_cat_added ON items(category_id, added_at DESC);
       CREATE INDEX IF NOT EXISTS idx_items_miss_added ON items(missing, added_at DESC);
       CREATE INDEX IF NOT EXISTS idx_items_miss_ext ON items(missing, ext);
+      CREATE INDEX IF NOT EXISTS idx_items_audio_sig ON items(audio_sig);
     `);
-    // 3.5.0 一次性回填历史库中缺失的 ucs_cat / ucs_cat_id 索引列
+    // 3.5.0 / 3.6.0 一次性回填历史库中缺失的 ucs_cat / ucs_cat_id 索引列（修复 kv.val 列名）
     try {
-      const doneRow = db.prepare("SELECT value FROM kv WHERE key = 'ucs_backfill_v350'").get();
+      const doneRow = db.prepare("SELECT val FROM kv WHERE key = 'ucs_backfill_v350'").get();
       if (!doneRow) {
         const emptyRows = db.prepare("SELECT id, payload_json FROM items WHERE (ucs_cat = '' OR ucs_cat IS NULL) AND payload_json LIKE '%\"ucs%'").all();
         if (emptyRows.length) {
@@ -187,7 +202,7 @@ function createLibraryDb(getUserDataDir) {
             try { db.exec('ROLLBACK'); } catch { /* ignore */ }
           }
         }
-        db.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES ('ucs_backfill_v350', '1')").run();
+        db.prepare("INSERT OR REPLACE INTO kv (key, val) VALUES ('ucs_backfill_v350', '1')").run();
       }
     } catch { /* ignore */ }
     return db;
@@ -229,6 +244,7 @@ function createLibraryDb(getUserDataDir) {
       ucsCat,
       addedAt: Number(it.addedAt) || 0,
       colStr,
+      audioSig: String(it.audioSig || (m && m.audioSig) || ''),
       now: Date.now()
     };
   }
@@ -236,8 +252,8 @@ function createLibraryDb(getUserDataDir) {
   function insertNewBatch(d, list, validCatIds = null) {
     if (!list || !list.length) return { inserted: 0, skipped: 0, rebound: 0 };
     const stItem = d.prepare(`
-      INSERT OR IGNORE INTO items (path, name, dir, ext, size, mtime, duration, sr, ch, bits, category_id, rating, fav, notes, tags_text, payload_json, missing, ucs_cat_id, ucs_cat, added_at, collections_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT OR IGNORE INTO items (path, name, dir, ext, size, mtime, duration, sr, ch, bits, category_id, rating, fav, notes, tags_text, payload_json, missing, ucs_cat_id, ucs_cat, added_at, collections_json, audio_sig, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const validSet = Array.isArray(validCatIds) && validCatIds.length ? new Set(validCatIds.filter(Boolean)) : null;
     let stSelExist = null;
@@ -252,13 +268,11 @@ function createLibraryDb(getUserDataDir) {
       const info = stItem.run(
         r.p, r.name, r.dir, r.ext, r.size, r.mtime, r.duration, r.sr, r.ch, r.bits,
         r.category_id, r.rating, r.fav, r.notes, r.tagsText, r.jsonStr,
-        r.missing, r.ucsCatId, r.ucsCat, r.addedAt, r.colStr, r.now
+        r.missing, r.ucsCatId, r.ucsCat, r.addedAt, r.colStr, r.audioSig, r.now
       );
       if (info && info.changes > 0) {
         inserted++;
       } else if (validSet && r.category_id) {
-        // 3.3.1 自愈孤儿条目：若路径已在库中但其原 category_id 为空或已被删除（不在当前有效分类树内），
-        // 重新绑定到本次导入目录分类并完整保留原元数据/星级/备注，杜绝重拖生成“0 条孤儿分类”。
         if (!stSelExist) stSelExist = d.prepare('SELECT id, category_id, payload_json FROM items WHERE path = ?');
         const ex = stSelExist.get(r.p);
         const exCat = ex && ex.category_id ? String(ex.category_id) : '';
@@ -285,8 +299,8 @@ function createLibraryDb(getUserDataDir) {
   function upsertBatch(d, list) {
     if (!list || !list.length) return 0;
     const stItem = d.prepare(`
-      INSERT INTO items (path, name, dir, ext, size, mtime, duration, sr, ch, bits, category_id, rating, fav, notes, tags_text, payload_json, missing, ucs_cat_id, ucs_cat, added_at, collections_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO items (path, name, dir, ext, size, mtime, duration, sr, ch, bits, category_id, rating, fav, notes, tags_text, payload_json, missing, ucs_cat_id, ucs_cat, added_at, collections_json, audio_sig, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET
         name=excluded.name, dir=excluded.dir, ext=excluded.ext,
         size=excluded.size, mtime=excluded.mtime, duration=excluded.duration,
@@ -296,6 +310,7 @@ function createLibraryDb(getUserDataDir) {
         payload_json=excluded.payload_json,
         missing=excluded.missing, ucs_cat_id=excluded.ucs_cat_id, ucs_cat=excluded.ucs_cat,
         added_at=excluded.added_at, collections_json=excluded.collections_json,
+        audio_sig=CASE WHEN excluded.audio_sig != '' THEN excluded.audio_sig ELSE items.audio_sig END,
         updated_at=excluded.updated_at
     `);
     let n = 0;
@@ -306,7 +321,7 @@ function createLibraryDb(getUserDataDir) {
       stItem.run(
         r.p, r.name, r.dir, r.ext, r.size, r.mtime, r.duration, r.sr, r.ch, r.bits,
         r.category_id, r.rating, r.fav, r.notes, r.tagsText, r.jsonStr,
-        r.missing, r.ucsCatId, r.ucsCat, r.addedAt, r.colStr, r.now
+        r.missing, r.ucsCatId, r.ucsCat, r.addedAt, r.colStr, r.audioSig, r.now
       );
       n++;
     }
@@ -773,70 +788,172 @@ function createLibraryDb(getUserDataDir) {
     };
   }
 
-  /** 3.2.1 大库 AI 检索与 UCS 整理多路候选召回（FTS5 + UCS 索引 + 中文回退 + 目标库定向抽样） */
+  /** 3.6.0 大库 AI 检索多路精准召回：核心词 AND 交集 + 目标库必达 + FTS5 BM25 相关性排序 + 中文多词加权 + 目录多样性配额 */
   function aiCandidates(opts = {}) {
     const d = open();
-    const limit = Math.max(20, Math.min(800, Number(opts.limit) || 450));
+    const limit = Math.max(20, Math.min(900, Number(opts.limit) || 640));
     const query = String(opts.query || '').trim();
-    const rawTerms = [
-      ...(query ? query.split(/[\s,，、;；]+/) : []),
-      ...(Array.isArray(opts.keywords) ? opts.keywords : []),
-      ...(Array.isArray(opts.terms) ? opts.terms : [])
-    ];
-    const ucsCatIds = Array.isArray(opts.ucsCatIds) ? opts.ucsCatIds.filter(Boolean).slice(0, 12) : [];
+    const rawKeywords = Array.isArray(opts.keywords) ? opts.keywords : [];
+    const rawTerms = Array.isArray(opts.terms) ? opts.terms : [];
+    const queryTokens = query ? query.split(/[\s,，、;；/]+/).filter(Boolean) : [];
+    const coreGroups = Array.isArray(opts.coreGroups) ? opts.coreGroups.filter((g) => Array.isArray(g) && g.length).slice(0, 5) : [];
+    const ucsCatIds = Array.isArray(opts.ucsCatIds) ? opts.ucsCatIds.filter(Boolean).slice(0, 14) : [];
     const targetLibs = Array.isArray(opts.targetLibs) ? opts.targetLibs.filter(Boolean).slice(0, 12) : [];
     const avoid = Array.isArray(opts.avoid) ? opts.avoid.filter(Boolean).slice(0, 12) : [];
 
-    d.exec('CREATE TEMP TABLE IF NOT EXISTS _ai_ids (id INTEGER PRIMARY KEY, prio INTEGER DEFAULT 10); DELETE FROM _ai_ids;');
+    d.exec('DROP TABLE IF EXISTS _ai_ids; CREATE TEMP TABLE _ai_ids (id INTEGER PRIMARY KEY, prio INTEGER DEFAULT 10, score REAL DEFAULT 0);');
+    const stUpsert = d.prepare(
+      'INSERT INTO _ai_ids(id, prio, score) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET prio = MIN(_ai_ids.prio, excluded.prio), score = MAX(_ai_ids.score, excluded.score)'
+    );
 
-    const { fts, likes } = splitSearchAlts(rawTerms.slice(0, 48), false);
+    const runFtsBm25 = (expr, prio, baseScore, cap) => {
+      if (!expr) return;
+      try {
+        const hits = d.prepare('SELECT rowid AS id, bm25(items_fts) AS r FROM items_fts WHERE items_fts MATCH ? ORDER BY r ASC LIMIT ?').all(expr, cap);
+        for (let idx = 0; idx < hits.length; idx++) {
+          const rankScore = baseScore + Math.max(0, 25 - idx * 0.08) + Math.min(25, Math.max(0, -Number(hits[idx].r || 0)));
+          stUpsert.run(hits[idx].id, prio, rankScore);
+        }
+      } catch { /* ignore malformed FTS expr */ }
+    };
 
-    // 1) UCS CatID 索引召回
+    // 拆分中文 2-3 字核心词，解决中文无空格词组漏召回问题（如「铁门开关」「关节摩擦」）
+    const extractCjkWords = (arr) => {
+      const out = [];
+      const seen = new Set();
+      const push = (w) => { if (w && !seen.has(w)) { seen.add(w); out.push(w); } };
+      for (const raw of arr) {
+        const s = String(raw || '').trim();
+        if (!/[\u4e00-\u9fff]/.test(s)) continue;
+        const runs = s.match(/[\u4e00-\u9fff]+/g) || [];
+        for (const r of runs) {
+          if (r.length <= 4) push(r);
+          if (r.length >= 4) {
+            for (let i = 0; i + 2 <= r.length; i += 2) push(r.slice(i, i + 2));
+            for (let i = 1; i + 2 <= r.length && out.length < 24; i += 2) push(r.slice(i, i + 2));
+          }
+        }
+      }
+      return out.slice(0, 18);
+    };
+
+    // 0) 核心概念组 AND 交集召回（最高优先级 prio=0：同时命中「门+铁/金属」或「门+摩擦/吱呀」优先排最前）
+    if (coreGroups.length >= 2) {
+      const ftsGroups = coreGroups
+        .map((g) => splitSearchAlts(g.slice(0, 12), false).fts.slice(0, 8))
+        .filter((g) => g.length > 0);
+      if (ftsGroups.length >= 3) {
+        const tripleExpr = ftsGroups.slice(0, 3).map((g) => '(' + g.join(' OR ') + ')').join(' AND ');
+        runFtsBm25(tripleExpr, 0, 120, Math.ceil(limit * 0.5));
+      }
+      for (let a = 0; a < ftsGroups.length && a < 4; a++) {
+        for (let b = a + 1; b < ftsGroups.length && b < 4; b++) {
+          const pairExpr = `(${ftsGroups[a].join(' OR ')}) AND (${ftsGroups[b].join(' OR ')})`;
+          runFtsBm25(pairExpr, 0, 95, Math.ceil(limit * 0.45));
+        }
+      }
+      // 中文多概念组 AND 交集
+      const cjkGroups = coreGroups
+        .map((g) => extractCjkWords(g).slice(0, 6))
+        .filter((g) => g.length > 0);
+      if (cjkGroups.length >= 2) {
+        const g1 = cjkGroups[0];
+        const g2 = cjkGroups[1];
+        const mkGrp = (grp, params) => '(' + grp.map((w) => {
+          const pat = `%${w}%`;
+          params.push(pat, pat, pat);
+          return '(name LIKE ? OR dir LIKE ? OR tags_text LIKE ?)';
+        }).join(' OR ') + ')';
+        const pAnd = [];
+        const c1 = mkGrp(g1, pAnd);
+        const c2 = mkGrp(g2, pAnd);
+        try {
+          const hits = d.prepare(`SELECT id FROM items WHERE missing = 0 AND ${c1} AND ${c2} LIMIT ?`).all(...pAnd, Math.ceil(limit * 0.4));
+          for (const h of hits) stUpsert.run(h.id, 0, 92);
+        } catch { /* ignore */ }
+      }
+    }
+
+    const kwSplit = splitSearchAlts([...queryTokens, ...rawKeywords].slice(0, 36), false);
+    const termSplit = splitSearchAlts(rawTerms.slice(0, 56), false);
+
+    // 1) 目标库定向必达召回（prio=1：不再受 cnt < limit 截断，每个 AI 选中的目录都保证有代表候选！）
+    if (targetLibs.length) {
+      const perLibCap = Math.max(24, Math.ceil((limit * 0.36) / Math.max(1, targetLibs.length)));
+      const kwHints = [...new Set([...rawKeywords, ...queryTokens, ...rawTerms.slice(0, 12)])]
+        .map((w) => String(w || '').trim().toLowerCase())
+        .filter((w) => w.length >= 2)
+        .slice(0, 10);
+      for (const lib of targetLibs.slice(0, 10)) {
+        const segs = String(lib).split(/\s*\/\s*/).map((s) => s.trim()).filter(Boolean);
+        if (!segs.length) continue;
+        const dirCond = segs.length >= 2 ? '(dir LIKE ? AND dir LIKE ?)' : 'dir LIKE ?';
+        const dirParams = segs.length >= 2 ? [`%${segs[0]}%`, `%${segs[segs.length - 1]}%`] : [`%${segs[0]}%`];
+        let got = 0;
+        // 先在目标库里找命中关键词的素材
+        if (kwHints.length) {
+          const kwClauses = [];
+          const kwParams = [...dirParams];
+          for (const kw of kwHints.slice(0, 8)) {
+            const pat = `%${kw}%`;
+            kwClauses.push('(LOWER(name) LIKE ? OR LOWER(tags_text) LIKE ?)');
+            kwParams.push(pat, pat);
+          }
+          try {
+            const hits = d.prepare(`SELECT id FROM items WHERE missing = 0 AND ${dirCond} AND (${kwClauses.join(' OR ')}) ORDER BY rating DESC, id ASC LIMIT ?`).all(...kwParams, perLibCap);
+            for (const h of hits) { stUpsert.run(h.id, 1, 74); got++; }
+          } catch { /* ignore */ }
+        }
+        // 目标库代表补齐（确保即使文件名全是编号也能进候选）
+        if (got < perLibCap) {
+          try {
+            const reps = d.prepare(`SELECT id FROM items WHERE missing = 0 AND ${dirCond} ORDER BY rating DESC, id ASC LIMIT ?`).all(...dirParams, perLibCap - got);
+            for (const h of reps) stUpsert.run(h.id, 2, 46);
+          } catch { /* ignore */ }
+        }
+      }
+    }
+
+    // 2) UCS CatID 索引召回（按 CatID 均分限额，防止单一超大分类占满配额）
     if (ucsCatIds.length) {
-      const st = d.prepare('INSERT OR IGNORE INTO _ai_ids(id, prio) SELECT id, 1 FROM items WHERE missing = 0 AND (ucs_cat_id = ? OR ucs_cat_id LIKE ?) LIMIT ?');
+      const perCat = Math.max(32, Math.ceil((limit * 0.42) / Math.max(1, ucsCatIds.length)));
+      const stUcs = d.prepare('SELECT id FROM items WHERE missing = 0 AND (ucs_cat_id = ? OR ucs_cat_id LIKE ?) ORDER BY rating DESC, id ASC LIMIT ?');
       for (const cid of ucsCatIds) {
         const up = String(cid).toUpperCase();
-        st.run(up, `${up}%`, Math.ceil(limit / 2));
+        const hits = stUcs.all(up, `${up}%`, perCat);
+        for (const h of hits) stUpsert.run(h.id, 1, 66);
       }
     }
 
-    // 2) FTS5 高速多词召回（分批避免过长 MATCH 表达式）
-    if (fts.length) {
-      const stFts = d.prepare('INSERT OR IGNORE INTO _ai_ids(id, prio) SELECT rowid, 2 FROM items_fts WHERE items_fts MATCH ? LIMIT ?');
-      for (let i = 0; i < Math.min(fts.length, 36); i += 12) {
-        const expr = fts.slice(i, i + 12).join(' OR ');
-        try { stFts.run(expr, limit * 2); } catch { /* ignore malformed token */ }
+    // 3) FTS5 BM25 相关性排序召回：核心关键词(prio=2)优先于宽泛扩展词(prio=3)
+    if (kwSplit.fts.length) {
+      for (let i = 0; i < Math.min(kwSplit.fts.length, 32); i += 8) {
+        runFtsBm25(kwSplit.fts.slice(i, i + 8).join(' OR '), 2, 58, Math.ceil(limit * 0.85));
+      }
+    }
+    if (termSplit.fts.length) {
+      const kwSet = new Set(kwSplit.fts);
+      const extraFts = termSplit.fts.filter((t) => !kwSet.has(t));
+      for (let i = 0; i < Math.min(extraFts.length, 40); i += 10) {
+        runFtsBm25(extraFts.slice(i, i + 10).join(' OR '), 3, 38, Math.ceil(limit * 0.85));
       }
     }
 
-    // 3) 非 ASCII（中/日/韩）精准回退
-    if (likes.length) {
-      const cjk = likes.filter((t) => /[^\x00-\x7f]/.test(t)).slice(0, 8);
-      if (cjk.length) {
-        const clauses = [];
-        const lp = [];
-        for (const t of cjk) {
-          const pat = `%${t}%`;
-          clauses.push('(name LIKE ? OR dir LIKE ? OR notes LIKE ? OR tags_text LIKE ?)');
-          lp.push(pat, pat, pat, pat);
-        }
-        d.prepare(`INSERT OR IGNORE INTO _ai_ids(id, prio) SELECT id, 2 FROM items WHERE missing = 0 AND (${clauses.join(' OR ')}) LIMIT ?`).run(...lp, limit * 2);
+    // 4) 中文 / 日韩文精准 + 多词加权召回（覆盖中文文件名与中文目录名）
+    const cjkWords = extractCjkWords([...queryTokens, ...rawKeywords, ...rawTerms, ...kwSplit.likes, ...termSplit.likes]);
+    if (cjkWords.length) {
+      const hitCounts = new Map();
+      const stCjk = d.prepare('SELECT id FROM items WHERE missing = 0 AND (name LIKE ? OR dir LIKE ? OR notes LIKE ? OR tags_text LIKE ?) LIMIT ?');
+      const perWord = Math.max(50, Math.ceil(limit * 0.55));
+      for (const w of cjkWords) {
+        const pat = `%${w}%`;
+        try {
+          const rowsCjk = stCjk.all(pat, pat, pat, pat, perWord);
+          for (const h of rowsCjk) hitCounts.set(h.id, (hitCounts.get(h.id) || 0) + 1);
+        } catch { /* ignore */ }
       }
-    }
-
-    // 4) 若选定了目标库，补抽目标库代表素材（确保定向翻库有候选）
-    if (targetLibs.length) {
-      const cnt = d.prepare('SELECT COUNT(*) AS c FROM _ai_ids').get().c;
-      if (cnt < limit) {
-        const clauses = [];
-        const lp = [];
-        for (const lib of targetLibs.slice(0, 6)) {
-          const seg = String(lib).split('/').pop().trim();
-          if (seg) { clauses.push('dir LIKE ?'); lp.push(`%${seg}%`); }
-        }
-        if (clauses.length) {
-          d.prepare(`INSERT OR IGNORE INTO _ai_ids(id, prio) SELECT id, 3 FROM items WHERE missing = 0 AND (${clauses.join(' OR ')}) LIMIT ?`).run(...lp, limit);
-        }
+      for (const [id, cnt] of hitCounts.entries()) {
+        stUpsert.run(id, cnt >= 2 ? 1 : 3, 35 + Math.min(5, cnt) * 16);
       }
     }
 
@@ -849,24 +966,115 @@ function createLibraryDb(getUserDataDir) {
       params.push(pat, pat, pat);
     }
 
-    const rows = d.prepare(`
-      SELECT i.payload_json
+    // 多取 3 倍候选再做单目录配额均衡，防止某个 5000 条超大金属库挤掉门/铁门目录
+    const rawRows = d.prepare(`
+      SELECT i.dir, i.payload_json
       FROM _ai_ids a
       JOIN items i ON i.id = a.id
       WHERE ${where.join(' AND ')}
-      ORDER BY a.prio ASC, i.rating DESC, i.id ASC
+      ORDER BY a.prio ASC, a.score DESC, i.rating DESC, i.id ASC
       LIMIT ?
-    `).all(...params, limit);
+    `).all(...params, limit * 3);
+
+    const perDirCap = Math.max(24, Math.ceil(limit / 14));
+    const dirSeen = new Map();
+    const picked = [];
+    const overflow = [];
+    for (const r of rawRows) {
+      const dk = String(r.dir || '').toLowerCase();
+      const c = dirSeen.get(dk) || 0;
+      if (c < perDirCap) {
+        dirSeen.set(dk, c + 1);
+        picked.push(r.payload_json);
+        if (picked.length >= limit) break;
+      } else {
+        overflow.push(r.payload_json);
+      }
+    }
+    if (picked.length < limit && overflow.length) {
+      for (const p of overflow) {
+        picked.push(p);
+        if (picked.length >= limit) break;
+      }
+    }
 
     const total = Number(d.prepare('SELECT COUNT(*) AS c FROM items WHERE missing = 0').get().c) || 0;
-    return { total, items: rows.map((r) => r.payload_json) };
+    return { total, items: picked };
   }
 
-  /** 3.2.1 大库目录聚合清单（供 AI 智能选库路由 buildLibraryCatalog 使用） */
-  function sampleCatalog(maxDirs = 60) {
+  /** 3.6.0 大库目录聚合清单（支持查询词优先匹配全库所有中英文目录 + 大库代表兜底，彻底杜绝小目录被大库挤出视野） */
+  function sampleCatalog(arg = 60) {
     const d = open();
-    const rows = d.prepare('SELECT dir, COUNT(*) AS c FROM items WHERE missing = 0 AND dir != \'\' GROUP BY dir ORDER BY c DESC LIMIT ?').all(Math.max(10, Math.min(400, Number(maxDirs) * 4 || 240)));
-    return rows.map((r) => ({ dir: r.dir, count: Number(r.c) || 0 }));
+    const isObj = arg && typeof arg === 'object';
+    const maxDirs = Math.max(10, Math.min(400, Number(isObj ? arg.maxDirs : arg) || 60));
+    const query = isObj ? String(arg.query || '').trim() : '';
+    const terms = isObj && Array.isArray(arg.terms) ? arg.terms : [];
+
+    if (!query && !terms.length) {
+      const rows = d.prepare('SELECT dir, COUNT(*) AS c FROM items WHERE missing = 0 AND dir != \'\' GROUP BY dir ORDER BY c DESC LIMIT ?').all(Math.max(40, Math.min(400, maxDirs * 4)));
+      return rows.map((r) => ({ dir: r.dir, count: Number(r.c) || 0 }));
+    }
+
+    // 提取全部检索词（英文词 + 中文 2 字词），扫全库全部目录（通常几百到几千个，SQLite <15ms）
+    const tokenSet = new Set();
+    const addTok = (raw) => {
+      const s = String(raw || '').trim().toLowerCase();
+      if (!s) return;
+      if (/[\u4e00-\u9fff]/.test(s)) {
+        const runs = s.match(/[\u4e00-\u9fff]+/g) || [];
+        for (const r of runs) {
+          if (r.length <= 4) tokenSet.add(r);
+          if (r.length >= 2) {
+            for (let i = 0; i + 2 <= r.length; i++) tokenSet.add(r.slice(i, i + 2));
+          }
+        }
+      } else {
+        for (const p of s.split(/[^a-z0-9]+/)) {
+          if (p.length >= 2) tokenSet.add(p);
+        }
+      }
+    };
+    for (const t of query.split(/[\s,，、;；/]+/)) addTok(t);
+    for (const t of terms.slice(0, 60)) addTok(t);
+    const tokens = [...tokenSet].slice(0, 48);
+
+    const allDirs = d.prepare('SELECT dir, COUNT(*) AS c FROM items WHERE missing = 0 AND dir != \'\' GROUP BY dir').all();
+    const matched = [];
+    const general = [];
+    for (const row of allDirs) {
+      const dirStr = String(row.dir || '');
+      const count = Number(row.c) || 0;
+      const segs = dirStr.split(/[\\/]/).filter(Boolean);
+      const tail = (segs[segs.length - 1] || '').toLowerCase();
+      const parent = (segs.length >= 2 ? segs[segs.length - 2] : '').toLowerCase();
+      const fullLo = dirStr.toLowerCase();
+      let score = 0;
+      let hitCount = 0;
+      for (const tok of tokens) {
+        if (tail.includes(tok)) {
+          score += tok.length >= 3 ? 4.5 : 3.2;
+          hitCount++;
+        } else if (parent.includes(tok)) {
+          score += tok.length >= 3 ? 3.0 : 2.0;
+          hitCount++;
+        } else if (fullLo.includes(tok)) {
+          score += 1.2;
+          hitCount++;
+        }
+      }
+      if (hitCount >= 2) score += hitCount * 2.5;
+      if (score > 0) matched.push({ dir: dirStr, count, score, matched: true });
+      else general.push({ dir: dirStr, count, score: 0, matched: false });
+    }
+
+    matched.sort((a, b) => b.score - a.score || b.count - a.count);
+    general.sort((a, b) => b.count - a.count);
+
+    const matchQuota = Math.min(matched.length, Math.max(40, Math.ceil(maxDirs * 0.7)));
+    const out = matched.slice(0, matchQuota);
+    const rem = Math.max(0, maxDirs - out.length);
+    if (rem > 0) out.push(...general.slice(0, rem));
+    return out.map(({ dir, count, matched: m }) => ({ dir, count, matched: m }));
   }
 
   /** 3.2.1 大库流式抽样条目（供 AI 定向翻库 / 深度翻库使用） */
@@ -1493,6 +1701,469 @@ function createLibraryDb(getUserDataDir) {
     return moved;
   }
 
+  /** 3.6.0 后台低优先级补齐未分析（时长/大小/指纹缺失）条目 */
+  function getUnanalyzedPaths(limit = 32, opts = {}) {
+    const d = open();
+    const n = Math.max(1, Math.min(200, Number(limit) || 32));
+    const needSig = !!(opts && opts.needSig);
+    const sql = needSig
+      ? "SELECT path FROM items WHERE missing = 0 AND (duration <= 0 OR size <= 0 OR audio_sig = '' OR audio_sig IS NULL) ORDER BY (duration <= 0 OR size <= 0) DESC, added_at DESC LIMIT ?"
+      : 'SELECT path FROM items WHERE missing = 0 AND (duration <= 0 OR size <= 0) ORDER BY added_at DESC LIMIT ?';
+    return d.prepare(sql).all(n).map((r) => r.path).filter(Boolean);
+  }
+
+  /** 3.6.0 批量写入纯音频载荷指纹（不重写整行 JSON，极速落盘） */
+  function updateAudioSigs(pairs) {
+    if (!Array.isArray(pairs) || !pairs.length) return 0;
+    const d = open();
+    const st = d.prepare('UPDATE items SET audio_sig = ?, updated_at = ? WHERE path = ?');
+    const now = Date.now();
+    let n = 0;
+    d.exec('BEGIN');
+    try {
+      for (const pair of pairs) {
+        if (!pair || !pair.path || !pair.sig) continue;
+        const info = st.run(String(pair.sig), now, String(pair.path));
+        if (info && info.changes > 0) n++;
+      }
+      d.exec('COMMIT');
+    } catch (e) {
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw e;
+    }
+    return n;
+  }
+
+  /** 3.6.0 根据音频内容指纹批量查最早入库的已有副本（跨文件名/跨分类查重） */
+  function findByAudioSigs(sigs) {
+    const clean = [...new Set((Array.isArray(sigs) ? sigs : []).filter((s) => typeof s === 'string' && s.length > 4))];
+    if (!clean.length) return {};
+    const d = open();
+    const out = Object.create(null);
+    const CHUNK = 400;
+    for (let i = 0; i < clean.length; i += CHUNK) {
+      const part = clean.slice(i, i + CHUNK);
+      const ph = part.map(() => '?').join(',');
+      const rows = d.prepare(`
+        SELECT audio_sig, path, name, dir, category_id, added_at, size, duration, sr, ch, bits
+        FROM items
+        WHERE audio_sig IN (${ph}) AND missing = 0
+        ORDER BY added_at ASC, id ASC
+      `).all(...part);
+      for (const r of rows) {
+        if (!r.audio_sig || out[r.audio_sig]) continue;
+        out[r.audio_sig] = {
+          sig: r.audio_sig,
+          path: r.path,
+          name: r.name,
+          dir: r.dir,
+          categoryId: r.category_id || '',
+          addedAt: Number(r.added_at) || 0,
+          size: Number(r.size) || 0,
+          duration: Number(r.duration) || 0,
+          sr: Number(r.sr) || 0,
+          ch: Number(r.ch) || 0,
+          bits: Number(r.bits) || 0
+        };
+      }
+    }
+    return out;
+  }
+
+  /** 3.6.0 全库查重：找出拥有相同 audio_sig 的所有重复分组（每组第一条为最早入库原件） */
+  function findDuplicateAudioSigGroups(limitGroups = 500) {
+    const d = open();
+    const lim = Math.max(1, Math.min(2000, Number(limitGroups) || 500));
+    const sigRows = d.prepare(`
+      SELECT audio_sig, COUNT(*) AS cnt
+      FROM items
+      WHERE audio_sig != '' AND audio_sig IS NOT NULL AND missing = 0
+      GROUP BY audio_sig
+      HAVING COUNT(*) > 1
+      ORDER BY cnt DESC
+      LIMIT ?
+    `).all(lim);
+    if (!sigRows.length) return [];
+    const stItems = d.prepare(`
+      SELECT path, name, dir, category_id, added_at, size, duration, sr, ch, bits, rating, notes
+      FROM items
+      WHERE audio_sig = ? AND missing = 0
+      ORDER BY added_at ASC, id ASC
+    `);
+    const groups = [];
+    for (const sr of sigRows) {
+      const list = stItems.all(sr.audio_sig).map((r) => ({
+        path: r.path,
+        name: r.name,
+        dir: r.dir,
+        categoryId: r.category_id || '',
+        addedAt: Number(r.added_at) || 0,
+        size: Number(r.size) || 0,
+        duration: Number(r.duration) || 0,
+        sr: Number(r.sr) || 0,
+        ch: Number(r.ch) || 0,
+        bits: Number(r.bits) || 0,
+        rating: Number(r.rating) || 0,
+        notes: r.notes || ''
+      }));
+      if (list.length > 1) {
+        groups.push({ sig: sr.audio_sig, original: list[0], duplicates: list.slice(1) });
+      }
+    }
+    return groups;
+  }
+
+  /** 3.6.0 汇总当前资料库中涉及的盘符与条目数（供硬盘便携记录使用） */
+  function listDrivesSummary() {
+    const d = open();
+    const map = new Map();
+    const st = d.prepare('SELECT path, size, category_id FROM items');
+    for (const r of st.iterate()) {
+      const p = String(r.path || '');
+      const m = /^([A-Za-z]:\\)/.exec(p);
+      const root = m ? m[1].toUpperCase() : (p.startsWith('/') ? '/' : '');
+      if (!root) continue;
+      let rec = map.get(root);
+      if (!rec) {
+        rec = { root, count: 0, bytes: 0, cats: new Set() };
+        map.set(root, rec);
+      }
+      rec.count++;
+      rec.bytes += Number(r.size) || 0;
+      if (r.category_id) rec.cats.add(r.category_id);
+    }
+    return [...map.values()]
+      .map((x) => ({ root: x.root, count: x.count, bytes: x.bytes, catCount: x.cats.size }))
+      .sort((a, b) => b.count - a.count);
+  }
+
+  /** 3.6.0 导出指定盘符/根目录的便携档案（全部转相对路径，仅包含该盘关联的分类树与元数据） */
+  function exportDriveCatalog(drivePrefix, opts = {}) {
+    const d = open();
+    let normPrefix = String(drivePrefix || '').replace(/\//g, '\\');
+    if (/^[A-Za-z]:$/.test(normPrefix)) normPrefix += '\\';
+    if (normPrefix && !normPrefix.endsWith('\\') && !normPrefix.endsWith('/')) normPrefix += '\\';
+    const loPrefix = normPrefix.toLowerCase();
+    const kv = readAllKv(d);
+    const allCats = Array.isArray(kv.categories) ? kv.categories : [];
+    const catById = new Map(allCats.map((c) => [c.id, c]));
+    const allCols = Array.isArray(kv.collections) ? kv.collections : [];
+    const colById = new Map(allCols.map((c) => [c.id, c]));
+
+    const usedCatIds = new Set();
+    const usedColIds = new Set();
+    const items = [];
+    const st = d.prepare('SELECT path, audio_sig, payload_json FROM items');
+    for (const r of st.iterate()) {
+      const full = String(r.path || '');
+      const fullNorm = full.replace(/\//g, '\\');
+      if (loPrefix && !fullNorm.toLowerCase().startsWith(loPrefix)) continue;
+      const rel = fullNorm.slice(normPrefix.length).replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!rel) continue;
+      let obj;
+      try { obj = JSON.parse(r.payload_json); } catch { continue; }
+      if (!obj) continue;
+      // 保留完整元数据但去掉绝对路径和大体积非必要字段
+      const entry = {
+        rel,
+        name: obj.name || path.basename(full),
+        size: Number(obj.size || (obj.meta && obj.meta.size)) || 0,
+        mtimeMs: Number(obj.mtimeMs || (obj.meta && obj.meta.mtimeMs)) || 0,
+        addedAt: Number(obj.addedAt) || 0,
+        categoryId: obj.categoryId || null,
+        collections: Array.isArray(obj.collections) && obj.collections.length ? obj.collections : undefined,
+        rating: Number(obj.rating) || 0,
+        notes: obj.notes || '',
+        ucsCatId: obj.ucsCatId || null,
+        ucsTags: Array.isArray(obj.ucsTags) && obj.ucsTags.length ? obj.ucsTags : undefined,
+        ucs: obj.ucs || null,
+        trim: obj.trim || null,
+        fade: obj.fade || null,
+        pitchSt: Number(obj.pitchSt) || 0,
+        fx: obj.fx || null,
+        xyUsed: obj.xyUsed ? 1 : 0,
+        fpHash: obj.fpHash || null,
+        audioSig: r.audio_sig || obj.audioSig || null,
+        meta: obj.meta || null
+      };
+      items.push(entry);
+      if (entry.categoryId) {
+        let cur = entry.categoryId;
+        let guard = 0;
+        while (cur && !usedCatIds.has(cur) && guard++ < 32) {
+          usedCatIds.add(cur);
+          const c = catById.get(cur);
+          cur = c ? c.parentId : null;
+        }
+      }
+      if (entry.collections) {
+        for (const cid of entry.collections) usedColIds.add(cid);
+      }
+    }
+
+    const categories = allCats.filter((c) => c && usedCatIds.has(c.id));
+    const collections = allCols.filter((c) => c && usedColIds.has(c.id));
+    const includeHistory = opts.includeHistory !== false;
+    return {
+      format: 'soundbin-portable-catalog',
+      schemaVersion: 1,
+      appVersion: String(opts.appVersion || '3.6.0'),
+      createdAt: Date.now(),
+      deviceName: String(opts.deviceName || ''),
+      sourcePrefix: normPrefix,
+      itemCount: items.length,
+      categoryCount: categories.length,
+      categories,
+      collections,
+      aiHistory: includeHistory && Array.isArray(kv.aiHistory) ? kv.aiHistory.slice(0, 60) : [],
+      aiSaved: includeHistory && Array.isArray(kv.aiSaved) ? kv.aiSaved.slice(0, 60) : [],
+      items
+    };
+  }
+
+  /** 3.6.0 将移动硬盘便携档案无损合并到当前设备 SQLite（自动按新盘符重映射路径与分类） */
+  function importDriveCatalog(catalog, mountPrefix, opts = {}) {
+    if (!catalog || catalog.format !== 'soundbin-portable-catalog' || !Array.isArray(catalog.items)) {
+      return { ok: false, error: 'invalid-catalog' };
+    }
+    const d = open();
+    let normMount = String(mountPrefix || '').replace(/\//g, '\\');
+    if (/^[A-Za-z]:$/.test(normMount)) normMount += '\\';
+    if (normMount && !normMount.endsWith('\\')) normMount += '\\';
+
+    const kv = readAllKv(d);
+    const curCats = Array.isArray(kv.categories) ? kv.categories.slice() : [];
+    const curCols = Array.isArray(kv.collections) ? kv.collections.slice() : [];
+
+    // 按完整树路径（parentKey + name）合并分类，避免重复生成同名分类或 ID 冲突
+    const existingCatIds = new Set(curCats.map((c) => c.id));
+    const catByParentName = new Map();
+    for (const c of curCats) {
+      if (!c || !c.id) continue;
+      catByParentName.set(`${c.parentId || ''}||${String(c.name || '').toLowerCase()}`, c.id);
+    }
+
+    const srcCats = Array.isArray(catalog.categories) ? catalog.categories : [];
+    const srcCatMap = new Map(srcCats.map((c) => [c.id, c]));
+    const catIdRemap = new Map();
+    let categoriesAdded = 0;
+
+    const ensureCat = (srcId, depth = 0) => {
+      if (!srcId || depth > 24) return null;
+      if (catIdRemap.has(srcId)) return catIdRemap.get(srcId);
+      const sc = srcCatMap.get(srcId);
+      if (!sc) return null;
+      const mappedParent = sc.parentId ? ensureCat(sc.parentId, depth + 1) : null;
+      const key = `${mappedParent || ''}||${String(sc.name || '').toLowerCase()}`;
+      const hit = catByParentName.get(key);
+      if (hit) {
+        catIdRemap.set(srcId, hit);
+        return hit;
+      }
+      let newId = sc.id;
+      if (!newId || existingCatIds.has(newId)) {
+        newId = `cat_imp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      }
+      existingCatIds.add(newId);
+      curCats.push({
+        id: newId,
+        name: sc.name || 'Imported',
+        parentId: mappedParent || null,
+        auto: sc.auto || null,
+        pinned: sc.pinned || null
+      });
+      catByParentName.set(key, newId);
+      catIdRemap.set(srcId, newId);
+      categoriesAdded++;
+      return newId;
+    };
+    for (const sc of srcCats) ensureCat(sc.id, 0);
+
+    // 合并自定义资料库（collections）
+    const existingColIds = new Set(curCols.map((c) => c.id));
+    const colByName = new Map(curCols.map((c) => [String(c.name || '').toLowerCase(), c.id]));
+    const colIdRemap = new Map();
+    for (const sc of (Array.isArray(catalog.collections) ? catalog.collections : [])) {
+      if (!sc || !sc.id) continue;
+      const hit = colByName.get(String(sc.name || '').toLowerCase());
+      if (hit) { colIdRemap.set(sc.id, hit); continue; }
+      let newId = sc.id;
+      if (existingColIds.has(newId)) newId = `col_imp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      existingColIds.add(newId);
+      curCols.push({ id: newId, name: sc.name || 'Imported', createdAt: sc.createdAt || Date.now() });
+      colByName.set(String(sc.name || '').toLowerCase(), newId);
+      colIdRemap.set(sc.id, newId);
+    }
+
+    const mode = opts.mode === 'overwrite' ? 'overwrite' : 'merge';
+    const stFindPath = d.prepare('SELECT id, payload_json FROM items WHERE path = ?');
+    const upserts = [];
+    let inserted = 0;
+    let updated = 0;
+    let skipped = 0;
+
+    for (const raw of catalog.items) {
+      if (!raw || !raw.rel) continue;
+      const relWin = String(raw.rel).replace(/\//g, '\\').replace(/^\\+/, '');
+      const fullPath = normMount + relWin;
+      const mappedCat = raw.categoryId ? (catIdRemap.get(raw.categoryId) || null) : null;
+      const mappedCols = Array.isArray(raw.collections)
+        ? [...new Set(raw.collections.map((cid) => colIdRemap.get(cid)).filter(Boolean))]
+        : [];
+      const ex = stFindPath.get(fullPath);
+      if (ex && mode === 'merge') {
+        let exObj = null;
+        try { exObj = JSON.parse(ex.payload_json); } catch { exObj = null; }
+        if (exObj) {
+          let changed = false;
+          if (!exObj.categoryId && mappedCat) { exObj.categoryId = mappedCat; changed = true; }
+          if (!exObj.rating && raw.rating > 0) { exObj.rating = raw.rating; changed = true; }
+          if (!exObj.notes && raw.notes) { exObj.notes = raw.notes; changed = true; }
+          if ((!exObj.meta || !exObj.meta.duration) && raw.meta && raw.meta.duration) { exObj.meta = raw.meta; changed = true; }
+          if (!exObj.size && raw.size) { exObj.size = raw.size; changed = true; }
+          if (!exObj.ucs && raw.ucs) { exObj.ucs = raw.ucs; exObj.ucsCatId = raw.ucsCatId || (raw.ucs && raw.ucs.catId) || null; changed = true; }
+          if (!exObj.audioSig && raw.audioSig) { exObj.audioSig = raw.audioSig; changed = true; }
+          if (exObj.missing) { exObj.missing = false; changed = true; }
+          if (changed) {
+            upserts.push({ item: exObj, json: JSON.stringify(exObj) });
+            updated++;
+          } else {
+            skipped++;
+          }
+          continue;
+        }
+      }
+      const itemObj = {
+        path: fullPath,
+        name: raw.name || path.basename(fullPath),
+        size: Number(raw.size) || 0,
+        mtimeMs: Number(raw.mtimeMs) || 0,
+        addedAt: Number(raw.addedAt) || Date.now(),
+        missing: false,
+        meta: raw.meta || null,
+        collections: mappedCols,
+        categoryId: mappedCat,
+        ucsCatId: raw.ucsCatId || (raw.ucs && raw.ucs.catId) || null,
+        ucsTags: Array.isArray(raw.ucsTags) && raw.ucsTags.length ? raw.ucsTags : null,
+        ucs: raw.ucs || null,
+        trim: raw.trim || null,
+        fade: raw.fade || null,
+        pitchSt: Number(raw.pitchSt) || 0,
+        fx: raw.fx || null,
+        xyUsed: !!raw.xyUsed,
+        fpHash: raw.fpHash || null,
+        audioSig: raw.audioSig || null,
+        rating: Number(raw.rating) || 0,
+        notes: raw.notes || ''
+      };
+      upserts.push({ item: itemObj, json: JSON.stringify(itemObj) });
+      if (ex) updated++; else inserted++;
+    }
+
+    // 合并可选 AI 检索历史
+    const includeHistory = opts.includeHistory === true;
+    const nextKv = { categories: curCats, collections: curCols };
+    if (includeHistory && Array.isArray(catalog.aiHistory) && catalog.aiHistory.length) {
+      const curH = Array.isArray(kv.aiHistory) ? kv.aiHistory : [];
+      const seen = new Set(curH.map((x) => String(x?.q || x?.text || x || '').toLowerCase()));
+      const mergedH = curH.slice();
+      for (const h of catalog.aiHistory) {
+        const k = String(h?.q || h?.text || h || '').toLowerCase();
+        if (k && !seen.has(k)) { seen.add(k); mergedH.push(h); }
+      }
+      nextKv.aiHistory = mergedH.slice(0, 60);
+    }
+    if (includeHistory && Array.isArray(catalog.aiSaved) && catalog.aiSaved.length) {
+      const curS = Array.isArray(kv.aiSaved) ? kv.aiSaved : [];
+      const seen = new Set(curS.map((x) => String(x?.id || x?.q || x?.name || '').toLowerCase()));
+      const mergedS = curS.slice();
+      for (const s of catalog.aiSaved) {
+        const k = String(s?.id || s?.q || s?.name || '').toLowerCase();
+        if (k && !seen.has(k)) { seen.add(k); mergedS.push(s); }
+      }
+      nextKv.aiSaved = mergedS.slice(0, 60);
+    }
+
+    d.exec('BEGIN');
+    try {
+      const BATCH = 2000;
+      for (let i = 0; i < upserts.length; i += BATCH) {
+        upsertBatch(d, upserts.slice(i, i + BATCH));
+      }
+      writeKv(d, nextKv);
+      d.exec('COMMIT');
+    } catch (e) {
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw e;
+    }
+    invalidateQueryCache();
+    const total = d.prepare('SELECT COUNT(*) AS c FROM items').get().c;
+    return { ok: true, inserted, updated, skipped, categoriesAdded, total, categories: curCats, collections: curCols };
+  }
+
+  function getArtBatch(paths) {
+    const d = open();
+    const list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p) : [];
+    const out = Object.create(null);
+    if (!list.length) return out;
+    const CHUNK = 400;
+    for (let i = 0; i < list.length; i += CHUNK) {
+      const part = list.slice(i, i + CHUNK);
+      const ph = part.map(() => '?').join(',');
+      const rows = d.prepare(
+        `SELECT path, ok, key, ext, mime, bytes, source, from_path, rel, updated_at FROM art_index WHERE path IN (${ph})`
+      ).all(...part);
+      for (const r of rows) out[r.path] = r;
+    }
+    return out;
+  }
+
+  function upsertArtBatch(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) return 0;
+    const d = open();
+    const now = Date.now();
+    const stmt = d.prepare(`
+      INSERT INTO art_index (path, ok, key, ext, mime, bytes, source, from_path, rel, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(path) DO UPDATE SET
+        ok=excluded.ok, key=excluded.key, ext=excluded.ext, mime=excluded.mime,
+        bytes=excluded.bytes, source=excluded.source, from_path=excluded.from_path,
+        rel=excluded.rel, updated_at=excluded.updated_at
+    `);
+    d.exec('BEGIN');
+    try {
+      for (const r of list) {
+        if (!r || !r.path) continue;
+        stmt.run(
+          String(r.path),
+          r.ok ? 1 : 0,
+          String(r.key || ''),
+          String(r.ext || ''),
+          String(r.mime || ''),
+          Number(r.bytes) || 0,
+          String(r.source || ''),
+          String(r.from_path || r.from || ''),
+          r.rel ? String(r.rel) : '',
+          now
+        );
+      }
+      d.exec('COMMIT');
+      return list.length;
+    } catch (e) {
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+      return 0;
+    }
+  }
+
+  function clearArtIndex() {
+    try {
+      const d = open();
+      d.exec('DELETE FROM art_index;');
+      return true;
+    } catch { return false; }
+  }
+
   function close() {
     if (db) {
       try { db.exec('PRAGMA wal_checkpoint(PASSIVE);'); db.close(); } catch { /* ignore */ }
@@ -1507,7 +2178,10 @@ function createLibraryDb(getUserDataDir) {
     saveDelta, saveFullFromJson,
     ftsSearch, stats, vacuum, exportJsonBackup, close,
     saveSpectralBatch, getSpectral, getSpectralPathSet, spectralStats,
-    searchSpectralSimilar, searchSpectralBlend, matchSpectralProfile, relinkSpectralPaths
+    searchSpectralSimilar, searchSpectralBlend, matchSpectralProfile, relinkSpectralPaths,
+    getUnanalyzedPaths, updateAudioSigs, findByAudioSigs, findDuplicateAudioSigGroups,
+    listDrivesSummary, exportDriveCatalog, importDriveCatalog,
+    getArtBatch, upsertArtBatch, clearArtIndex
   };
 }
 

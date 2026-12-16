@@ -518,11 +518,27 @@ export function candidateRows(results, max = 60, spectralMap = null) {
   });
 }
 
+function formatVisionBrief(vision, rawQuery) {
+  if (!vision || typeof vision !== 'object') return '需求：' + String(rawQuery || '');
+  const scene = String(vision.scene || '').trim();
+  const sounds = Array.isArray(vision.sounds) ? vision.sounds.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  const note = String(vision.note || '').trim();
+  const ask = String(rawQuery || '').trim();
+  const lines = ['【参考图已由前置视觉模型解析完成，以下场景与声音拆解即代表原图内容】'];
+  if (scene) lines.push('画面场景：' + scene);
+  if (sounds.length) lines.push('画面中应出现的声音：' + sounds.join('；'));
+  if (note) lines.push('听感补充：' + note);
+  if (ask) lines.push('用户原话：' + ask);
+  return lines.join('\n');
+}
+
 /** 3.5.0 流式极简短序号候选表：不传冗长磁盘路径，输出 token 直降 65%，出一条即播一条。 */
 export function buildStreamRankMessages(query, rows, opts = {}) {
   const target = opts.target ? `\n当前选中的素材：${opts.target}` : '';
   const ucsHint = Array.isArray(opts.ucsCatIds) && opts.ucsCatIds.length ? `\n匹配到的官方 UCS v8.2.1 分类：${opts.ucsCatIds.join(', ')}` : '';
   const outLang = aiLangName(opts.lang);
+  const maxPicks = Math.max(12, Math.min(100, Number(opts.maxPicks) || 36));
+  const hasVision = !!(opts.vision && (opts.vision.scene || (opts.vision.sounds && opts.vision.sounds.length)));
   const compactRows = rows.map((r, idx) => [
     idx,
     r[1] || '',
@@ -533,22 +549,31 @@ export function buildStreamRankMessages(query, rows, opts = {}) {
     r[6] || 0,
     r[7] || ''
   ]);
-  const system = [
+  const systemLines = [
     'You are a film/game sound design SFX library search assistant.',
     'The user provides a query and indexed candidates [i, name, ucs, desc, durSec, sr, ch, hints].',
     'Pick ONLY matching candidates by their integer index i (0-based). Never invent indices.',
     'Strictly exclude candidates matching anything the user asked to avoid/exclude.',
-    'CRITICAL OUTPUT FORMAT: Output ONE compact JSON object per line (NDJSON), NO markdown fences, NO array wrapper, NO commentary, best match FIRST, up to 12 lines:',
+    `Include ALL genuinely relevant matches (up to ${maxPicks}) rather than stopping early at 10-12 when more strong matches exist.`
+  ];
+  if (hasVision) {
+    systemLines.push(
+      'CRITICAL: A dedicated vision model has ALREADY inspected the user reference image and provided the authoritative scene & sound list below. NEVER say "图片未提供" / "未收到图片" / "no image provided" or complain about missing images; evaluate and summarize directly from the parsed scene and target sounds.'
+    );
+  }
+  systemLines.push(
+    `CRITICAL OUTPUT FORMAT: Output ONE compact JSON object per line (NDJSON), NO markdown fences, NO array wrapper, NO commentary, best match FIRST, up to ${maxPicks} lines:`,
     `{"i":0,"s":95,"r":"concise reason in ${outLang}"}`,
     `Optionally emit one final summary line: {"note":"one-sentence summary in ${outLang}"}`,
     'If nothing matches, output only: {"note":"no match"}'
-  ].join('\n');
+  );
+  const system = systemLines.join('\n');
 
   const user = [
-    '需求：' + query + target + ucsHint,
+    formatVisionBrief(hasVision ? opts.vision : null, query) + target + ucsHint,
     '候选 [i, 名称, UCS, 描述, 时长s, 采样率, 声道, 依据]：',
     JSON.stringify(compactRows),
-    '立即逐行输出 NDJSON（最匹配先输出），只用短序号 i：'
+    `立即逐行输出 NDJSON（最匹配先输出，最多 ${maxPicks} 条），只用短序号 i：`
   ].join('\n');
 
   return [
@@ -600,20 +625,30 @@ export function buildAgentMessages(query, rows, opts = {}) {
   const target = opts.target ? `\n当前选中的素材：${opts.target}` : '';
   const ucsHint = Array.isArray(opts.ucsCatIds) && opts.ucsCatIds.length ? `\n匹配到的官方 UCS v8.2.1 分类：${opts.ucsCatIds.join(', ')}` : '';
   const outLang = aiLangName(opts.lang);
-  const system = [
+  const maxPicks = Math.max(12, Math.min(100, Number(opts.maxPicks) || 36));
+  const hasVision = !!(opts.vision && (opts.vision.scene || (opts.vision.sounds && opts.vision.sounds.length)));
+  const systemLines = [
     'You are a film/game sound design SFX library search assistant.',
     'The user provides a query in any language and an array of candidate assets. Pick ONLY from candidates; never invent items.',
     'Evaluate subject, material, action, official UCS category, spectral timbre/envelope, space/reverb, and mood.',
-    'Strictly exclude candidates matching anything the user asked to avoid/exclude.',
+    'Strictly exclude candidates matching anything the user asked to avoid/exclude.'
+  ];
+  if (hasVision) {
+    systemLines.push(
+      'CRITICAL: A dedicated vision model has ALREADY inspected the reference image and provided the scene & sound breakdown below. NEVER say "图片未提供" or "no image provided"; rank directly from the parsed scene & sounds.'
+    );
+  }
+  systemLines.push(
     `Write every "reason" and "note" concisely in ${outLang}.`,
     'Output strict JSON only (no markdown fences, no commentary):',
     `{"picks":[{"id":"exact full path from index 0","score":0-100,"reason":"concise reason in ${outLang}"}],"note":"optional one-sentence summary in ${outLang}"}`,
-    'Sort descending by relevance, max 12 picks; return {"picks":[]} if none match.'
-  ].join('\n');
+    `Sort descending by relevance, max ${maxPicks} picks; return {"picks":[]} if none match.`
+  );
+  const system = systemLines.join('\n');
 
   const legend = '字段顺序：[id, 名称, UCS分类, 描述, 时长秒, 采样率, 声道, 命中依据与FFT声学特征]';
   const user = [
-    '需求：' + query + target + ucsHint,
+    formatVisionBrief(hasVision ? opts.vision : null, query) + target + ucsHint,
     legend,
     '候选 JSON：' + JSON.stringify(rows),
     '再提醒一次：id 必须是候选里出现的完整路径，只输出 JSON。'
@@ -733,22 +768,22 @@ function baseName(p) {
 export function buildExpandMessages(query, ucsHints = [], libCatalog = []) {
   const ucsRef = Array.isArray(ucsHints) && ucsHints.length
     ? '\n官方 UCS v8.2.1 候选参考（ucsCatIds 从中挑选）：\n' +
-      ucsHints.slice(0, 22).map((u) => `${u.id}(${u.catZh || u.cat}/${u.subZh || u.sub})`).join(' | ')
+      ucsHints.slice(0, 26).map((u) => `${u.id}(${u.catZh || u.cat}/${u.subZh || u.sub})`).join(' | ')
     : '';
   const libRef = Array.isArray(libCatalog) && libCatalog.length
-    ? '\n用户当前素材库真实目录清单（请判断最可能藏着目标声音的目录，填入 targetLibs，写原始目录名）：\n' +
-      libCatalog.slice(0, 60).map((c) => `- ${c.name} (${c.count}条)`).join('\n')
+    ? '\n用户当前素材库真实目录清单（包含中文与英文目录，请判断最可能藏着目标声音的目录，填入 targetLibs，写原始目录名）：\n' +
+      libCatalog.slice(0, 100).map((c) => `- ${c.name} (${c.count}条)`).join('\n')
     : '';
   const outLang = aiLangName();
   const system = [
-    'You are an expert SFX library routing and query-expansion assistant (UCS v8.2.1 + folder routing + acoustic profile).',
+    'You are an expert SFX library routing and query-expansion assistant (UCS v8.2.1 + bilingual folder routing + acoustic profile).',
     'The user describes a desired sound in any language. Return:',
-    '1) targetLibs: 1-8 exact folder names from the provided catalog most likely to contain the sound (copy verbatim; empty if none).',
-    '2) terms: single/short search tokens matching English/UCS AND user-language filenames (English SFX terms first, plus native equivalents).',
-    '3) keywords: 6-16 high-signal core words (English prioritized, no filler words like "sound"/"sfx").',
-    '4) where: broad category terms (ambience, city, exterior, interior, door, vehicle, etc.).',
+    '1) targetLibs: 1-10 exact folder names from the provided catalog most likely to contain the sound (check BOTH Chinese and English folder names; copy verbatim; empty if none).',
+    '2) terms: 10-28 short search tokens matching BOTH English/UCS AND Chinese/native filenames (e.g. for iron door creak: door, gate, iron, metal, hinge, creak, squeak, groan, latch, slam, 铁门, 开关门, 金属门, 门轴, 吱呀, 摩擦).',
+    '3) keywords: 6-16 high-signal core words (both English and Chinese core words; no filler words like "sound"/"sfx"/"音效").',
+    '4) where: broad category terms (ambience, city, door, metal, vehicle, foley, etc.).',
     '5) avoid: excluded traits/keywords.',
-    '6) ucsCatIds: up to 6 matching official UCS v8.2.1 CatIDs (e.g., AMBUrbn, AMBNght, DOORWood).',
+    '6) ucsCatIds: up to 8 matching official UCS v8.2.1 CatIDs (e.g., DOORMetl, DOORCrk, METLSqk).',
     '7) acoustic: {brightness:"dark|mid|bright|any", texture:"noisy|tonal|any", envelope:"transient|sustained|any"}.',
     `Write "note" concisely in ${outLang}. Output strict JSON only:`,
     `{"targetLibs":["..."],"terms":["..."],"avoid":["..."],"where":["..."],"keywords":["..."],"ucsCatIds":["..."],"acoustic":{"brightness":"any","texture":"any","envelope":"any"},"note":"one-line summary in ${outLang}"}`
@@ -759,9 +794,15 @@ export function buildExpandMessages(query, ucsHints = [], libCatalog = []) {
   ];
 }
 
-/** 抠出 {targetLibs, terms, avoid, where, keywords, ucsCatIds, acoustic, note}，容忍代码块和前后废话。 */
+function stripThinkAndFences(text) {
+  const noThink = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const fenced = noThink.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  return (fenced ? fenced[1] : noThink).trim();
+}
+
+/** 抠出 {targetLibs, terms, avoid, where, keywords, ucsCatIds, acoustic, note}，容忍 <think>、代码块和前后废话。 */
 export function parseExpandReply(text) {
-  const raw = String(text || '');
+  const raw = stripThinkAndFences(text);
   const start = raw.indexOf('{');
   const end = raw.lastIndexOf('}');
   if (start < 0 || end <= start) return { targetLibs: [], terms: [], avoid: [], where: [], keywords: [], ucsCatIds: [], acoustic: null, note: '', error: '模型没有返回 JSON' };
@@ -812,7 +853,7 @@ export function buildUcsClassifyMessages(items, candidateUcs) {
 }
 
 export function parseUcsClassifyReply(text) {
-  const raw = String(text || '');
+  const raw = stripThinkAndFences(text);
   const s = raw.indexOf('{'), e = raw.lastIndexOf('}');
   if (s < 0 || e <= s) return [];
   try {
@@ -851,9 +892,9 @@ export function buildImageMessages(query, dataUrl) {
   ];
 }
 
-/** 抠出 {scene, sounds, terms, avoid, note}，容忍代码块和前后废话。 */
+/** 抠出 {scene, sounds, terms, avoid, note}，容忍 <think>、代码块和前后废话。 */
 export function parseImageReply(text) {
-  const raw = String(text || '');
+  const raw = stripThinkAndFences(text);
   const start = raw.indexOf('{');
   const end = raw.lastIndexOf('}');
   if (start < 0 || end <= start) {
@@ -896,16 +937,23 @@ export function buildScanMessages(query, items, opts = {}) {
   const slice = pool.slice(start, start + count);
   const rows = slice.map((it, i) => scanRow(it, i));
   const outLang = aiLangName(opts.lang);
-  const system = [
+  const hasVision = !!(opts.vision && (opts.vision.scene || (opts.vision.sounds && opts.vision.sounds.length)));
+  const systemLines = [
     'You are a film/game sound design SFX library search assistant.',
     'The user gives a request and a slice of library filenames. Pick ONLY from the provided list; never invent entries.',
-    'Exclude anything matching user exclusions.',
+    'Exclude anything matching user exclusions.'
+  ];
+  if (hasVision) {
+    systemLines.push('CRITICAL: The reference image was ALREADY analyzed by a vision model below; never say "图片未提供" or "no image provided".');
+  }
+  systemLines.push(
     `Write each "r" (short reason) and optional "note" in ${outLang}. Output strict JSON only:`,
     `{"picks":[{"i":sliceIndex,"s":0-100,"r":"short reason in ${outLang}"}],"note":"optional summary in ${outLang}"}`,
     'Max 20 picks sorted descending by relevance; return {"picks":[]} if none match.'
-  ].join('\n');
+  );
+  const system = systemLines.join('\n');
   const user = [
-    '需求：' + String(query || ''),
+    formatVisionBrief(hasVision ? opts.vision : null, query),
     '这一段是素材库的第 ' + (start + 1) + '~' + (start + slice.length) + ' 条（全库共 ' + pool.length + ' 条）。',
     '字段顺序：[段内序号, 名称, 分类]',
     JSON.stringify(rows),
@@ -923,7 +971,7 @@ export function buildScanMessages(query, items, opts = {}) {
 
 /** 抠出扫描结果里的 picks（段内序号）。 */
 export function parseScanReply(text) {
-  const raw = String(text || '');
+  const raw = stripThinkAndFences(text);
   const start = raw.indexOf('{');
   const end = raw.lastIndexOf('}');
   if (start < 0 || end <= start) return { picks: [], note: '', error: '模型没有返回 JSON' };

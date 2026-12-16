@@ -72,6 +72,8 @@ let currentLang = normalizeLang(readInitialLang());
 const listeners = new Set();
 const origTextMap = new WeakMap();
 const origAttrMap = new WeakMap();
+const lastAppliedTextMap = new WeakMap();
+const lastAppliedAttrMap = new WeakMap();
 let observer = null;
 let mutQueue = new Set();
 let mutScheduled = false;
@@ -157,14 +159,18 @@ function translateAttrs(el) {
   if (!el || el.nodeType !== 1) return;
   if (el.hasAttribute('data-i18n-skip')) return;
   let map = origAttrMap.get(el);
+  let applied = lastAppliedAttrMap.get(el);
   for (const attr of ATTRS) {
     if (!el.hasAttribute(attr)) continue;
     const cur = el.getAttribute(attr) || '';
-    if (!map && isLikelyZhSource(cur)) { map = {}; origAttrMap.set(el, map); }
-    if (map && !(attr in map) && isLikelyZhSource(cur)) map[attr] = cur;
+    const wasApplied = applied && applied[attr] === cur;
+    if (!wasApplied && !map && isLikelyZhSource(cur)) { map = {}; origAttrMap.set(el, map); }
+    if (!wasApplied && map && !(attr in map) && isLikelyZhSource(cur)) map[attr] = cur;
     if (!map || !(attr in map)) continue;
     const orig = map[attr];
     const target = currentLang !== 'zh-CN' ? tr(orig) : orig;
+    if (!applied) { applied = {}; lastAppliedAttrMap.set(el, applied); }
+    applied[attr] = target;
     if (cur !== target) el.setAttribute(attr, target);
   }
 }
@@ -175,11 +181,13 @@ function translateTextNode(node) {
   if (!parent || isSkippedEl(parent)) return;
   const cur = node.nodeValue || '';
   if (!origTextMap.has(node)) {
+    if (lastAppliedTextMap.get(node) === cur) return;
     if (!isLikelyZhSource(cur)) return;
     origTextMap.set(node, cur);
   }
   const orig = origTextMap.get(node);
   const target = currentLang !== 'zh-CN' ? tr(orig) : orig;
+  lastAppliedTextMap.set(node, target);
   if (cur !== target) node.nodeValue = target;
 }
 
@@ -217,6 +225,7 @@ function syncObserver() {
         for (const r of records) {
           if (r.type === 'characterData' && r.target) {
             const val = r.target.nodeValue || '';
+            if (lastAppliedTextMap.get(r.target) === val) continue;
             if (origTextMap.has(r.target) && val === tr(origTextMap.get(r.target))) continue;
             if (isLikelyZhSource(val)) {
               origTextMap.set(r.target, val);
@@ -224,6 +233,8 @@ function syncObserver() {
             }
           } else if (r.type === 'attributes' && r.target) {
             const val = r.target.getAttribute(r.attributeName) || '';
+            const appMap = lastAppliedAttrMap.get(r.target);
+            if (appMap && appMap[r.attributeName] === val) continue;
             const curMap = origAttrMap.get(r.target);
             if (curMap && r.attributeName in curMap && val === tr(curMap[r.attributeName])) continue;
             if (isLikelyZhSource(val)) {

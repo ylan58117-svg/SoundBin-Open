@@ -12,7 +12,7 @@
 > 將散落在各顆硬碟中的海量音檔納入同一座高速工作台——毫秒級檢索、非破壞性即時調變、依 UCS 標準歸檔，選取後直接拖進 DAW 時間軸。
 > **匯入絕不複製檔案，編輯絕不改寫原始音檔**——SoundBin 始終守護你的母帶素材庫。
 
-[![Version](https://img.shields.io/badge/version-3.4.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.6.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#安裝與快速上手)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-五語系智慧整理與安全匯出)

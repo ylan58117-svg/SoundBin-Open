@@ -13,17 +13,27 @@
    所以不需要任何原生模块，也不依赖本机装没装 VST。
    ========================================================================== */
 
+export const MAX_EQ_BANDS = 12;
+
+export const EQ_FILTER_TYPES = ['peaking', 'lowshelf', 'highshelf', 'highpass', 'lowpass', 'notch', 'bandpass'];
+
+export const EQ_BAND_PALETTE = [
+  '#fbbf24', '#38bdf8', '#34d399', '#fb7185',
+  '#a78bfa', '#f97316', '#22d3ee', '#e879f9'
+];
+
 export const FX_DEFAULTS = {
   enabled: false,
+  eqBands: null,     // 3.6.0 Pro-Q 3 动态多节点数组（null=兼容旧 5 段字段，[]=平直无节点，最多 12 个）
   hp: 20,            // Hz，低切（XY 面板的高通模式能一路推到 18 kHz）
   lp: 18000,         // Hz，高切
-  lowMidFreq: 250,   // Hz，3.5.0 5段均衡第2段：低中频
+  lowMidFreq: 250,   // Hz，兼容旧 5 段预设
   lowMidGain: 0,     // dB，-18..+18
   lowMidQ: 1.0,
-  bellFreq: 900,     // Hz，中频中心（第3段）
+  bellFreq: 900,     // Hz
   bellGain: 0,       // dB，-18..+18
   bellQ: 0.9,
-  highMidFreq: 3600, // Hz，3.5.0 5段均衡第4段：高中频
+  highMidFreq: 3600, // Hz
   highMidGain: 0,    // dB，-18..+18
   highMidQ: 1.0,
   compOn: false,
@@ -57,14 +67,67 @@ export const FX_DEFAULTS = {
   crushMix: 0.6       // 0..1
 };
 
+export function normalizeEqBand(raw, idx = 0) {
+  const b = raw && typeof raw === 'object' ? raw : {};
+  const type = EQ_FILTER_TYPES.includes(b.type) ? b.type : 'peaking';
+  const f = Number(b.freq);
+  const g = Number(b.gain);
+  const q = Number(b.q);
+  const defQ = (type === 'highpass' || type === 'lowpass') ? 0.71 : 1.0;
+  return {
+    id: String(b.id || `b${idx + 1}`),
+    type,
+    freq: Number.isFinite(f) ? Math.max(20, Math.min(20000, Math.round(f))) : 1000,
+    gain: Number.isFinite(g) ? Math.max(-18, Math.min(18, Math.round(g * 10) / 10)) : 0,
+    q: Number.isFinite(q) ? Math.max(0.15, Math.min(16, Math.round(q * 100) / 100)) : defQ,
+    enabled: b.enabled !== false,
+    color: typeof b.color === 'string' && /^#[0-9a-f]{3,8}$/i.test(b.color)
+      ? b.color
+      : EQ_BAND_PALETTE[idx % EQ_BAND_PALETTE.length]
+  };
+}
+
+export function legacyFieldsToEqBands(p) {
+  const out = [];
+  if (!p) return out;
+  if (Number(p.hp) > 20.5) {
+    out.push(normalizeEqBand({ id: 'leg-hp', type: 'highpass', freq: p.hp, gain: 0, q: 0.71, enabled: true, color: '#38bdf8' }, out.length));
+  }
+  if (Math.abs(Number(p.lowMidGain) || 0) >= 0.05) {
+    out.push(normalizeEqBand({ id: 'leg-lm', type: 'peaking', freq: p.lowMidFreq, gain: p.lowMidGain, q: p.lowMidQ, enabled: true, color: '#34d399' }, out.length));
+  }
+  if (Math.abs(Number(p.bellGain) || 0) >= 0.05) {
+    out.push(normalizeEqBand({ id: 'leg-mid', type: 'peaking', freq: p.bellFreq, gain: p.bellGain, q: p.bellQ, enabled: true, color: '#fbbf24' }, out.length));
+  }
+  if (Math.abs(Number(p.highMidGain) || 0) >= 0.05) {
+    out.push(normalizeEqBand({ id: 'leg-hm', type: 'peaking', freq: p.highMidFreq, gain: p.highMidGain, q: p.highMidQ, enabled: true, color: '#fb7185' }, out.length));
+  }
+  if (Number(p.lp) < 17950) {
+    out.push(normalizeEqBand({ id: 'leg-lp', type: 'lowpass', freq: p.lp, gain: 0, q: 0.71, enabled: true, color: '#a78bfa' }, out.length));
+  }
+  return out;
+}
+
+export function effectiveEqBands(params) {
+  const p = params || {};
+  if (Array.isArray(p.eqBands)) {
+    return p.eqBands.slice(0, MAX_EQ_BANDS).map((b, i) => normalizeEqBand(b, i));
+  }
+  return legacyFieldsToEqBands(p);
+}
+
 export function clampFx(p) {
   const src = p || {};
   const num = (v, def, lo, hi) => {
     const n = Number(v);
     return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : def;
   };
+  const eqBands = Array.isArray(src.eqBands)
+    ? src.eqBands.slice(0, MAX_EQ_BANDS).map((b, i) => normalizeEqBand(b, i))
+    : null;
   return {
     enabled: !!src.enabled,
+    eqBands,
     hp: num(src.hp, FX_DEFAULTS.hp, 20, 18000),
     lp: num(src.lp, FX_DEFAULTS.lp, 120, 20000),
     lowMidFreq: num(src.lowMidFreq, FX_DEFAULTS.lowMidFreq, 60, 1200),
@@ -172,33 +235,16 @@ export function createFxChain(ctx, params) {
   const input = ctx.createGain();
   const output = ctx.createGain();
 
-  const hp = ctx.createBiquadFilter();
-  hp.type = 'highpass';
-  hp.frequency.value = p0.hp;
-  hp.Q.value = 0.707;
-
-  const lowMid = ctx.createBiquadFilter();
-  lowMid.type = 'peaking';
-  lowMid.frequency.value = p0.lowMidFreq;
-  lowMid.gain.value = p0.lowMidGain;
-  lowMid.Q.value = p0.lowMidQ;
-
-  const bell = ctx.createBiquadFilter();
-  bell.type = 'peaking';
-  bell.frequency.value = p0.bellFreq;
-  bell.gain.value = p0.bellGain;
-  bell.Q.value = p0.bellQ;
-
-  const highMid = ctx.createBiquadFilter();
-  highMid.type = 'peaking';
-  highMid.frequency.value = p0.highMidFreq;
-  highMid.gain.value = p0.highMidGain;
-  highMid.Q.value = p0.highMidQ;
-
-  const lp = ctx.createBiquadFilter();
-  lp.type = 'lowpass';
-  lp.frequency.value = p0.lp;
-  lp.Q.value = 0.707;
+  // 3.6.0 Pro-Q 3 风格 12 段预分配动态均衡池（零重连爆音：空闲/旁通段直设为 0dB Peaking 透明直通）
+  const eqNodes = [];
+  for (let i = 0; i < MAX_EQ_BANDS; i++) {
+    const f = ctx.createBiquadFilter();
+    f.type = 'peaking';
+    f.frequency.value = 1000;
+    f.gain.value = 0;
+    f.Q.value = 1.0;
+    eqNodes.push(f);
+  }
 
   const comp = ctx.createDynamicsCompressor();
   comp.threshold.value = p0.compThreshold;
@@ -235,13 +281,12 @@ export function createFxChain(ctx, params) {
   const delayWet = ctx.createGain();
   delayWet.gain.value = p0.delayOn ? p0.delayMix : 0;
 
-  // 串联主链（5 段均衡 → 压缩）
-  input.connect(hp);
-  hp.connect(lowMid);
-  lowMid.connect(bell);
-  bell.connect(highMid);
-  highMid.connect(lp);
-  lp.connect(comp);
+  // 串联主链（12 段动态均衡池 → 压缩）
+  input.connect(eqNodes[0]);
+  for (let i = 0; i < eqNodes.length - 1; i++) {
+    eqNodes[i].connect(eqNodes[i + 1]);
+  }
+  eqNodes[eqNodes.length - 1].connect(comp);
 
   // 质感：干湿并联后再汇合
   comp.connect(driveDry);
@@ -395,17 +440,35 @@ export function createFxChain(ctx, params) {
 
   function update(params) {
     const p = clampFx(params);
-    ramp(hp.frequency, p.hp);
-    ramp(lowMid.frequency, p.lowMidFreq);
-    ramp(lowMid.gain, p.lowMidGain);
-    ramp(lowMid.Q, p.lowMidQ);
-    ramp(bell.frequency, p.bellFreq);
-    ramp(bell.gain, p.bellGain);
-    ramp(bell.Q, p.bellQ);
-    ramp(highMid.frequency, p.highMidFreq);
-    ramp(highMid.gain, p.highMidGain);
-    ramp(highMid.Q, p.highMidQ);
-    ramp(lp.frequency, p.lp);
+    const bands = effectiveEqBands(p);
+    const nyq = Math.max(4000, ((ctx.sampleRate || 48000) / 2) * 0.98);
+    for (let i = 0; i < eqNodes.length; i++) {
+      const node = eqNodes[i];
+      const b = i < bands.length ? bands[i] : null;
+      if (!b || !b.enabled) {
+        if (node.type !== 'peaking') node.type = 'peaking';
+        ramp(node.gain, 0);
+        ramp(node.Q, 1.0);
+        continue;
+      }
+      if (node.type !== b.type) node.type = b.type;
+      ramp(node.frequency, Math.max(20, Math.min(nyq, b.freq)));
+      if (b.type === 'highpass' || b.type === 'lowpass') {
+        // Web Audio HP/LP 的 Q 单位为 dB（0dB = Butterworth 0.707），换算后与 RBJ 曲线完全一致
+        const qDb = 20 * Math.log10(Math.max(0.15, b.q) / Math.SQRT1_2);
+        ramp(node.Q, Math.max(-18, Math.min(24, qDb)));
+        ramp(node.gain, 0);
+      } else if (b.type === 'lowshelf' || b.type === 'highshelf') {
+        ramp(node.gain, b.gain);
+        ramp(node.Q, 0.707);
+      } else if (b.type === 'notch' || b.type === 'bandpass') {
+        ramp(node.Q, Math.max(0.15, Math.min(16, b.q)));
+        ramp(node.gain, 0);
+      } else {
+        ramp(node.gain, b.gain);
+        ramp(node.Q, Math.max(0.15, Math.min(16, b.q)));
+      }
+    }
 
     // 压缩器关掉的时候把阈值推到顶、比例 1:1，等于直通
     if (p.compOn) {
@@ -494,45 +557,72 @@ export function createFxChain(ctx, params) {
   return {
     input, output, update, dispose, flushImpulse,
     impulseInfo: () => ({ seconds: builtRevTime, damp: builtDamp, pending: !!impulseTimer }),
-    nodes: { hp, lowMid, bell, highMid, lp, comp, driveDry, drivePre, driveShaper, driveWet, driveOut, dry, wet, conv, delay, delayTone, delayFb, delayWet }
+    nodes: { eqNodes, comp, driveDry, drivePre, driveShaper, driveWet, driveOut, dry, wet, conv, delay, delayTone, delayFb, delayWet }
   };
 }
 
-/** 3.5.0 纯数学 RBJ Biquad 5 段 EQ 总幅频响应（dB），无音频播放也能精确绘制曲线。 */
-export function evalEqResponseDb(params, freqs, sampleRate = 48000) {
-  const p = clampFx(params);
-  const sr = Math.max(8000, Number(sampleRate) || 48000);
+function biquadCoeffsForBand(band, sr) {
+  if (!band || !band.enabled) return null;
+  const type = band.type || 'peaking';
+  const fc = Math.max(10, Math.min(sr * 0.49, Number(band.freq) || 1000));
+  const w0 = (2 * Math.PI * fc) / sr;
+  const cosw = Math.cos(w0);
+  const sinw = Math.sin(w0);
+  const Q = Math.max(0.15, Number(band.q) || 0.707);
+  const gainDb = Number(band.gain) || 0;
+  let b0, b1, b2, a0, a1, a2;
+
+  if (type === 'highpass') {
+    const alpha = sinw / (2 * Q);
+    b0 = (1 + cosw) / 2; b1 = -(1 + cosw); b2 = (1 + cosw) / 2;
+    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+  } else if (type === 'lowpass') {
+    const alpha = sinw / (2 * Q);
+    b0 = (1 - cosw) / 2; b1 = 1 - cosw; b2 = (1 - cosw) / 2;
+    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+  } else if (type === 'notch') {
+    const alpha = sinw / (2 * Q);
+    b0 = 1; b1 = -2 * cosw; b2 = 1;
+    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+  } else if (type === 'bandpass') {
+    const alpha = sinw / (2 * Q);
+    b0 = alpha; b1 = 0; b2 = -alpha;
+    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+  } else if (type === 'lowshelf') {
+    if (Math.abs(gainDb) < 0.01) return null;
+    const A = Math.pow(10, gainDb / 40);
+    const alpha = sinw * Math.SQRT1_2; // Web Audio lowshelf 固定 S=1
+    const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+    b0 = A * ((A + 1) - (A - 1) * cosw + twoSqrtAAlpha);
+    b1 = 2 * A * ((A - 1) - (A + 1) * cosw);
+    b2 = A * ((A + 1) - (A - 1) * cosw - twoSqrtAAlpha);
+    a0 = (A + 1) + (A - 1) * cosw + twoSqrtAAlpha;
+    a1 = -2 * ((A - 1) + (A + 1) * cosw);
+    a2 = (A + 1) + (A - 1) * cosw - twoSqrtAAlpha;
+  } else if (type === 'highshelf') {
+    if (Math.abs(gainDb) < 0.01) return null;
+    const A = Math.pow(10, gainDb / 40);
+    const alpha = sinw * Math.SQRT1_2; // Web Audio highshelf 固定 S=1
+    const twoSqrtAAlpha = 2 * Math.sqrt(A) * alpha;
+    b0 = A * ((A + 1) + (A - 1) * cosw + twoSqrtAAlpha);
+    b1 = -2 * A * ((A - 1) + (A + 1) * cosw);
+    b2 = A * ((A + 1) + (A - 1) * cosw - twoSqrtAAlpha);
+    a0 = (A + 1) - (A - 1) * cosw + twoSqrtAAlpha;
+    a1 = 2 * ((A - 1) - (A + 1) * cosw);
+    a2 = (A + 1) - (A - 1) * cosw - twoSqrtAAlpha;
+  } else {
+    if (Math.abs(gainDb) < 0.01) return null;
+    const A = Math.pow(10, gainDb / 40);
+    const alpha = sinw / (2 * Q);
+    b0 = 1 + alpha * A; b1 = -2 * cosw; b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A; a1 = -2 * cosw; a2 = 1 - alpha / A;
+  }
+  return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0];
+}
+
+function evalCoeffsDb(coeffs, freqs, sr) {
   const out = new Float32Array(freqs.length);
-  const coeffs = [];
-
-  const addFilter = (type, f0, Q, gainDb = 0) => {
-    const fc = Math.max(10, Math.min(sr * 0.49, Number(f0) || 1000));
-    const w0 = (2 * Math.PI * fc) / sr;
-    const cosw = Math.cos(w0);
-    const sinw = Math.sin(w0);
-    const alpha = sinw / (2 * Math.max(0.1, Q));
-    let b0, b1, b2, a0, a1, a2;
-    if (type === 'highpass') {
-      b0 = (1 + cosw) / 2; b1 = -(1 + cosw); b2 = (1 + cosw) / 2;
-      a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
-    } else if (type === 'lowpass') {
-      b0 = (1 - cosw) / 2; b1 = 1 - cosw; b2 = (1 - cosw) / 2;
-      a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
-    } else {
-      if (Math.abs(gainDb) < 0.01) return;
-      const A = Math.pow(10, gainDb / 40);
-      b0 = 1 + alpha * A; b1 = -2 * cosw; b2 = 1 - alpha * A;
-      a0 = 1 + alpha / A; a1 = -2 * cosw; a2 = 1 - alpha / A;
-    }
-    coeffs.push([b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0]);
-  };
-
-  if (p.hp > 20.5) addFilter('highpass', p.hp, 0.707);
-  addFilter('peaking', p.lowMidFreq, p.lowMidQ, p.lowMidGain);
-  addFilter('peaking', p.bellFreq, p.bellQ, p.bellGain);
-  addFilter('peaking', p.highMidFreq, p.highMidQ, p.highMidGain);
-  if (p.lp < 19950) addFilter('lowpass', p.lp, 0.707);
-
+  if (!coeffs.length) return out;
   for (let i = 0; i < freqs.length; i++) {
     const w = (2 * Math.PI * Math.min(sr * 0.49, freqs[i])) / sr;
     const c1 = Math.cos(w), s1 = Math.sin(w);
@@ -550,6 +640,26 @@ export function evalEqResponseDb(params, freqs, sampleRate = 48000) {
     out[i] = magSq > 1e-9 ? 10 * Math.log10(magSq) : -48;
   }
   return out;
+}
+
+/** 3.6.0 单段 RBJ Biquad 响应曲线（供 Pro-Q 3 风格单个节点高亮彩色填充绘制） */
+export function evalSingleBandResponseDb(band, freqs, sampleRate = 48000) {
+  const sr = Math.max(8000, Number(sampleRate) || 48000);
+  const c = biquadCoeffsForBand(band, sr);
+  return evalCoeffsDb(c ? [c] : [], freqs, sr);
+}
+
+/** 3.6.0 纯数学 RBJ Biquad 动态多段 EQ 总幅频响应（支持全部 7 种滤波形态） */
+export function evalEqResponseDb(params, freqs, sampleRate = 48000) {
+  const p = clampFx(params);
+  const sr = Math.max(8000, Number(sampleRate) || 48000);
+  const bands = effectiveEqBands(p);
+  const coeffs = [];
+  for (const b of bands) {
+    const c = biquadCoeffsForBand(b, sr);
+    if (c) coeffs.push(c);
+  }
+  return evalCoeffsDb(coeffs, freqs, sr);
 }
 
 /**

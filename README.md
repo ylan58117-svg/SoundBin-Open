@@ -12,7 +12,7 @@
 > Bring scattered audio libraries from any drive into one fast workspace—search in milliseconds, audition & shape non-destructively, organize by UCS, and drag straight onto your DAW timeline.
 > **Zero-copy import. Zero modification to original files.** SoundBin always protects your master library.
 
-[![Version](https://img.shields.io/badge/version-3.4.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.6.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#installation--quick-start)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#ucs-v821-organizer--safe-export)

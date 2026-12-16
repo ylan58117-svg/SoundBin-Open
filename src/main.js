@@ -24,6 +24,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { Readable } = require('node:stream');
 const { Worker } = require('node:worker_threads');
 
@@ -35,6 +36,8 @@ const soundbox = require('./soundbox');
 const vault = require('./vault');
 const { createHotUpdater } = require('./updater');
 const { getLang, setLang, normalizeLang, mTr, mainErr } = require('./locales/main-i18n');
+const codebuddy = require('./codebuddy');
+const localAgents = require('./local-agents');
 
 // 2.8.0 桌面音效工作台允许悬停直接试听，避免首次点击前被 Chromium 自动播放策略静音
 try { app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required'); } catch { /* ignore */ }
@@ -242,6 +245,7 @@ function mimeFor(p) {
 // File serving with Range support (needed for seeking inside <audio>)
 // ---------------------------------------------------------------------------
 async function serveFile(filePath, rangeHeader) {
+  if (!filePath.startsWith(artCacheDir())) markUserDiskActivity(1400);
   let stat;
   try {
     stat = await fsp.stat(filePath);
@@ -515,11 +519,23 @@ function makeLimiter(limitOrFn) {
   };
 }
 
-const withProbeLimit = makeLimiter(() => (isLowSpec() ? 4 : 16));
+const withProbeLimit = makeLimiter(() => (isLowSpec() ? 4 : 10));
 const withPeaksLimit = makeLimiter(() => (isLowSpec() ? 2 : 4));
 const withReadLimit = makeLimiter(() => (isLowSpec() ? 2 : 4));
+const withArtSlowLimit = makeLimiter(() => (isLowSpec() ? 2 : 4));
+let activeHighPeaks = 0;
+let userDiskBusyUntil = 0;
+let peakLowResumeTimer = null;
 
-// 2.9.0 优先级线程池：交互波形（peaks/deep）优先插队，多核时始终给交互波形预留 1 条通道，绝不被后台频谱任务堵死
+function markUserDiskActivity(ms = 1600) {
+  const until = Date.now() + ms;
+  if (until > userDiskBusyUntil) userDiskBusyUntil = until;
+}
+function isUserDiskBusy() {
+  return activeHighPeaks > 0 || Date.now() < userDiskBusyUntil;
+}
+
+// 2.9.0 / 3.6.0 优先级线程池：交互波形（peaks/deep）采用 LIFO 抢占（最新点击绝对优先）并自动丢弃积压的旧切歌任务
 function maxPeakWorkers() {
   return isLowSpec() ? 1 : Math.max(1, Math.min(4, CPU_COUNT - 1));
 }
@@ -536,16 +552,29 @@ function activeLowWorkerCount() {
 
 function pumpPeakQueue() {
   const cap = maxPeakWorkers();
-  const lowCap = cap >= 2 ? cap - 1 : 1;
+  const lowCap = cap >= 3 ? Math.min(2, cap - 2) : 1;
   while (peakHighQueue.length || peakLowQueue.length) {
     let pickHigh = peakHighQueue.length > 0;
-    if (!pickHigh && activeLowWorkerCount() >= lowCap) return;
+    if (!pickHigh) {
+      if (isUserDiskBusy()) {
+        if (!peakLowResumeTimer) {
+          peakLowResumeTimer = setTimeout(() => {
+            peakLowResumeTimer = null;
+            pumpPeakQueue();
+          }, 260);
+          if (peakLowResumeTimer.unref) peakLowResumeTimer.unref();
+        }
+        return;
+      }
+      if (activeLowWorkerCount() >= lowCap) return;
+    }
     let w = peakWorkers.find((x) => !x.busy);
     if (!w) {
       if (peakWorkers.length >= cap) return;
       w = spawnPeakWorker();
     }
-    const job = pickHigh ? peakHighQueue.shift() : peakLowQueue.shift();
+    // 3.6.0 高优波形用 LIFO（pop），用户连点多个大文件时永远先算当前正在看的那条
+    const job = pickHigh ? peakHighQueue.pop() : peakLowQueue.shift();
     w.busy = true;
     w.priority = pickHigh ? 'high' : 'low';
     w.job = job.resolve;
@@ -594,18 +623,43 @@ function terminatePeakWorkers() {
 function peaksInWorker(pcm, mode = 'peaks', priority = null) {
   const prio = priority || (mode === 'spectral' ? 'low' : 'high');
   return new Promise((resolve) => {
-    if (prio === 'high') peakHighQueue.push({ pcm, mode, resolve });
-    else peakLowQueue.push({ pcm, mode, resolve });
+    if (prio === 'high') {
+      // 3.6.0 连切大文件防积压：若高优队列已有过时未启动的同类 peaks 请求，直接作废旧请求释放通道
+      if (mode === 'peaks' && peakHighQueue.length >= 2) {
+        for (let i = peakHighQueue.length - 1; i >= 0; i--) {
+          if (peakHighQueue[i].mode === 'peaks') {
+            const stale = peakHighQueue.splice(i, 1)[0];
+            if (stale && stale.resolve) stale.resolve({ ok: false, reason: 'superseded', error: 'superseded' });
+          }
+        }
+      }
+      peakHighQueue.push({ pcm, mode, resolve });
+    } else {
+      peakLowQueue.push({ pcm, mode, resolve });
+    }
     pumpPeakQueue();
   });
 }
 
 async function analyze(filePath, opts = {}) {
   // peaks=false 时只读文件头（probe）：不保留多 MB 封面字节、限流在低优先级信号量里；
-  // peaks=true 是用户点播/波形高优先级请求，直接绕过后台 probe 队列确保秒响！
+  // peaks=true 或 priority=true 是用户点播/波形高优先级请求，直接绕过后台 probe 队列确保秒响！
   const wantPeaks = opts.peaks !== false;
+  const isPriority = opts.priority === true;
   const tagBytes = Number.isFinite(opts.tagBytes) ? opts.tagBytes : (wantPeaks ? (2 << 20) : (256 * 1024));
   const run = async () => {
+    if (!wantPeaks && !isPriority && activeHighPeaks > 0) {
+      for (let w = 0; w < 12 && activeHighPeaks > 0; w++) {
+        await new Promise((r) => setTimeout(r, 90));
+      }
+    }
+    if (wantPeaks) {
+      activeHighPeaks++;
+      markUserDiskActivity(2500);
+    } else if (isPriority) {
+      markUserDiskActivity(1200);
+    }
+    try {
     let stat;
     try {
       stat = await fsp.stat(filePath);
@@ -616,24 +670,25 @@ async function analyze(filePath, opts = {}) {
 
     const key = audio.cacheKey(filePath, stat.size, stat.mtimeMs);
     const needTags = opts.includeTags === true || !wantPeaks;
-    // 2.9.0 波形缓存秒开直通：命中磁盘峰值缓存后直接返回，完全跳过 inspect 与 2~4MB 标签重读
+    // 2.9.0 / 3.6.0 波形缓存秒开直通：附带推算时长与文件大小，杜绝未探测条目命中峰值缓存时 duration=0 造成波形黑屏
     if (wantPeaks && !needTags) {
       const fastPeaks = await loadPeakCache(key);
       if (fastPeaks) {
+        const estDur = (fastPeaks.binsPerSecond > 0 && fastPeaks.bins > 0) ? (fastPeaks.bins / fastPeaks.binsPerSecond) : 0;
+        const fastMeta = { size: stat.size, mtimeMs: stat.mtimeMs, duration: estDur, channels: fastPeaks.channels || 0 };
         const isAiff = /\.(aif|aiff|aifc)$/i.test(filePath);
         if (!isAiff) {
-          return { ok: true, kind: 'pcm', path: filePath, playPath: filePath, peaks: fastPeaks };
+          return { ok: true, kind: 'pcm', path: filePath, playPath: filePath, meta: fastMeta, peaks: fastPeaks };
         }
         const wavFile = path.join(wavCacheDir(), key + '.wav');
         try {
           const st = await fsp.stat(wavFile);
-          if (st.size > 44) return { ok: true, kind: 'pcm', path: filePath, playPath: wavFile, peaks: fastPeaks };
+          if (st.size > 44) return { ok: true, kind: 'pcm', path: filePath, playPath: wavFile, meta: fastMeta, peaks: fastPeaks };
         } catch { /* need transcode below */ }
       }
     }
 
     const info = await audio.inspect(filePath);
-    // 2.1.6 批量探测提速：90% 的 WAV 在 data 块之后没有尾部元数据，跳过二次开文件扫描速度提升 3 倍！
     const wavHasNoTrailer = !wantPeaks && info.ok && info.pcm && info.pcm.container === 'WAV' &&
       Number.isFinite(info.pcm.dataOffset) && Number.isFinite(info.pcm.dataBytes) &&
       (info.pcm.dataOffset + info.pcm.dataBytes >= stat.size - 8);
@@ -653,8 +708,12 @@ async function analyze(filePath, opts = {}) {
       };
     }
 
+    // 3.6.0 仅在明确需要指纹（去重/空闲补齐）时计算 audioSig，避免交互滚屏探测对机械盘做 3 次额外随机寻道（提速 4×）
+    const audioSig = (opts.withSig === true)
+      ? await audio.computeAudioSig(filePath, info, stat).catch(() => null)
+      : null;
+
     if (info.kind === 'browser') {
-      // 2.8.0 非 PCM（MP3/FLAC/OGG/M4A）优先直读上次落盘的波形峰值缓存，重启秒出波形不再重复解码
       const cachedPeaks = wantPeaks ? await loadPeakCache(key) : null;
       return {
         ok: true,
@@ -666,9 +725,9 @@ async function analyze(filePath, opts = {}) {
           ...info.meta,
           size: stat.size,
           mtimeMs: stat.mtimeMs,
+          audioSig: audioSig || undefined,
           tags: tags ? tags.flat : null,
           tagGroups: tags && tags.groups.length ? tags.groups : null,
-          // 只传描述信息：图片字节留在主进程，渲染层需要时走 art:cover 拿缓存文件
           cover: tags && tags.picture
             ? { mime: tags.picture.mime || 'image/jpeg', bytes: tags.picture.bytes || 0, source: 'embedded' }
             : null
@@ -682,9 +741,6 @@ async function analyze(filePath, opts = {}) {
 
     let playPath = filePath;
 
-    // AIFF / AIFC can't be decoded by Chromium. Transcode a throwaway WAV into
-    // the app cache for auditioning — the library file itself is never touched.
-    // 探测阶段不做这件事：一个几百 MB 的 AIFF 转码会拖死导入。
     if (!pcm.nativePlayback && wantPeaks) {
       const wavFile = path.join(wavCacheDir(), key + '.wav');
       let have = false;
@@ -703,10 +759,13 @@ async function analyze(filePath, opts = {}) {
     }
 
     let peaks = wantPeaks ? await loadPeakCache(key) : null;
+    let peakSuperseded = false;
     if (wantPeaks && !peaks) {
       try {
         const r = await peaksInWorker(pcm);
-        if (r && r.ok && r.data) {
+        if (r && r.reason === 'superseded') {
+          peakSuperseded = true;
+        } else if (r && r.ok && r.data) {
           peaks = {
             binsPerSecond: r.peaks.binsPerSecond,
             channels: r.peaks.channels,
@@ -721,6 +780,9 @@ async function analyze(filePath, opts = {}) {
         peaks = null;
       }
     }
+    if (peakSuperseded) {
+      return { ok: false, reason: 'superseded', path: filePath };
+    }
     if (peaks && wantPeaks && !peaks.layout) peaks.layout = pcm.layout || null;
 
     return {
@@ -733,9 +795,9 @@ async function analyze(filePath, opts = {}) {
         ...info.meta,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
+        audioSig: audioSig || undefined,
         tags: tags ? tags.flat : null,
         tagGroups: tags && tags.groups.length ? tags.groups : null,
-        // 只传描述信息：图片字节留在主进程，渲染层需要时走 art:cover 拿缓存文件
         cover: tags && tags.picture
           ? { mime: tags.picture.mime || 'image/jpeg', bytes: tags.picture.bytes || 0, source: 'embedded' }
           : null
@@ -749,10 +811,13 @@ async function analyze(filePath, opts = {}) {
         layout: peaks.layout || null
       } : null
     };
+    } finally {
+      if (wantPeaks) activeHighPeaks = Math.max(0, activeHighPeaks - 1);
+    }
   };
-  return wantPeaks
+  return (wantPeaks || isPriority)
     ? run()
-    : withProbeLimit(() => withTimeout(run(), 5500, { ok: false, reason: 'timeout', path: filePath }));
+    : withProbeLimit(() => withTimeout(run(), 12000, { ok: false, reason: 'timeout', path: filePath }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,7 +1186,9 @@ function shutdownBackgroundResources() {
   try { if (uiWatchdogTimer) { clearInterval(uiWatchdogTimer); uiWatchdogTimer = null; } } catch { /* ignore */ }
   try { spectralIndexJob.canceled = true; } catch { /* ignore */ }
   try { terminatePeakWorkers(); } catch { /* ignore */ }
+  try { codebuddy.stopServer(); } catch { /* ignore */ }
   try { globalShortcut.unregisterAll(); } catch { /* ignore */ }
+  try { flushArtDbRecords(); } catch { /* ignore */ }
   try { libDb.close(); } catch { /* ignore */ }
 }
 
@@ -1385,9 +1452,9 @@ ipcMain.handle('library:ai-candidates', (_e, opts) => {
     return { ok: false, total: 0, items: [], error: String(err) };
   }
 });
-ipcMain.handle('library:sample-catalog', (_e, maxDirs) => {
+ipcMain.handle('library:sample-catalog', (_e, arg) => {
   try {
-    return { ok: true, dirs: libDb.sampleCatalog(maxDirs || 60) };
+    return { ok: true, dirs: libDb.sampleCatalog(arg == null ? 60 : arg) };
   } catch (err) {
     return { ok: false, dirs: [], error: String(err) };
   }
@@ -1544,6 +1611,272 @@ ipcMain.handle('db:relink-paths', async (_e, pairs) => {
     return { ok: true, spectralMoved, lineageMoved };
   } catch (err) {
     return { ok: false, error: String(err) };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3.6.0 后台未分析元数据队列 / 纯音频内容查重 / 移动硬盘便携记录（.soundbin\catalog.sbcat）
+// ---------------------------------------------------------------------------
+ipcMain.handle('library:unanalyzed-paths', (_e, opts) => {
+  try {
+    const limit = Math.max(1, Math.min(200, Number(opts?.limit) || 24));
+    const paths = libDb.getUnanalyzedPaths(limit, { needSig: !!opts?.needSig });
+    return { ok: true, paths };
+  } catch (err) {
+    return { ok: false, paths: [], error: String(err) };
+  }
+});
+
+ipcMain.handle('dedupe:check-files', async (_e, payload) => {
+  try {
+    const paths = Array.isArray(payload?.paths) ? payload.paths.filter((p) => typeof p === 'string' && p) : [];
+    if (!paths.length) return { ok: true, sigByPath: {}, matches: [] };
+    const sigByPath = Object.create(null);
+    const metaByPath = Object.create(null);
+    let cursor = 0;
+    const CONC = isLowSpec() ? 4 : 8;
+    const worker = async () => {
+      while (cursor < paths.length) {
+        const p = paths[cursor++];
+        try {
+          const st = await withTimeout(fsp.stat(p), 4000, null);
+          if (!st || !st.isFile()) continue;
+          const info = await withTimeout(audio.inspect(p), 5000, null);
+          const sig = await withTimeout(audio.computeAudioSig(p, info, st), 5000, null);
+          if (sig) {
+            sigByPath[p] = sig;
+            metaByPath[p] = {
+              size: st.size,
+              mtimeMs: st.mtimeMs,
+              duration: (info && info.meta && info.meta.duration) || 0,
+              sr: (info && info.meta && info.meta.sampleRate) || 0,
+              ch: (info && info.meta && info.meta.channels) || 0,
+              bits: (info && info.meta && info.meta.bitDepth) || 0
+            };
+          }
+        } catch { /* ignore unreadable */ }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONC, paths.length) }, worker));
+
+    const sigs = Object.values(sigByPath);
+    const existingBySig = libDb.findByAudioSigs(sigs);
+    const batchFirstBySig = Object.create(null);
+    const matches = [];
+    for (const p of paths) {
+      const sig = sigByPath[p];
+      if (!sig) continue;
+      const ex = existingBySig[sig];
+      if (ex && ex.path.toLowerCase() !== p.toLowerCase()) {
+        matches.push({ newPath: p, sig, newMeta: metaByPath[p] || null, existing: ex, source: 'library' });
+        continue;
+      }
+      if (batchFirstBySig[sig] && batchFirstBySig[sig].path.toLowerCase() !== p.toLowerCase()) {
+        matches.push({ newPath: p, sig, newMeta: metaByPath[p] || null, existing: batchFirstBySig[sig], source: 'batch' });
+      } else if (!batchFirstBySig[sig]) {
+        batchFirstBySig[sig] = {
+          sig,
+          path: p,
+          name: path.basename(p),
+          dir: path.dirname(p),
+          categoryId: '',
+          addedAt: Date.now(),
+          ...(metaByPath[p] || {})
+        };
+      }
+    }
+    return { ok: true, sigByPath, matches };
+  } catch (err) {
+    return { ok: false, sigByPath: {}, matches: [], error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('dedupe:backfill-sigs', async (_e, opts) => {
+  try {
+    const limit = Math.max(1, Math.min(400, Number(opts?.limit) || 80));
+    const paths = libDb.getUnanalyzedPaths(limit, { needSig: true });
+    if (!paths.length) return { ok: true, updated: 0, remaining: 0 };
+    const pairs = [];
+    let cursor = 0;
+    const CONC = isLowSpec() ? 4 : 8;
+    const worker = async () => {
+      while (cursor < paths.length) {
+        const p = paths[cursor++];
+        try {
+          const sig = await withTimeout(audio.computeAudioSig(p), 5000, null);
+          if (sig) pairs.push({ path: p, sig });
+        } catch { /* ignore */ }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONC, paths.length) }, worker));
+    const updated = libDb.updateAudioSigs(pairs);
+    return { ok: true, updated, checked: paths.length };
+  } catch (err) {
+    return { ok: false, updated: 0, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('dedupe:scan-library', (_e, opts) => {
+  try {
+    const limit = Math.max(1, Math.min(2000, Number(opts?.limit) || 500));
+    const groups = libDb.findDuplicateAudioSigGroups(limit);
+    return { ok: true, groups };
+  } catch (err) {
+    return { ok: false, groups: [], error: String(err?.message || err) };
+  }
+});
+
+const CATALOG_DIR_NAME = '.soundbin';
+const CATALOG_FILE_NAME = 'catalog.sbcat';
+const CATALOG_META_NAME = 'catalog.meta.json';
+
+function normalizeDriveRoot(rootStr) {
+  let s = String(rootStr || '').trim().replace(/\//g, '\\');
+  if (/^[A-Za-z]:$/.test(s)) s += '\\';
+  if (s && !s.endsWith('\\')) s += '\\';
+  return s;
+}
+
+async function readCatalogMetaQuick(rootDir) {
+  const base = path.join(rootDir, CATALOG_DIR_NAME);
+  const metaFile = path.join(base, CATALOG_META_NAME);
+  const catFile = path.join(base, CATALOG_FILE_NAME);
+  try {
+    const st = await withTimeout(fsp.stat(catFile), 700, null);
+    if (!st || !st.isFile() || st.size <= 0) return null;
+    const rawMeta = await withTimeout(fsp.readFile(metaFile, 'utf8'), 700, null).catch(() => null);
+    if (rawMeta) {
+      const m = JSON.parse(rawMeta);
+      return {
+        root: normalizeDriveRoot(rootDir),
+        catalogPath: catFile,
+        fileBytes: st.size,
+        itemCount: Number(m.itemCount) || 0,
+        categoryCount: Number(m.categoryCount) || 0,
+        createdAt: Number(m.createdAt) || Math.round(st.mtimeMs),
+        deviceName: String(m.deviceName || ''),
+        sourcePrefix: String(m.sourcePrefix || ''),
+        appVersion: String(m.appVersion || '')
+      };
+    }
+    return {
+      root: normalizeDriveRoot(rootDir),
+      catalogPath: catFile,
+      fileBytes: st.size,
+      itemCount: 0,
+      categoryCount: 0,
+      createdAt: Math.round(st.mtimeMs),
+      deviceName: '',
+      sourcePrefix: '',
+      appVersion: ''
+    };
+  } catch {
+    return null;
+  }
+}
+
+ipcMain.handle('catalog:drives', async () => {
+  try {
+    const drives = libDb.listDrivesSummary();
+    const out = [];
+    for (const d of drives) {
+      const existing = await readCatalogMetaQuick(d.root);
+      out.push({ ...d, existing });
+    }
+    return { ok: true, drives: out, deviceName: os.hostname() };
+  } catch (err) {
+    return { ok: false, drives: [], error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('catalog:detect', async () => {
+  try {
+    const letters = process.platform === 'win32'
+      ? 'DEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((l) => `${l}:\\`)
+      : [];
+    const results = await Promise.all(letters.map((r) => readCatalogMetaQuick(r)));
+    const found = results.filter(Boolean);
+    return { ok: true, found, deviceName: os.hostname() };
+  } catch (err) {
+    return { ok: false, found: [], error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('catalog:save', async (_e, payload) => {
+  try {
+    const drivePrefix = normalizeDriveRoot(payload?.drivePrefix);
+    if (!drivePrefix) return { ok: false, error: 'bad-drive' };
+    const targetRoot = payload?.customDir ? String(payload.customDir) : drivePrefix;
+    const includeHistory = payload?.includeHistory !== false;
+    const cat = libDb.exportDriveCatalog(drivePrefix, {
+      includeHistory,
+      deviceName: os.hostname(),
+      appVersion: app.getVersion()
+    });
+    if (!cat.itemCount) return { ok: false, error: 'no-items-on-drive' };
+    const dir = path.join(targetRoot, CATALOG_DIR_NAME);
+    await fsp.mkdir(dir, { recursive: true });
+    const gz = zlib.gzipSync(Buffer.from(JSON.stringify(cat), 'utf8'), { level: 6 });
+    const catPath = path.join(dir, CATALOG_FILE_NAME);
+    const tmpPath = catPath + '.tmp';
+    await fsp.writeFile(tmpPath, gz);
+    await fsp.rename(tmpPath, catPath);
+    const metaObj = {
+      format: cat.format,
+      schemaVersion: cat.schemaVersion,
+      appVersion: cat.appVersion,
+      createdAt: cat.createdAt,
+      deviceName: cat.deviceName,
+      sourcePrefix: cat.sourcePrefix,
+      itemCount: cat.itemCount,
+      categoryCount: cat.categoryCount
+    };
+    const metaPath = path.join(dir, CATALOG_META_NAME);
+    await fsp.writeFile(metaPath, JSON.stringify(metaObj, null, 2), 'utf8');
+    return {
+      ok: true,
+      catalogPath: catPath,
+      fileBytes: gz.length,
+      itemCount: cat.itemCount,
+      categoryCount: cat.categoryCount,
+      createdAt: cat.createdAt,
+      deviceName: cat.deviceName
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('catalog:load', async (_e, payload) => {
+  try {
+    let catPath = String(payload?.catalogPath || '');
+    let mountPrefix = normalizeDriveRoot(payload?.mountPrefix || '');
+    if (!catPath && payload?.pickFile) {
+      const picked = await dialog.showOpenDialog(mainWindow, {
+        title: '选择 SoundBin 硬盘便携记录 (catalog.sbcat)',
+        properties: ['openFile'],
+        filters: [{ name: 'SoundBin Catalog', extensions: ['sbcat', 'json'] }]
+      });
+      if (picked.canceled || !picked.filePaths?.[0]) return { ok: false, canceled: true };
+      catPath = picked.filePaths[0];
+    }
+    if (!catPath) return { ok: false, error: 'no-catalog-path' };
+    if (!mountPrefix) {
+      const parent = path.dirname(catPath);
+      mountPrefix = normalizeDriveRoot(path.basename(parent) === CATALOG_DIR_NAME ? path.dirname(parent) : parent);
+    }
+    const raw = await fsp.readFile(catPath);
+    const isGzip = raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b;
+    const text = (isGzip ? zlib.gunzipSync(raw) : raw).toString('utf8');
+    const cat = JSON.parse(text);
+    const res = libDb.importDriveCatalog(cat, mountPrefix, {
+      mode: payload?.mode || 'merge',
+      includeHistory: !!payload?.includeHistory
+    });
+    if (res && res.ok) libraryLoadedCount = res.total;
+    return { ...res, mountPrefix, sourceDevice: cat.deviceName || '', sourcePrefix: cat.sourcePrefix || '' };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
   }
 });
 
@@ -1823,10 +2156,15 @@ ipcMain.handle('spectral:index-start', async (_e, opts) => {
       try { libDb.saveSpectralBatch(pendingRows.splice(0, pendingRows.length)); } catch { /* ignore */ }
     };
     const low = isLowSpec();
-    const CONC = low ? 1 : Math.max(2, maxPeakWorkers());
+    const CONC = low ? 1 : Math.min(2, Math.max(1, maxPeakWorkers() - 1));
     const worker = async () => {
       while (cursor < total && !job.canceled) {
         if (scanJobs.size > 0) { job.canceled = true; break; }
+        // 3.6.0 交互绝对优先：用户滚屏、点播、算波形期间，后台声学学习立刻让出磁盘，零抢占！
+        while ((isUserDiskBusy() || activeHighPeaks > 0) && !job.canceled && scanJobs.size === 0) {
+          await new Promise((r) => setTimeout(r, 240));
+        }
+        if (job.canceled || scanJobs.size > 0) break;
         const fp = todo[cursor++];
         try {
           const stat = await withTimeout(fsp.stat(fp).catch(() => null), 4000, null);
@@ -1845,7 +2183,7 @@ ipcMain.handle('spectral:index-start', async (_e, opts) => {
         done++;
         const now = Date.now();
         if (now - lastEmit >= 160) { flushRows(); sendProg(done, okCount, skipped, false); lastEmit = now; }
-        if (low) await new Promise((r) => setTimeout(r, 24));
+        await new Promise((r) => setTimeout(r, low ? 45 : 24));
       }
     };
     await Promise.all(Array.from({ length: Math.min(CONC, total) }, worker));
@@ -2190,24 +2528,33 @@ ipcMain.handle('audio:inspect', (_e, filePath) => {
 
 // 只要元数据（时长/采样率/声道/位深/标签）：导入时批量调用，单个几毫秒。
 // 波形峰值不在这里算——那是按需的（audio:peaks）。
-ipcMain.handle('audio:probe', (_e, filePath) => {
+ipcMain.handle('audio:probe', (_e, payload) => {
+  const filePath = typeof payload === 'string' ? payload : (payload && payload.path);
+  const priority = !!(payload && typeof payload === 'object' && payload.priority);
+  const withSig = !!(payload && typeof payload === 'object' && payload.withSig);
   if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
-  return analyze(filePath, { peaks: false, tagBytes: 256 * 1024 });
+  if (priority) markUserDiskActivity(1200);
+  return analyze(filePath, { peaks: false, priority, withSig, tagBytes: 256 * 1024 });
 });
 
-// 2.1.6 批量并发元数据探测：一次 IPC 处理 20 条，内部 8 路并发，减少 20 倍 IPC 开销，提速 5x~8x！
-ipcMain.handle('audio:probe-batch', async (_e, paths) => {
+// 2.1.6 / 3.6.0 批量并发元数据探测：支持 fast 视口模式（跳过 3 次随机寻道 audioSig，提速 4×）
+ipcMain.handle('audio:probe-batch', async (_e, payload) => {
+  const isObj = payload && typeof payload === 'object' && !Array.isArray(payload);
+  const paths = isObj ? payload.paths : payload;
+  const fast = !!(isObj && payload.fast);
+  const withSig = isObj ? !!payload.withSig : false;
   if (!Array.isArray(paths) || !paths.length) return [];
+  if (fast) markUserDiskActivity(1200);
   const results = new Array(paths.length);
   let cursor = 0;
-  const CONC = isLowSpec() ? 4 : 14;
+  const CONC = isLowSpec() ? 4 : (fast ? 6 : 8);
   const worker = async () => {
     while (cursor < paths.length) {
       const i = cursor++;
       const p = paths[i];
       if (typeof p !== 'string' || !p) { results[i] = { ok: false, reason: 'bad-path', path: p }; continue; }
       try {
-        results[i] = await analyze(p, { peaks: false, tagBytes: 256 * 1024 });
+        results[i] = await analyze(p, { peaks: false, priority: fast, withSig, tagBytes: 256 * 1024 });
       } catch (err) {
         results[i] = { ok: false, reason: String(err?.message || err), path: p };
       }
@@ -2221,6 +2568,7 @@ ipcMain.handle('audio:probe-batch', async (_e, paths) => {
 // 波形峰值：命中缓存就只读缓存，没有才把负载读一遍（在工作线程里算）。
 ipcMain.handle('audio:peaks', (_e, filePath) => {
   if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
+  markUserDiskActivity(2500);
   return analyze(filePath, { peaks: true });
 });
 
@@ -2717,10 +3065,14 @@ function sniffImageMime(data, fallback) {
   return fallback || 'image/jpeg';
 }
 
-// 3.5.0 封面高速缓存：路径级 + 目录级共享缓存 + 96×96 轻量缩略图（提速 5–10×）
+// 3.5.0 / 3.6.0 封面极速缓存：内存 + SQLite 持久索引 (art_index) + 96×96 缩略图
+// 重启软件后直接毫秒级命中 SSD 缩略图缓存，0 次读取机械盘大 WAV！
 const ART_PATH_MEM = new Map();
 const ART_DIR_MEM = new Map();
-const ART_MEM_MAX = 4000;
+const ART_THUMB_EXISTS = new Set();
+const ART_EXTRACT_INFLIGHT = new Map();
+const ART_MEM_MAX = 6000;
+const ART_NEG_TTL_MS = 7 * 24 * 3600 * 1000;
 function artMemSet(map, k, v) {
   if (map.size >= ART_MEM_MAX) {
     const first = map.keys().next().value;
@@ -2729,13 +3081,83 @@ function artMemSet(map, k, v) {
   map.set(k, v);
 }
 
+const ART_DB_WRITE_BUF = new Map();
+let artDbFlushTimer = null;
+function queueArtDbRecord(rec) {
+  if (!rec || !rec.path) return;
+  ART_DB_WRITE_BUF.set(rec.path, rec);
+  if (ART_DB_WRITE_BUF.size >= 80) {
+    flushArtDbRecords();
+    return;
+  }
+  if (!artDbFlushTimer) {
+    artDbFlushTimer = setTimeout(flushArtDbRecords, 260);
+    if (artDbFlushTimer.unref) artDbFlushTimer.unref();
+  }
+}
+function flushArtDbRecords() {
+  if (artDbFlushTimer) { clearTimeout(artDbFlushTimer); artDbFlushTimer = null; }
+  if (!ART_DB_WRITE_BUF.size) return;
+  const rows = [...ART_DB_WRITE_BUF.values()];
+  ART_DB_WRITE_BUF.clear();
+  try { libDb.upsertArtBatch(rows); } catch { /* best effort */ }
+}
+
+function resolveCoverFromIndexRow(row) {
+  if (!row) return undefined;
+  if (!row.ok) {
+    if (row.updated_at && Date.now() - Number(row.updated_at) > ART_NEG_TTL_MS) return undefined;
+    return { ok: false, reason: 'no-cover' };
+  }
+  const key = String(row.key || '').trim();
+  if (!key) return undefined;
+  const ext = String(row.ext || 'jpg').trim() || 'jpg';
+  const dir = artCacheDir();
+  const dest = path.join(dir, `${key}.${ext}`);
+  const thumbDest = path.join(dir, `${key}_t96.jpg`);
+  let hasThumb = ART_THUMB_EXISTS.has(key);
+  let hasFull = hasThumb;
+  if (!hasThumb) {
+    try {
+      const st = fs.statSync(thumbDest);
+      if (st.size > 32) {
+        ART_THUMB_EXISTS.add(key);
+        hasThumb = true;
+      }
+    } catch { /* check full */ }
+    if (!hasThumb) {
+      try {
+        const st2 = fs.statSync(dest);
+        if (st2.size > 32) hasFull = true;
+      } catch { /* cache file removed */ }
+    }
+  }
+  if (!hasThumb && !hasFull) return undefined;
+  const fullUrl = `snd://app/audio?p=${encodeURIComponent(dest)}`;
+  const thumbUrl = hasThumb ? `snd://app/audio?p=${encodeURIComponent(thumbDest)}` : fullUrl;
+  return {
+    ok: true,
+    url: hasFull ? fullUrl : thumbUrl,
+    thumbUrl,
+    mime: row.mime || 'image/jpeg',
+    bytes: Number(row.bytes) || 0,
+    source: row.source || 'embedded',
+    from: row.from_path || row.path,
+    rel: row.rel || null
+  };
+}
+
 const ART_THUMB_INFLIGHT = new Map();
 async function ensureCoverThumb(key, rawData, fullPath = '') {
   const thumbDest = path.join(artCacheDir(), `${key}_t96.jpg`);
   const thumbUrl = `snd://app/audio?p=${encodeURIComponent(thumbDest)}`;
+  if (ART_THUMB_EXISTS.has(key)) return thumbUrl;
   try {
     const st = await fsp.stat(thumbDest);
-    if (st.size > 32) return thumbUrl;
+    if (st.size > 32) {
+      ART_THUMB_EXISTS.add(key);
+      return thumbUrl;
+    }
   } catch { /* generate */ }
   if (ART_THUMB_INFLIGHT.has(key)) return ART_THUMB_INFLIGHT.get(key);
   const job = (async () => {
@@ -2753,6 +3175,7 @@ async function ensureCoverThumb(key, rawData, fullPath = '') {
         const tmp = `${thumbDest}.${process.pid}_${Math.random().toString(36).slice(2, 7)}.tmp`;
         await fsp.writeFile(tmp, jpg);
         try { await fsp.rename(tmp, thumbDest); } catch { await fsp.unlink(tmp).catch(() => {}); }
+        ART_THUMB_EXISTS.add(key);
         return thumbUrl;
       }
     } catch { /* fallback to full image */ }
@@ -2792,6 +3215,75 @@ async function ensureCoverFullAtomic(dest, data) {
   return job;
 }
 
+async function resolveCoverSlow(filePath, wantThumb) {
+  const inflight = ART_EXTRACT_INFLIGHT.get(filePath);
+  if (inflight) return inflight;
+  const job = withArtSlowLimit(async () => {
+    if (activeHighPeaks > 0) {
+      for (let w = 0; w < 10 && activeHighPeaks > 0; w++) {
+        await new Promise((r) => setTimeout(r, 110));
+      }
+    }
+    const dir = path.dirname(filePath);
+    const extLo = path.extname(filePath).toLowerCase();
+    const dirHit = ART_DIR_MEM.get(dir);
+    if (dirHit !== undefined && wantThumb && (extLo === '.wav' || extLo === '.aif' || extLo === '.aiff')) {
+      return dirHit;
+    }
+    try {
+      const art = await audio.extractCover(filePath);
+      if (!art.ok) {
+        const miss = { ok: false, reason: art.reason || 'none' };
+        artMemSet(ART_PATH_MEM, filePath, miss);
+        if (extLo === '.wav' || extLo === '.aif' || extLo === '.aiff') artMemSet(ART_DIR_MEM, dir, miss);
+        if (art.reason !== 'error') queueArtDbRecord({ path: filePath, ok: 0 });
+        return miss;
+      }
+      if (art.data.length > MAX_COVER_BYTES) return { ok: false, reason: 'too-big' };
+
+      const mime = sniffImageMime(art.data, art.mime);
+      const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp'
+        : mime === 'image/gif' ? 'gif' : mime === 'image/bmp' ? 'bmp' : 'jpg';
+
+      // 内容哈希去重 + 原子写入：防止并发列表读取撕裂缓存图
+      const key = crypto.createHash('sha1').update(art.data).digest('hex').slice(0, 24);
+      const dest = path.join(artCacheDir(), `${key}.${ext}`);
+      await ensureCoverFullAtomic(dest, art.data);
+
+      const fullUrl = `snd://app/audio?p=${encodeURIComponent(dest)}`;
+      const thumbUrl = (await ensureCoverThumb(key, art.data, dest)) || fullUrl;
+      const payload = {
+        ok: true,
+        url: fullUrl,
+        thumbUrl,
+        mime,
+        bytes: art.data.length,
+        source: art.source,
+        from: art.from,
+        rel: art.rel || null
+      };
+      artMemSet(ART_PATH_MEM, filePath, payload);
+      if (art.source !== 'embedded') artMemSet(ART_DIR_MEM, dir, payload);
+      queueArtDbRecord({
+        path: filePath,
+        ok: 1,
+        key,
+        ext,
+        mime,
+        bytes: art.data.length,
+        source: art.source || 'embedded',
+        from_path: art.from || filePath,
+        rel: art.rel || ''
+      });
+      return payload;
+    } catch {
+      return { ok: false, reason: 'error' };
+    }
+  }).finally(() => ART_EXTRACT_INFLIGHT.delete(filePath));
+  ART_EXTRACT_INFLIGHT.set(filePath, job);
+  return job;
+}
+
 ipcMain.handle('art:cover', async (_e, opts) => {
   const filePath = typeof opts === 'string' ? opts : (opts && opts.path);
   const wantThumb = !!(opts && typeof opts === 'object' && opts.thumb);
@@ -2800,51 +3292,47 @@ ipcMain.handle('art:cover', async (_e, opts) => {
   const pathHit = ART_PATH_MEM.get(filePath);
   if (pathHit !== undefined) return pathHit;
 
-  // 列表缩略图快速复用目录封面，但不把 dirHit 写进 ART_PATH_MEM，避免遮蔽单条 WAV 的内嵌封面
-  const dir = path.dirname(filePath);
-  const extLo = path.extname(filePath).toLowerCase();
-  const dirHit = ART_DIR_MEM.get(dir);
-  if (dirHit !== undefined && wantThumb && (extLo === '.wav' || extLo === '.aif' || extLo === '.aiff')) {
-    return dirHit;
-  }
-
   try {
-    const art = await audio.extractCover(filePath);
-    if (!art.ok) {
-      const miss = { ok: false, reason: art.reason || 'none' };
-      artMemSet(ART_PATH_MEM, filePath, miss);
-      if (extLo === '.wav' || extLo === '.aif' || extLo === '.aiff') artMemSet(ART_DIR_MEM, dir, miss);
-      return miss;
+    const dbMap = libDb.getArtBatch([filePath]);
+    const idxHit = resolveCoverFromIndexRow(dbMap[filePath]);
+    if (idxHit !== undefined) {
+      artMemSet(ART_PATH_MEM, filePath, idxHit);
+      return idxHit;
     }
-    if (art.data.length > MAX_COVER_BYTES) return { ok: false, reason: 'too-big' };
+  } catch { /* fall through */ }
 
-    const mime = sniffImageMime(art.data, art.mime);
-    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp'
-      : mime === 'image/gif' ? 'gif' : mime === 'image/bmp' ? 'bmp' : 'jpg';
+  return resolveCoverSlow(filePath, wantThumb);
+});
 
-    // 内容哈希去重 + 原子写入：防止并发列表读取撕裂缓存图
-    const key = crypto.createHash('sha1').update(art.data).digest('hex').slice(0, 24);
-    const dest = path.join(artCacheDir(), `${key}.${ext}`);
-    await ensureCoverFullAtomic(dest, art.data);
-
-    const fullUrl = `snd://app/audio?p=${encodeURIComponent(dest)}`;
-    const thumbUrl = (await ensureCoverThumb(key, art.data, dest)) || fullUrl;
-    const payload = {
-      ok: true,
-      url: fullUrl,
-      thumbUrl,
-      mime,
-      bytes: art.data.length,
-      source: art.source,
-      from: art.from,
-      rel: art.rel || null
-    };
-    artMemSet(ART_PATH_MEM, filePath, payload);
-    if (art.source !== 'embedded') artMemSet(ART_DIR_MEM, dir, payload);
-    return payload;
-  } catch {
-    return { ok: false, reason: 'error' };
+// 3.6.0 批量首屏封面极速命中：一次 IPC + 一次 SQLite IN 查询，重启后整屏缩略图 <5ms 秒出
+ipcMain.handle('art:cover-batch', (_e, payload) => {
+  const paths = Array.isArray(payload) ? payload : (Array.isArray(payload?.paths) ? payload.paths : []);
+  const hits = Object.create(null);
+  const needDb = [];
+  for (const p of paths) {
+    if (typeof p !== 'string' || !p) continue;
+    const mem = ART_PATH_MEM.get(p);
+    if (mem !== undefined) {
+      hits[p] = mem;
+    } else {
+      needDb.push(p);
+    }
   }
+  const pending = [];
+  if (needDb.length) {
+    let dbMap = Object.create(null);
+    try { dbMap = libDb.getArtBatch(needDb); } catch { /* ignore */ }
+    for (const p of needDb) {
+      const resolved = resolveCoverFromIndexRow(dbMap[p]);
+      if (resolved !== undefined) {
+        artMemSet(ART_PATH_MEM, p, resolved);
+        hits[p] = resolved;
+      } else {
+        pending.push(p);
+      }
+    }
+  }
+  return { ok: true, hits, pending };
 });
 
 // 判断一个盘还在不在（移动盘拔掉时，整卷的素材都算缺失，不用逐个 stat）。
@@ -2946,6 +3434,11 @@ ipcMain.handle('cache:size', async () => {
 
 ipcMain.handle('cache:clear', async () => {
   try {
+    ART_PATH_MEM.clear();
+    ART_DIR_MEM.clear();
+    ART_THUMB_EXISTS.clear();
+    ART_DB_WRITE_BUF.clear();
+    try { libDb.clearArtIndex(); } catch { /* ignore */ }
     await fsp.rm(cacheDir(), { recursive: true, force: true });
     await ensureDirs();
     return true;
@@ -4718,6 +5211,185 @@ ipcMain.handle('agent:profile-delete', (_e, payload) => {
 });
 
 // ---------------------------------------------------------------------------
+// 3.6.0 多 Agent 分工协作路由（识图 / 翻译扩词 / 精选排序）+ CodeBuddy 本地 HTTP
+// ---------------------------------------------------------------------------
+function agentRolesPath() {
+  return path.join(app.getPath('userData'), 'agent-roles.json');
+}
+
+const VALID_EFFORTS = new Set(['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+function normalizeAgentRoles(raw) {
+  const s = raw && typeof raw === 'object' ? raw : {};
+  const cleanSpec = (v) => String(v || '').trim().slice(0, 140);
+  const rawEff = String(s.effort || 'auto').trim().toLowerCase();
+  return {
+    enabled: !!s.enabled,
+    vision: cleanSpec(s.vision),
+    expand: cleanSpec(s.expand),
+    rank: cleanSpec(s.rank),
+    effort: VALID_EFFORTS.has(rawEff) ? rawEff : 'auto',
+    codebuddyUrl: String(s.codebuddyUrl || '').trim() || `codebuddy://127.0.0.1:${codebuddy.DEFAULT_PORT}`
+  };
+}
+
+function readAgentRoles() {
+  try {
+    const p = agentRolesPath();
+    if (fs.existsSync(p)) return normalizeAgentRoles(JSON.parse(fs.readFileSync(p, 'utf8')));
+  } catch { /* fall through */ }
+  const shared = readSharedJson('agent-roles.json');
+  if (shared) return normalizeAgentRoles(shared);
+  return normalizeAgentRoles({});
+}
+
+function writeAgentRoles(roles) {
+  const clean = normalizeAgentRoles(roles);
+  fs.mkdirSync(path.dirname(agentRolesPath()), { recursive: true });
+  fs.writeFileSync(agentRolesPath(), JSON.stringify(clean, null, 2), 'utf8');
+  writeSharedJson('agent-roles.json', clean);
+  return clean;
+}
+
+ipcMain.handle('agent:roles-load', () => ({ ok: true, ...readAgentRoles() }));
+
+ipcMain.handle('agent:roles-save', (_e, payload) => {
+  try {
+    const cur = readAgentRoles();
+    const saved = writeAgentRoles({ ...cur, ...(payload && typeof payload === 'object' ? payload : {}) });
+    return { ok: true, ...saved };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+ipcMain.handle('codebuddy:status', async (_e, payload) => {
+  try {
+    const roles = readAgentRoles();
+    const cfg = agentPublic();
+    const url = (payload && payload.baseUrl)
+      || (codebuddy.isCodeBuddyUrl(cfg.baseUrl) ? cfg.baseUrl : '')
+      || roles.codebuddyUrl
+      || `codebuddy://127.0.0.1:${codebuddy.DEFAULT_PORT}`;
+    return await codebuddy.getStatusAndModels(url, { forceRefresh: !!(payload && payload.forceRefresh) });
+  } catch (err) {
+    return { ok: false, error: String(err), models: [] };
+  }
+});
+
+ipcMain.handle('codebuddy:stop', () => {
+  try { codebuddy.stopServer(); return { ok: true }; } catch (err) { return { ok: false, error: String(err) }; }
+});
+
+ipcMain.handle('local-agents:scan', async (_e, payload) => {
+  try {
+    const agents = await localAgents.scanLocalAgents({ force: !!(payload && payload.forceRefresh) });
+    return { ok: true, agents };
+  } catch (err) {
+    return { ok: false, agents: [], error: String(err) };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3.6.0 独立本机 CLI 配置与引擎模式（api | cli），切换 CLI 时绝不修改/删除云端 API 配置
+// ---------------------------------------------------------------------------
+function agentCliPath() {
+  return path.join(app.getPath('userData'), 'agent-cli.json');
+}
+
+function normalizeAgentCli(raw) {
+  const s = raw && typeof raw === 'object' ? raw : {};
+  const mode = s.mode === 'cli' ? 'cli' : 'api';
+  const validCli = ['codebuddy', 'claude', 'codex', 'gemini'];
+  const cliId = validCli.includes(s.cliId) ? s.cliId : 'codebuddy';
+  const defModels = {
+    codebuddy: 'hy4flash-free',
+    claude: 'sonnet',
+    codex: 'gpt-5.3-codex',
+    gemini: 'gemini-2.5-flash'
+  };
+  const modelsByCli = { ...defModels };
+  if (s.modelsByCli && typeof s.modelsByCli === 'object') {
+    for (const k of validCli) {
+      if (typeof s.modelsByCli[k] === 'string' && s.modelsByCli[k].trim()) {
+        modelsByCli[k] = s.modelsByCli[k].trim();
+      }
+    }
+  }
+  const cliModel = String(s.cliModel || modelsByCli[cliId] || defModels[cliId] || '').trim();
+  if (cliModel) modelsByCli[cliId] = cliModel;
+  return {
+    mode,
+    cliId,
+    cliModel,
+    cliUrl: String(s.cliUrl || '').trim() || `codebuddy://127.0.0.1:${codebuddy.DEFAULT_PORT}`,
+    modelsByCli
+  };
+}
+
+function readAgentCli() {
+  try {
+    const p = agentCliPath();
+    if (fs.existsSync(p)) return normalizeAgentCli(JSON.parse(fs.readFileSync(p, 'utf8')));
+  } catch { /* fall through */ }
+  const shared = readSharedJson('agent-cli.json');
+  if (shared) return normalizeAgentCli(shared);
+  // 兼容旧版：若之前把 codebuddy:// 或 cli:// 存进了 agent.json，自动迁出到独立 CLI 配置并恢复 API 配置
+  const legacy = agentPublic();
+  if (codebuddy.isCodeBuddyUrl(legacy.baseUrl) || localAgents.isCliUrl(legacy.baseUrl)) {
+    const isCb = codebuddy.isCodeBuddyUrl(legacy.baseUrl);
+    const cliId = isCb ? 'codebuddy' : localAgents.cliIdFromUrl(legacy.baseUrl);
+    const migrated = normalizeAgentCli({
+      mode: 'cli',
+      cliId,
+      cliModel: legacy.model || '',
+      cliUrl: isCb ? legacy.baseUrl : undefined
+    });
+    try {
+      writeAgentCli(migrated);
+      const pf = ensureProfilesSeed();
+      const apiProfs = pf.profiles.filter((x) => !codebuddy.isCodeBuddyUrl(x.baseUrl) && !localAgents.isCliUrl(x.baseUrl));
+      if (apiProfs.length) activateProfile(apiProfs[0].id);
+    } catch { /* ignore */ }
+    return migrated;
+  }
+  return normalizeAgentCli({});
+}
+
+function writeAgentCli(cfg) {
+  const clean = normalizeAgentCli(cfg);
+  fs.mkdirSync(path.dirname(agentCliPath()), { recursive: true });
+  fs.writeFileSync(agentCliPath(), JSON.stringify(clean, null, 2), 'utf8');
+  writeSharedJson('agent-cli.json', clean);
+  return clean;
+}
+
+ipcMain.handle('agent:cli-load', () => ({ ok: true, ...readAgentCli() }));
+
+ipcMain.handle('agent:cli-save', (_e, payload) => {
+  try {
+    const cur = readAgentCli();
+    const patch = payload && typeof payload === 'object' ? payload : {};
+    const nextCliId = ['codebuddy', 'claude', 'codex', 'gemini'].includes(patch.cliId) ? patch.cliId : cur.cliId;
+    const modelsByCli = { ...(cur.modelsByCli || {}), ...(patch.modelsByCli && typeof patch.modelsByCli === 'object' ? patch.modelsByCli : {}) };
+    const nextModel = typeof patch.cliModel === 'string' && patch.cliModel.trim()
+      ? patch.cliModel.trim()
+      : (modelsByCli[nextCliId] || '');
+    if (nextModel) modelsByCli[nextCliId] = nextModel;
+    const saved = writeAgentCli({
+      ...cur,
+      ...patch,
+      cliId: nextCliId,
+      cliModel: nextModel,
+      modelsByCli
+    });
+    return { ok: true, ...saved };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 音频生成（云端 AI）：和 Agent 一样，key 只留在主进程，可以存多套命名配置。
 //
 // 支持三种：Stability（Stable Audio）、ElevenLabs（SFX）、自定义（POST JSON，
@@ -5520,195 +6192,487 @@ function agentEndpoint(baseUrl) {
   return raw + '/chat/completions';
 }
 
-async function agentRequest(messages, opts = {}) {
-  const cfg = agentPublic();
-  const url = agentEndpoint(cfg.baseUrl);
-  if (!url) return mainErr('ERR_AGENT_NO_URL');
-  if (!cfg.model) return mainErr('ERR_AGENT_NO_MODEL');
-
-  const key = agentKey();
-  const headers = { 'Content-Type': 'application/json' };
-  if (key) headers.Authorization = 'Bearer ' + key;
-
-  const body = {
-    model: cfg.model,
-    messages,
-    temperature: Number.isFinite(opts.temperature) ? opts.temperature : cfg.temperature,
-    stream: false
-  };
-  if (Number.isFinite(opts.maxTokens)) body.max_tokens = opts.maxTokens;
-
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 60000);
-  const started = Date.now();
-  try {
-    const res = await cloudFetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: ctrl.signal
-    });
-    const text = await res.text();
-    if (!res.ok) {
+function resolveDefaultAgentTarget(forceMode = '') {
+  const cliCfg = readAgentCli();
+  const mode = forceMode === 'api' || forceMode === 'cli' ? forceMode : cliCfg.mode;
+  if (mode === 'cli') {
+    if (cliCfg.cliId === 'codebuddy') {
       return {
-        ok: false,
-        status: res.status,
-        ms: Date.now() - started,
-        error: text.slice(0, 400) || ('HTTP ' + res.status)
+        kind: 'codebuddy',
+        baseUrl: cliCfg.cliUrl || `codebuddy://127.0.0.1:${codebuddy.DEFAULT_PORT}`,
+        model: cliCfg.cliModel || 'hy4flash-free',
+        temperature: 0.25,
+        key: '',
+        isRoleOverride: false
       };
     }
-    let json;
-    try { json = JSON.parse(text); } catch { return mainErr('ERR_AGENT_BAD_JSON', null, { ms: Date.now() - started }); }
-    const content = json?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string') {
-      return mainErr('ERR_AGENT_NO_CONTENT', null, { ms: Date.now() - started });
+    return {
+      kind: 'cli',
+      cliId: cliCfg.cliId,
+      baseUrl: `cli://${cliCfg.cliId}`,
+      model: cliCfg.cliModel || '',
+      temperature: 0.25,
+      key: '',
+      isRoleOverride: false
+    };
+  }
+  const cfg = agentPublic();
+  const baseUrl = String(cfg.baseUrl || '').trim();
+  const model = String(cfg.model || '').trim();
+  const temperature = Number.isFinite(cfg.temperature) ? cfg.temperature : 0.3;
+  if (codebuddy.isCodeBuddyUrl(baseUrl)) {
+    return { kind: 'codebuddy', baseUrl, model: model || 'hy4flash-free', temperature, key: '', isRoleOverride: false };
+  }
+  if (localAgents.isCliUrl(baseUrl)) {
+    const cliId = localAgents.cliIdFromUrl(baseUrl);
+    return { kind: 'cli', cliId, baseUrl, model, temperature, key: '', isRoleOverride: false };
+  }
+  return { kind: 'openai', baseUrl, model, temperature, key: agentKey(), isRoleOverride: false };
+}
+
+function resolveAgentTarget(role) {
+  const def = resolveDefaultAgentTarget();
+  const rKey = role === 'vision' || role === 'expand' || role === 'rank' ? role : '';
+  if (!rKey) return def;
+  const roles = readAgentRoles();
+  if (!roles.enabled) return def;
+  const spec = String(roles[rKey] || '').trim();
+  if (!spec) return def;
+
+  if (spec.startsWith('codebuddy:')) {
+    const model = spec.slice('codebuddy:'.length).trim();
+    const cbUrl = codebuddy.isCodeBuddyUrl(def.baseUrl) ? def.baseUrl : (roles.codebuddyUrl || `codebuddy://127.0.0.1:${codebuddy.DEFAULT_PORT}`);
+    if (model) {
+      return { kind: 'codebuddy', baseUrl: cbUrl, model, temperature: 0.25, key: '', isRoleOverride: true };
     }
-    const trimmed = content.trim();
-    if (!trimmed) {
-      // 带推理的新模型会先把 max_tokens 花在 reasoning 上，content 就空了
-      const used = json?.usage?.completion_tokens;
-      return mainErr('ERR_AGENT_EMPTY_CONTENT', { tokens: used ? ` (completion_tokens=${used})` : '' }, { ms: Date.now() - started });
+  } else if (spec.startsWith('cli:')) {
+    const rest = spec.slice('cli:'.length).trim();
+    const colon = rest.indexOf(':');
+    const cliId = (colon >= 0 ? rest.slice(0, colon) : rest).trim().toLowerCase();
+    const model = colon >= 0 ? rest.slice(colon + 1).trim() : '';
+    if (cliId && localAgents.CLI_DEFS[cliId] && localAgents.CLI_DEFS[cliId].transport === 'headless-cli') {
+      return { kind: 'cli', cliId, baseUrl: `cli://${cliId}`, model, temperature: 0.25, key: '', isRoleOverride: true };
     }
-    return { ok: true, text: content, ms: Date.now() - started, usage: json.usage || null };
-  } catch (err) {
-    const aborted = err && (err.name === 'AbortError' || /abort/i.test(String(err)));
-    return aborted
-      ? mainErr('ERR_REQ_TIMEOUT', null, { ms: Date.now() - started })
-      : { ok: false, error: String(err), ms: Date.now() - started };
-  } finally {
-    clearTimeout(timer);
+  } else if (spec.startsWith('profile:')) {
+    const pid = spec.slice('profile:'.length).trim();
+    const file = ensureProfilesSeed();
+    const p = file.profiles.find((x) => x.id === pid);
+    if (p && p.baseUrl && p.model) {
+      const baseUrl = String(p.baseUrl).trim();
+      const model = String(p.model).trim();
+      const temperature = Number.isFinite(Number(p.temperature)) ? Number(p.temperature) : 0.3;
+      if (codebuddy.isCodeBuddyUrl(baseUrl)) {
+        return { kind: 'codebuddy', baseUrl, model, temperature, key: '', isRoleOverride: true };
+      }
+      if (localAgents.isCliUrl(baseUrl)) {
+        return { kind: 'cli', cliId: localAgents.cliIdFromUrl(baseUrl), baseUrl, model, temperature, key: '', isRoleOverride: true };
+      }
+      return { kind: 'openai', baseUrl, model, temperature, key: profileKey(p), isRoleOverride: true };
+    }
+  }
+  return def;
+}
+
+function targetEquals(a, b) {
+  return !!(a && b && a.kind === b.kind && a.baseUrl === b.baseUrl && a.model === b.model);
+}
+
+function resolveThinkingEffort(opts) {
+  const explicit = String(opts?.effort || '').trim().toLowerCase();
+  if (explicit && VALID_EFFORTS.has(explicit)) return explicit;
+  try {
+    return readAgentRoles().effort || 'auto';
+  } catch {
+    return 'auto';
   }
 }
 
-async function agentStreamRequest(sender, streamId, messages, opts = {}) {
-  const cfg = agentPublic();
-  const url = agentEndpoint(cfg.baseUrl);
+function mapOpenAiReasoningEffort(eff) {
+  if (!eff || eff === 'auto' || eff === 'off') return '';
+  if (eff === 'minimal' || eff === 'low') return 'low';
+  if (eff === 'medium') return 'medium';
+  if (eff === 'high' || eff === 'xhigh' || eff === 'max') return 'high';
+  return '';
+}
+
+async function agentRequestDirect(target, messages, opts = {}) {
+  const effort = resolveThinkingEffort(opts);
+  if (target.kind === 'codebuddy') {
+    return codebuddy.chat(messages, {
+      baseUrl: target.baseUrl,
+      model: target.model,
+      effort,
+      timeoutMs: opts.timeoutMs || 65000
+    });
+  }
+  if (target.kind === 'cli') {
+    return localAgents.chatCli(target.cliId, messages, {
+      model: target.model,
+      effort,
+      timeoutMs: opts.timeoutMs || 70000
+    });
+  }
+  const url = agentEndpoint(target.baseUrl);
   if (!url) return mainErr('ERR_AGENT_NO_URL');
-  if (!cfg.model) return mainErr('ERR_AGENT_NO_MODEL');
+  if (!target.model) return mainErr('ERR_AGENT_NO_MODEL');
 
-  const key = agentKey();
-  const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' };
-  if (key) headers.Authorization = 'Bearer ' + key;
+  const headers = { 'Content-Type': 'application/json' };
+  if (target.key) headers.Authorization = 'Bearer ' + target.key;
 
-  const body = {
-    model: cfg.model,
-    messages,
-    temperature: Number.isFinite(opts.temperature) ? opts.temperature : cfg.temperature,
-    stream: true
+  const sendOnce = async (withEffort) => {
+    const body = {
+      model: target.model,
+      messages,
+      temperature: Number.isFinite(opts.temperature) ? opts.temperature : target.temperature,
+      stream: false
+    };
+    if (Number.isFinite(opts.maxTokens)) body.max_tokens = opts.maxTokens;
+    const reff = withEffort ? mapOpenAiReasoningEffort(effort) : '';
+    if (reff) body.reasoning_effort = reff;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 60000);
+    const started = Date.now();
+    try {
+      const res = await cloudFetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: ctrl.signal
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        if (withEffort && reff && (res.status === 400 || res.status === 422) && /reasoning|effort|unknown|invalid|unsupported|extra/i.test(text)) {
+          return sendOnce(false);
+        }
+        return {
+          ok: false,
+          status: res.status,
+          ms: Date.now() - started,
+          error: text.slice(0, 400) || ('HTTP ' + res.status)
+        };
+      }
+      let json;
+      try { json = JSON.parse(text); } catch { return mainErr('ERR_AGENT_BAD_JSON', null, { ms: Date.now() - started }); }
+      const content = json?.choices?.[0]?.message?.content;
+      if (typeof content !== 'string') {
+        return mainErr('ERR_AGENT_NO_CONTENT', null, { ms: Date.now() - started });
+      }
+      const trimmed = content.trim();
+      if (!trimmed) {
+        const used = json?.usage?.completion_tokens;
+        return mainErr('ERR_AGENT_EMPTY_CONTENT', { tokens: used ? ` (completion_tokens=${used})` : '' }, { ms: Date.now() - started });
+      }
+      return { ok: true, text: content, ms: Date.now() - started, usage: json.usage || null, model: target.model, provider: 'openai' };
+    } catch (err) {
+      const aborted = err && (err.name === 'AbortError' || /abort/i.test(String(err)));
+      return aborted
+        ? mainErr('ERR_REQ_TIMEOUT', null, { ms: Date.now() - started })
+        : { ok: false, error: String(err), ms: Date.now() - started };
+    } finally {
+      clearTimeout(timer);
+    }
   };
-  if (Number.isFinite(opts.maxTokens)) body.max_tokens = opts.maxTokens;
+  return sendOnce(true);
+}
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 65000);
-  const started = Date.now();
+async function agentRequest(messages, opts = {}) {
+  const target = resolveAgentTarget(opts.role);
+  const r = await agentRequestDirect(target, messages, opts);
+  if (r && r.ok) return r;
+  if (target.isRoleOverride) {
+    const def = resolveDefaultAgentTarget();
+    if (def.baseUrl && def.model && !targetEquals(target, def)) {
+      const fb = await agentRequestDirect(def, messages, opts);
+      if (fb && fb.ok) return { ...fb, fallbackFrom: target.model };
+    }
+  }
+  return r;
+}
+
+async function agentStreamRequestDirect(target, sender, streamId, messages, opts = {}) {
+  const effort = resolveThinkingEffort(opts);
   const emit = (payload) => {
     try {
       if (sender && !sender.isDestroyed()) sender.send('agent:stream-chunk', { streamId, ...payload });
     } catch { /* window closed */ }
   };
 
+  if (target.kind === 'codebuddy') {
+    const r = await codebuddy.chat(messages, {
+      baseUrl: target.baseUrl,
+      model: target.model,
+      effort,
+      timeoutMs: opts.timeoutMs || 70000,
+      onDelta: (piece) => emit({ delta: piece, done: false })
+    });
+    if (r && r.ok) emit({ delta: '', done: true });
+    return r;
+  }
+  if (target.kind === 'cli') {
+    const r = await localAgents.chatCli(target.cliId, messages, {
+      model: target.model,
+      effort,
+      timeoutMs: opts.timeoutMs || 75000,
+      onDelta: (piece) => emit({ delta: piece, done: false })
+    });
+    if (r && r.ok) emit({ delta: '', done: true });
+    return r;
+  }
+
+  const url = agentEndpoint(target.baseUrl);
+  if (!url) return mainErr('ERR_AGENT_NO_URL');
+  if (!target.model) return mainErr('ERR_AGENT_NO_MODEL');
+
+  const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json' };
+  if (target.key) headers.Authorization = 'Bearer ' + target.key;
+
+  const runStream = async (withExtras) => {
+    const body = {
+      model: target.model,
+      messages,
+      temperature: Number.isFinite(opts.temperature) ? opts.temperature : target.temperature,
+      stream: true
+    };
+    if (Number.isFinite(opts.maxTokens)) body.max_tokens = opts.maxTokens;
+    if (withExtras) {
+      body.stream_options = { include_usage: true };
+      const reff = mapOpenAiReasoningEffort(effort);
+      if (reff) body.reasoning_effort = reff;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 65000);
+    const started = Date.now();
+
+    try {
+      const res = await cloudFetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: ctrl.signal
+      });
+      if (!res.ok) {
+        const errTxt = await res.text().catch(() => '');
+        if (withExtras && (res.status === 400 || res.status === 422) && /stream_options|reasoning|effort|unknown|invalid|unsupported|extra/i.test(errTxt)) {
+          return runStream(false);
+        }
+        // 部分老中转站若不支持 stream=true，自动无感回退标准非流式接口
+        if (res.status === 400 || res.status === 422 || /stream/i.test(errTxt)) {
+          const fb = await agentRequestDirect(target, messages, opts);
+          if (fb && fb.ok && fb.text) emit({ delta: fb.text, done: true });
+          return fb;
+        }
+        return { ok: false, status: res.status, ms: Date.now() - started, error: errTxt.slice(0, 400) || ('HTTP ' + res.status) };
+      }
+
+      const ct = String(res.headers.get('content-type') || '').toLowerCase();
+      const isJsonResp = ct.includes('application/json');
+      if (isJsonResp || !res.body || typeof res.body.getReader !== 'function') {
+        const text = await res.text();
+        if (/^\s*data:/m.test(text)) {
+          let fullTxt = '';
+          let lastUsage = null;
+          for (const rawLine of text.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const ds = line.slice(5).trim();
+            if (!ds || ds === '[DONE]') continue;
+            try {
+              const ev = JSON.parse(ds);
+              if (ev?.usage) lastUsage = ev.usage;
+              const piece = ev?.choices?.[0]?.delta?.content || ev?.choices?.[0]?.message?.content || '';
+              if (typeof piece === 'string' && piece) { fullTxt += piece; emit({ delta: piece, done: false }); }
+            } catch { /* ignore */ }
+          }
+          emit({ delta: '', done: true });
+          if (fullTxt.trim()) return { ok: true, text: fullTxt, ms: Date.now() - started, streamed: true, model: target.model, provider: 'openai', usage: lastUsage };
+        }
+        let json;
+        try { json = JSON.parse(text); } catch { return mainErr('ERR_AGENT_BAD_JSON', null, { ms: Date.now() - started }); }
+        const content = json?.choices?.[0]?.message?.content;
+        if (typeof content !== 'string' || !content.trim()) {
+          return mainErr('ERR_AGENT_EMPTY_CONTENT', { tokens: '' }, { ms: Date.now() - started });
+        }
+        emit({ delta: content, done: true });
+        return { ok: true, text: content, ms: Date.now() - started, streamed: false, model: target.model, provider: 'openai', usage: json.usage || null };
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      let full = '';
+      let hasReasoning = false;
+      let lastUsage = null;
+      const consumeSseLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line || !line.startsWith('data:')) return;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr || dataStr === '[DONE]') return;
+        try {
+          const ev = JSON.parse(dataStr);
+          if (ev?.usage) lastUsage = ev.usage;
+          const deltaObj = ev?.choices?.[0]?.delta;
+          const piece = typeof deltaObj?.content === 'string' ? deltaObj.content : '';
+          if (deltaObj?.reasoning_content) hasReasoning = true;
+          if (piece) {
+            full += piece;
+            emit({ delta: piece, done: false });
+          }
+        } catch { /* ignore keepalive or partial SSE comment */ }
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          consumeSseLine(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+        }
+      }
+      buf += decoder.decode();
+      if (buf.trim()) {
+        for (const tail of buf.split(/\r?\n/)) consumeSseLine(tail);
+      }
+      emit({ delta: '', done: true });
+      if (!full.trim()) {
+        return mainErr('ERR_AGENT_EMPTY_CONTENT', { tokens: hasReasoning ? ' (reasoning only)' : '' }, { ms: Date.now() - started });
+      }
+      return { ok: true, text: full, ms: Date.now() - started, streamed: true, model: target.model, provider: 'openai', usage: lastUsage };
+    } catch (err) {
+      const aborted = err && (err.name === 'AbortError' || /abort/i.test(String(err)));
+      return aborted
+        ? mainErr('ERR_REQ_TIMEOUT', null, { ms: Date.now() - started })
+        : { ok: false, error: String(err), ms: Date.now() - started };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  return runStream(true);
+}
+
+async function agentStreamRequest(sender, streamId, messages, opts = {}) {
+  const target = resolveAgentTarget(opts.role);
+  const r = await agentStreamRequestDirect(target, sender, streamId, messages, opts);
+  if (r && r.ok) return r;
+  if (target.isRoleOverride) {
+    const def = resolveDefaultAgentTarget();
+    if (def.baseUrl && def.model && !targetEquals(target, def)) {
+      const fb = await agentStreamRequestDirect(def, sender, streamId, messages, opts);
+      if (fb && fb.ok) return { ...fb, fallbackFrom: target.model };
+    }
+  }
+  return r;
+}
+
+/** 3.6.0 实时查询主流云端 API 余额（DeepSeek / OpenRouter / Moonshot / SiliconFlow） */
+async function fetchCloudAgentBalance(target) {
+  const rawUrl = String(target?.baseUrl || '').trim();
+  const key = String(target?.key || '').trim();
+  if (!rawUrl || !key) return { ok: true, kind: 'api', supportsBalance: false };
+  let origin = '';
+  let host = '';
   try {
-    const res = await cloudFetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
+    const u = new URL(rawUrl);
+    origin = u.origin;
+    host = u.hostname.toLowerCase();
+  } catch {
+    return { ok: true, kind: 'api', supportsBalance: false };
+  }
+
+  let endpoint = '';
+  let provider = '';
+  if (host.includes('deepseek.com')) {
+    endpoint = `${origin}/user/balance`;
+    provider = 'deepseek';
+  } else if (host.includes('openrouter.ai')) {
+    endpoint = 'https://openrouter.ai/api/v1/credits';
+    provider = 'openrouter';
+  } else if (host.includes('moonshot.cn') || host.includes('moonshot.ai')) {
+    endpoint = `${origin}/v1/users/me/balance`;
+    provider = 'moonshot';
+  } else if (host.includes('siliconflow.cn') || host.includes('siliconflow.com')) {
+    endpoint = `${origin}/v1/user/info`;
+    provider = 'siliconflow';
+  } else {
+    return { ok: true, kind: 'api', supportsBalance: false };
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const res = await cloudFetch(endpoint, {
+      method: 'GET',
+      headers: { Authorization: 'Bearer ' + key, Accept: 'application/json' },
       signal: ctrl.signal
     });
-    if (!res.ok) {
-      const errTxt = await res.text().catch(() => '');
-      // 部分老中转站若不支持 stream=true，自动无感回退标准非流式接口
-      if (res.status === 400 || res.status === 422 || /stream/i.test(errTxt)) {
-        const fb = await agentRequest(messages, opts);
-        if (fb && fb.ok && fb.text) emit({ delta: fb.text, done: true });
-        return fb;
-      }
-      return { ok: false, status: res.status, ms: Date.now() - started, error: errTxt.slice(0, 400) || ('HTTP ' + res.status) };
+    if (!res.ok) return { ok: false, kind: 'api', provider, supportsBalance: true, error: `HTTP ${res.status}` };
+    const j = await res.json().catch(() => null);
+    if (!j) return { ok: false, kind: 'api', provider, supportsBalance: true, error: 'bad-json' };
+    if (provider === 'deepseek') {
+      const list = Array.isArray(j.balance_infos) ? j.balance_infos : [];
+      const info = list.find((x) => x.currency === 'CNY') || list[0];
+      if (!info) return { ok: false, kind: 'api', provider, supportsBalance: true, error: 'no-info' };
+      const cur = info.currency === 'USD' ? '$' : '¥';
+      const val = Number(info.total_balance);
+      return {
+        ok: true,
+        kind: 'api',
+        provider,
+        supportsBalance: true,
+        currency: info.currency || 'CNY',
+        balance: Number.isFinite(val) ? val : 0,
+        formatted: `${cur}${Number.isFinite(val) ? val.toFixed(2) : String(info.total_balance)}`
+      };
     }
-
-    const ct = String(res.headers.get('content-type') || '').toLowerCase();
-    const isJsonResp = ct.includes('application/json');
-    if (isJsonResp || !res.body || typeof res.body.getReader !== 'function') {
-      const text = await res.text();
-      if (/^\s*data:/m.test(text)) {
-        let fullTxt = '';
-        for (const rawLine of text.split(/\r?\n/)) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const ds = line.slice(5).trim();
-          if (!ds || ds === '[DONE]') continue;
-          try {
-            const ev = JSON.parse(ds);
-            const piece = ev?.choices?.[0]?.delta?.content || ev?.choices?.[0]?.message?.content || '';
-            if (typeof piece === 'string' && piece) { fullTxt += piece; emit({ delta: piece, done: false }); }
-          } catch { /* ignore */ }
-        }
-        emit({ delta: '', done: true });
-        if (fullTxt.trim()) return { ok: true, text: fullTxt, ms: Date.now() - started, streamed: true };
-      }
-      let json;
-      try { json = JSON.parse(text); } catch { return mainErr('ERR_AGENT_BAD_JSON', null, { ms: Date.now() - started }); }
-      const content = json?.choices?.[0]?.message?.content;
-      if (typeof content !== 'string' || !content.trim()) {
-        return mainErr('ERR_AGENT_EMPTY_CONTENT', { tokens: '' }, { ms: Date.now() - started });
-      }
-      emit({ delta: content, done: true });
-      return { ok: true, text: content, ms: Date.now() - started, streamed: false };
+    if (provider === 'openrouter') {
+      const total = Number(j?.data?.total_credits);
+      const used = Number(j?.data?.total_usage) || 0;
+      if (!Number.isFinite(total)) return { ok: false, kind: 'api', provider, supportsBalance: true, error: 'no-info' };
+      const rem = Math.max(0, total - used);
+      return { ok: true, kind: 'api', provider, supportsBalance: true, currency: 'USD', balance: rem, formatted: `$${rem.toFixed(2)}` };
     }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buf = '';
-    let full = '';
-    let hasReasoning = false;
-    const consumeSseLine = (rawLine) => {
-      const line = rawLine.trim();
-      if (!line || !line.startsWith('data:')) return;
-      const dataStr = line.slice(5).trim();
-      if (!dataStr || dataStr === '[DONE]') return;
-      try {
-        const ev = JSON.parse(dataStr);
-        const deltaObj = ev?.choices?.[0]?.delta;
-        const piece = typeof deltaObj?.content === 'string' ? deltaObj.content : '';
-        if (deltaObj?.reasoning_content) hasReasoning = true;
-        if (piece) {
-          full += piece;
-          emit({ delta: piece, done: false });
-        }
-      } catch { /* ignore keepalive or partial SSE comment */ }
-    };
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        consumeSseLine(buf.slice(0, nl));
-        buf = buf.slice(nl + 1);
-      }
+    if (provider === 'moonshot') {
+      const val = Number(j?.data?.available_balance);
+      if (!Number.isFinite(val)) return { ok: false, kind: 'api', provider, supportsBalance: true, error: 'no-info' };
+      return { ok: true, kind: 'api', provider, supportsBalance: true, currency: 'CNY', balance: val, formatted: `¥${val.toFixed(2)}` };
     }
-    buf += decoder.decode();
-    if (buf.trim()) {
-      for (const tail of buf.split(/\r?\n/)) consumeSseLine(tail);
+    if (provider === 'siliconflow') {
+      const val = Number(j?.data?.totalBalance ?? j?.data?.balance);
+      if (!Number.isFinite(val)) return { ok: false, kind: 'api', provider, supportsBalance: true, error: 'no-info' };
+      return { ok: true, kind: 'api', provider, supportsBalance: true, currency: 'CNY', balance: val, formatted: `¥${val.toFixed(2)}` };
     }
-    emit({ delta: '', done: true });
-    if (!full.trim()) {
-      return mainErr('ERR_AGENT_EMPTY_CONTENT', { tokens: hasReasoning ? ' (reasoning only)' : '' }, { ms: Date.now() - started });
-    }
-    return { ok: true, text: full, ms: Date.now() - started, streamed: true };
+    return { ok: true, kind: 'api', supportsBalance: false };
   } catch (err) {
-    const aborted = err && (err.name === 'AbortError' || /abort/i.test(String(err)));
-    return aborted
-      ? mainErr('ERR_REQ_TIMEOUT', null, { ms: Date.now() - started })
-      : { ok: false, error: String(err), ms: Date.now() - started };
+    return { ok: false, kind: 'api', provider, supportsBalance: true, error: String(err?.message || err) };
   } finally {
     clearTimeout(timer);
   }
 }
 
+ipcMain.handle('agent:balance', async (_e, payload) => {
+  const wantMode = payload && (payload.mode === 'api' || payload.mode === 'cli') ? payload.mode : '';
+  const target = resolveDefaultAgentTarget(wantMode);
+  if (target.kind === 'codebuddy') {
+    return { ok: true, kind: 'codebuddy', supportsBalance: false, note: 'session-credits-only' };
+  }
+  if (target.kind === 'cli') {
+    return { ok: true, kind: 'cli', cliId: target.cliId, supportsBalance: false };
+  }
+  return fetchCloudAgentBalance(target);
+});
+
 ipcMain.handle('agent:chat', (_e, payload) => {
   const messages = Array.isArray(payload?.messages) ? payload.messages : [];
   if (!messages.length) return mainErr('ERR_AGENT_NO_MESSAGES');
-  return agentRequest(messages, { temperature: payload?.temperature, maxTokens: payload?.maxTokens, timeoutMs: payload?.timeoutMs });
+  return agentRequest(messages, {
+    temperature: payload?.temperature,
+    maxTokens: payload?.maxTokens,
+    timeoutMs: payload?.timeoutMs,
+    role: payload?.role,
+    effort: payload?.effort
+  });
 });
 
 ipcMain.handle('agent:chat-stream', (e, payload) => {
@@ -5718,18 +6682,22 @@ ipcMain.handle('agent:chat-stream', (e, payload) => {
   return agentStreamRequest(e.sender, streamId, messages, {
     temperature: payload?.temperature,
     maxTokens: payload?.maxTokens,
-    timeoutMs: payload?.timeoutMs
+    timeoutMs: payload?.timeoutMs,
+    role: payload?.role,
+    effort: payload?.effort
   });
 });
 
-ipcMain.handle('agent:test', async () => {
-  // 预算给宽一点：带推理的新模型会把 tokens 先花在 reasoning 上，
-  // max_tokens 太小就会只剩一截 thinking、content 为空
-  const r = await agentRequest(
+ipcMain.handle('agent:test', async (_e, payload) => {
+  // 支持分别测试「云端 API 板块」或「本机 CLI 板块」，互不干扰
+  const wantMode = payload && (payload.mode === 'api' || payload.mode === 'cli') ? payload.mode : '';
+  const target = resolveDefaultAgentTarget(wantMode);
+  const r = await agentRequestDirect(
+    target,
     [{ role: 'user', content: mTr('agent.ping') }],
     { maxTokens: 1200, temperature: 0, timeoutMs: 45000 }
   );
-  return r.ok ? { ok: true, ms: r.ms, reply: r.text.trim().slice(0, 60) } : r;
+  return r.ok ? { ok: true, ms: r.ms, reply: r.text.trim().slice(0, 60), model: r.model || target.model || '', credits: r.credits ?? null, usage: r.usage || null } : r;
 });
 
 // ===========================================================================

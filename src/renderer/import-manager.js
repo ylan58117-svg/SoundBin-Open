@@ -11,7 +11,7 @@
 const RING_CIRC = 2 * Math.PI * 17; // r=17 -> 106.814
 const POS_KEY = 'sbImportFloatPosV4';
 
-export function createImportManager({ sb, state, addFilesChunk, probeItem, probeBatch, flushView, flushDbChunk, isPlaybackBusy, onProgressUi, onImportStateChange, toolbox, toast }) {
+export function createImportManager({ sb, state, addFilesChunk, probeItem, probeBatch, flushView, flushDbChunk, isPlaybackBusy, onProgressUi, onImportStateChange, onImportStart, onImportComplete, toolbox, toast }) {
   const root = ensureDom();
   let active = null;
   let interruptedSession = null;
@@ -437,8 +437,8 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
   }
 
   function logLine(j, msg) {
-    const t = new Date().toTimeString().slice(0, 8);
-    j.logs.push(`[${t}] ${msg}`);
+    const ts = new Date().toTimeString().slice(0, 8);
+    j.logs.push(`[${ts}] ${t(msg)}`);
     if (j.logs.length > 300) j.logs.splice(0, j.logs.length - 300);
   }
 
@@ -584,10 +584,20 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     scheduleDockRender(true);
     if (toast) {
       if (j.canceled) toast(`导入已取消（已保留 ${j.added} 条，可随时点「继续导入」续传剩余）`);
+      else if (j.added === 0 && j.heldDupes > 0) { /* 由内容查重弹窗承接，不弹误导提示 */ }
       else if (j.added === 0 && j.rebound > 0) toast(`已将 ${j.rebound} 条已有音频重新归类到导入目录`);
       else if (j.added === 0 && j.skipped > 0) toast(`全部 ${j.skipped} 条音频已在库中，已跳过重复`);
       else if (j.added === 0) toast('没有找到可导入的音频文件');
       else toast(`导入完成：新增 ${j.added} 条音频${j.rebound ? `，重新归类 ${j.rebound} 条` : ''}` + (j.errors.length ? `（${j.errors.length} 条失败，可点圆环查看日志）` : ''));
+    }
+    if (typeof onImportComplete === 'function' && !j.canceled) {
+      void Promise.resolve(onImportComplete({
+        added: j.added,
+        skipped: j.skipped,
+        rebound: j.rebound,
+        heldDupes: j.heldDupes || 0,
+        targets: j.targets
+      }));
     }
   }
 
@@ -618,6 +628,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
       j.added += (res && res.added) || 0;
       j.skipped += (res && res.skipped) || 0;
       j.rebound += (res && res.rebound) || 0;
+      j.heldDupes = (j.heldDupes || 0) + ((res && res.heldDupes) || 0);
       // 3.2.0 两段式极速入库：前景探针队列上限 2000 条，
       // 保证百万级文件瞬间进库可搜且渲染内存平稳，剩余元数据在滚动/点选时按需懒加载
       const PROBE_QUEUE_CAP = 2000;
@@ -735,6 +746,9 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     if (active && !active.done) sb.invoke('import:scan-cancel', active.id).catch(() => {});
     interruptedSession = null;
     if (typeof onImportStateChange === 'function') onImportStateChange(true);
+    if (typeof onImportStart === 'function') {
+      onImportStart(targets, { collectionId, categoryId, buildCategoryTree: !!buildCategoryTree, rootPaths });
+    }
     const id = `imp-${++seq}-${Date.now().toString(36)}`;
     active = {
       id, targets: targets.slice(), collectionId, categoryId,
@@ -743,7 +757,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
       catCache: new Map(),
       createdCatIds: new Set(),
       startedAt: performance.now(),
-      found: 0, dirs: 0, currentDir: '', added: 0, skipped: 0, rebound: 0,
+      found: 0, dirs: 0, currentDir: '', added: 0, skipped: 0, rebound: 0, heldDupes: 0,
       probeTotal: 0, probed: 0, pumpActive: 0, probeQueue: [],
       failedItems: [], errors: [], logs: [],
       pendingAckJobId: null,

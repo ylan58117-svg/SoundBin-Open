@@ -29,10 +29,13 @@ import {
   planPrune,
   invalidateFamilies
 } from './ai.js';
+import { modelBrandSvg } from './brand-icons.js';
 
 import {
   FX_DEFAULTS,
   clampFx,
+  effectiveEqBands,
+  normalizeEqBand,
   createFxChain,
   renderOffline,
   renderUnifiedOffline,
@@ -113,6 +116,7 @@ import {
 import { initSpectralStudio } from './spectral-studio.js';
 import { initUcsHub } from './ucs-hub.js';
 import { parseOfflineQuery, scoreOfflineItem } from './offline-search.js';
+import { createV36Tools } from './v36-tools.js';
 import {
   DEFAULT_ADV_FILTER,
   normalizeAdvFilter,
@@ -396,6 +400,23 @@ const state = {
 
   // Agent 语义检索面板
   agentProfiles: { active: '', profiles: [] },
+  agentRoles: { enabled: false, vision: '', expand: '', rank: '', effort: 'auto', codebuddyUrl: 'codebuddy://127.0.0.1:18765' },
+  agentCli: { mode: 'api', cliId: 'codebuddy', cliModel: 'hy4flash-free', cliUrl: 'codebuddy://127.0.0.1:18765', modelsByCli: {} },
+  apiAgentOk: false,
+  apiStatusText: '未配置',
+  codebuddyModels: [],
+  localAgents: [],
+  aiUsage: {
+    lastCredits: null,
+    lastHasCredits: false,
+    lastTokens: 0,
+    lastStages: [],
+    totalCredits: 0,
+    totalHasCredits: false,
+    totalTokens: 0,
+    balance: null,
+    balanceFetching: false
+  },
   ai: {
     open: false,
     query: '',
@@ -405,6 +426,7 @@ const state = {
     deep: false,
     only: false,
     busy: false,
+    limit: 36,
     note: '',
     image: null,
     imageScene: '',
@@ -468,12 +490,15 @@ function itemSaveSig(it) {
   const fadeKey = fadeSignature(it.fade);
   const pitchSt = clampPitchSt(it.pitchSt);
   const fx = it.fx || null;
+  const eqBandsKey = fx && Array.isArray(fx.eqBands)
+    ? fx.eqBands.map((b) => `${b.enabled ? 1 : 0}:${b.type}:${b.freq}:${b.gain}:${b.q}`).join(';')
+    : '';
   const fxKey = fx
-    ? `${fx.enabled ? 1 : 0}|${fx.hp}|${fx.lp}|${fx.lowMidFreq}|${fx.lowMidGain}|${fx.lowMidQ}|${fx.bellFreq}|${fx.bellGain}|${fx.bellQ}|${fx.highMidFreq}|${fx.highMidGain}|${fx.highMidQ}|${fx.compOn ? 1 : 0}|${fx.compThreshold}|${fx.compRatio}|${fx.revOn ? 1 : 0}|${fx.revMix}|${fx.revTime}|${fx.revDamp}|${fx.delayOn ? 1 : 0}|${fx.delayTime}|${fx.delayFeedback}|${fx.delayMix}|${fx.driveOn ? 1 : 0}|${fx.drive}|${fx.driveMix}|${fx.widthOn ? 1 : 0}|${fx.width}|${fx.modOn ? 1 : 0}|${fx.modRate}|${fx.modDepth}|${fx.modMix}|${fx.ringOn ? 1 : 0}|${fx.ringFreq}|${fx.ringMix}|${fx.crushOn ? 1 : 0}|${fx.crushAmt}|${fx.crushMix}`
+    ? `${fx.enabled ? 1 : 0}|${eqBandsKey}|${fx.hp}|${fx.lp}|${fx.lowMidFreq}|${fx.lowMidGain}|${fx.lowMidQ}|${fx.bellFreq}|${fx.bellGain}|${fx.bellQ}|${fx.highMidFreq}|${fx.highMidGain}|${fx.highMidQ}|${fx.compOn ? 1 : 0}|${fx.compThreshold}|${fx.compRatio}|${fx.revOn ? 1 : 0}|${fx.revMix}|${fx.revTime}|${fx.revDamp}|${fx.delayOn ? 1 : 0}|${fx.delayTime}|${fx.delayFeedback}|${fx.delayMix}|${fx.driveOn ? 1 : 0}|${fx.drive}|${fx.driveMix}|${fx.widthOn ? 1 : 0}|${fx.width}|${fx.modOn ? 1 : 0}|${fx.modRate}|${fx.modDepth}|${fx.modMix}|${fx.ringOn ? 1 : 0}|${fx.ringFreq}|${fx.ringMix}|${fx.crushOn ? 1 : 0}|${fx.crushAmt}|${fx.crushMix}`
     : '';
   const ucsTagsKey = Array.isArray(it.ucsTags) && it.ucsTags.length ? it.ucsTags.join(',') : '';
   const ucsKey = `${it.ucsCatId || ''}|${it.ucs && it.ucs.catId ? it.ucs.catId : ''}|${it.ucs && it.ucs.official ? 1 : 0}|${ucsTagsKey}`;
-  return `${it.path}\0${it.name}\0${it.size}\0${it.mtimeMs}\0${it.addedAt}\0${it.missing ? 1 : 0}\0${it.categoryId || ''}\0${colKey}\0${trimKey}\0${fadeKey}\0${pitchSt}\0${ucsKey}\0${it.fpHash || ''}\0${it.xyUsed ? 1 : 0}\0${fxKey}\0${it.rating || 0}\0${it.notes || ''}\0${m ? m.duration || 0 : -1}`;
+  return `${it.path}\0${it.name}\0${it.size}\0${it.mtimeMs}\0${it.addedAt}\0${it.missing ? 1 : 0}\0${it.categoryId || ''}\0${colKey}\0${trimKey}\0${fadeKey}\0${pitchSt}\0${ucsKey}\0${it.fpHash || ''}\0${it.audioSig || ''}\0${it.xyUsed ? 1 : 0}\0${fxKey}\0${it.rating || 0}\0${it.notes || ''}\0${m ? m.duration || 0 : -1}`;
 }
 
 function serializeItemCached(it) {
@@ -521,6 +546,7 @@ function serializeItemCached(it) {
     fp: it.fp || null,
     zcr: it.zcr || null,
     fpHash: it.fpHash || null,
+    audioSig: it.audioSig || null,
     fx,
     xyUsed: !!it.xyUsed,
     rating: Number(it.rating) || 0,
@@ -574,6 +600,7 @@ function buildUpsertEntry(it) {
       ucsCatId: it.ucsCatId || null, ucs: it.ucs || null,
       ucsTags: Array.isArray(it.ucsTags) && it.ucsTags.length ? it.ucsTags : null,
       ucsCats: it.ucsCats || it.ucsTags || null,
+      audioSig: it.audioSig || (it.meta && it.meta.audioSig) || null,
       rating: Number(it.rating) || 0, notes: it.notes || '', meta: it.meta
     },
     json: str,
@@ -873,6 +900,7 @@ function makeItem(file) {
     fp: Array.isArray(file.fp) && file.fp.length === FP_BINS ? file.fp : null,
     zcr: Array.isArray(file.zcr) ? file.zcr : null,
     fpHash: typeof file.fpHash === 'string' ? file.fpHash : null,
+    audioSig: typeof file.audioSig === 'string' ? file.audioSig : ((file.meta && file.meta.audioSig) || null),
     // 1.9.4：效果器按素材独立——it.fx 就是这条素材自己的效果参数，null 表示没调过（=默认关闭）
     fx: file.fx && typeof file.fx === 'object' ? clampFx(file.fx) : null,
     // XY Control 修改过这条素材（哪怕面板关闭，chip 也要保持点亮）
@@ -2794,8 +2822,8 @@ function hydrateRawItem(raw) {
   const it = makeItem({
     path: raw.path,
     name: raw.name || baseName(raw.path),
-    size: raw.size || 0,
-    mtimeMs: raw.mtimeMs || 0,
+    size: raw.size || (raw.meta && raw.meta.size) || 0,
+    mtimeMs: raw.mtimeMs || (raw.meta && raw.meta.mtimeMs) || 0,
     missing: !!raw.missing,
     meta: raw.meta || null,
     collections: raw.collections,
@@ -2808,11 +2836,12 @@ function hydrateRawItem(raw) {
     fp: raw.fp || null,
     zcr: raw.zcr || null,
     fpHash: raw.fpHash || null,
+    audioSig: raw.audioSig || (raw.meta && raw.meta.audioSig) || null,
     fx: raw.fx || null,
     xyUsed: !!raw.xyUsed,
     rating: Number(raw.rating) || 0,
     notes: typeof raw.notes === 'string' ? raw.notes : '',
-    needsAnalysis: !(raw.meta && Number(raw.meta.duration) > 0)
+    needsAnalysis: !(raw.meta && Number(raw.meta.duration) > 0 && Number(raw.size || raw.meta.size) > 0)
   });
   if (/\.(aif|aiff|aifc)$/i.test(raw.path)) it.needsTranscode = true;
   it.addedAt = raw.addedAt || it.addedAt;
@@ -4152,8 +4181,8 @@ function applyHoverAudition() {
   if (dom.hoverDelayVal) dom.hoverDelayVal.textContent = `${sec.toFixed(1)} s`;
   if (dom.hoverAuditionDesc) {
     dom.hoverAuditionDesc.textContent = state.hoverAudition
-      ? `鼠标在列表某一行停 ${sec.toFixed(1)} 秒开始播（播 8 秒自动停）；移到同一目录下别的行会直接换过去，不用点。正在手动播放的那条不会被抢。`
-      : '悬停即试听已关闭：只有点击才会播放。';
+      ? `悬停 ${sec.toFixed(1)}s 试听（手动播放优先）`
+      : '悬停试听已关闭';
   }
   if (!state.hoverAudition) cancelHoverPreview(true);
 }
@@ -6181,7 +6210,7 @@ function makeRow() {
   const starsHtml = '<span class="star-row empty">' + [1, 2, 3, 4, 5].map((n) => `<button type="button" class="star-btn" data-star="${n}" tabindex="-1" title="评 ${n} 星（再点取消）">★</button>`).join('') + '</span>';
   el.innerHTML =
     '<div class="col col-idx" data-col="idx"></div>' +
-    '<div class="col col-art" data-col="art"><img class="row-art empty" alt="" /></div>' +
+    '<div class="col col-art" data-col="art"><img class="row-art empty" alt="" decoding="async" /></div>' +
     '<div class="col col-name" data-col="name"><span class="cat-dot"></span><span class="name-text"></span></div>' +
     '<div class="col col-desc" data-col="desc"></div>' +
     `<div class="col col-rating" data-col="rating">${starsHtml}</div>` +
@@ -6227,8 +6256,10 @@ function makeRow() {
 const artCache = new Map();
 const artQueue = [];
 const artQueued = new Set();
+const artBatchPending = new Map();
+let artBatchScheduled = false;
 let artActive = 0;
-const ART_CONCURRENCY = 10;
+const ART_CONCURRENCY = 12;
 
 // 没有图片文件时的占位封面：按「音频所在目录」生成稳定的色块 + 两字母缩写。
 // 音效库常常整包共用一张封面，或者根本没带图；前者由主进程找到真实图片，
@@ -6285,16 +6316,66 @@ function placeholderArt(it) {
 }
 
 function queueArt(it) {
-  if (!it || artCache.has(it.path)) return;
-  if (artQueued.has(it.path)) return;
-  artQueued.add(it.path);
-  artQueue.push(it);
+  if (!it || !it.path || artCache.has(it.path)) return;
+  if (artQueued.has(it.path) || artBatchPending.has(it.path)) return;
+  artBatchPending.set(it.path, it);
+  if (!artBatchScheduled) {
+    artBatchScheduled = true;
+    Promise.resolve().then(flushArtBatch);
+  }
+}
+
+async function flushArtBatch() {
+  artBatchScheduled = false;
+  if (!artBatchPending.size) return;
+  const entries = [...artBatchPending.entries()];
+  artBatchPending.clear();
+  const paths = entries.map(([p]) => p);
+  const byP = new Map(entries);
+  try {
+    const res = await sb.invoke('art:cover-batch', { paths });
+    if (res && res.ok) {
+      const hits = res.hits || {};
+      for (const p of Object.keys(hits)) {
+        const h = hits[p];
+        setArtCache(p, h && h.ok
+          ? { url: h.url, thumbUrl: h.thumbUrl || h.url, source: h.source, from: h.from, rel: h.rel, mime: h.mime, bytes: h.bytes }
+          : null);
+        if (h && h.ok) dispatchArtLoaded(p, h.thumbUrl || h.url);
+      }
+      const pending = Array.isArray(res.pending) ? res.pending : [];
+      for (const p of pending) {
+        const it = byP.get(p);
+        if (!it || artCache.has(p) || artQueued.has(p)) continue;
+        artQueued.add(p);
+        artQueue.push(it);
+      }
+      // 滚屏极速优先当前视口：超出 72 条积压时丢弃最老的离屏项
+      while (artQueue.length > 72) {
+        const old = artQueue.shift();
+        if (old) artQueued.delete(old.path);
+      }
+      pumpArt();
+      return;
+    }
+  } catch { /* fallback to single queue */ }
+  for (const [p, it] of entries) {
+    if (!artCache.has(p) && !artQueued.has(p)) {
+      artQueued.add(p);
+      artQueue.push(it);
+    }
+  }
   pumpArt();
 }
 
 function pumpArt() {
   while (artActive < ART_CONCURRENCY && artQueue.length) {
-    const it = artQueue.shift();
+    // 3.6.0 LIFO：优先解码当前屏幕刚滚到的最新行，绝不让离屏旧行堵死视口
+    const it = artQueue.pop();
+    if (!it || artCache.has(it.path)) {
+      if (it) artQueued.delete(it.path);
+      continue;
+    }
     artActive++;
     sb.invoke('art:cover', { path: it.path, thumb: true })
       .then((res) => {
@@ -6637,7 +6718,7 @@ function updateRow(el, it, idx) {
   r.sr.textContent = m && m.sampleRate ? fmtRate(m.sampleRate) : '—';
   r.bd.textContent = m && m.bitDepth ? String(m.bitDepth) : '—';
   r.ch.textContent = m && m.channels ? fmtChannels(m.channels, m.channelLayout) : '—';
-  r.size.textContent = fmtSize(it.size);
+  r.size.textContent = fmtSize(it.size || (m && m.size) || 0);
   r.path.textContent = it.dir;
   r.path.title = it.path;
 
@@ -7018,12 +7099,20 @@ const peaksOrder = [];
 const peaksInflight = new Map();
 
 function requestAnalysis(it, priority = false) {
-  if (!it || it.analysis === 'loading' || it.analysis === 'ready' || it.analysis === 'failed') return;
+  if (!it || it.analysis === 'ready' || it.analysis === 'failed') return;
+  if (priority) {
+    // 3.6.0 用户点击试听：即使该条目已被慢速滚屏批次标为 loading，也立即走直通高优通道秒出元数据！
+    if (it._prioProbeInflight) return;
+    it._prioProbeInflight = true;
+    it.analysis = 'loading';
+    runAnalysis(it, true).finally(() => { it._prioProbeInflight = false; });
+    return;
+  }
+  if (it.analysis === 'loading') return;
   if (analysisSet.has(it.path)) return;
   analysisSet.add(it.path);
   it.analysis = 'loading';
-  if (priority) analysisQueue.unshift(it);
-  else analysisQueue.push(it);
+  analysisQueue.push(it);
   pumpAnalysis();
 }
 
@@ -7032,7 +7121,7 @@ function pumpAnalysis() {
   while (analysisActive < cap && analysisQueue.length) {
     const it = analysisQueue.shift();
     analysisActive++;
-    runAnalysis(it).finally(() => {
+    runAnalysis(it, false).finally(() => {
       analysisActive--;
       pumpAnalysis();
     });
@@ -7049,10 +7138,10 @@ function probeProgress() {
   return { known, total, waiting };
 }
 
-async function runAnalysis(it) {
+async function runAnalysis(it, priority = false) {
   let res;
   try {
-    res = await sb.invoke('audio:probe', it.path);
+    res = await sb.invoke('audio:probe', priority ? { path: it.path, priority: true } : it.path);
   } catch (err) {
     res = { ok: false, reason: String(err) };
   }
@@ -7060,10 +7149,19 @@ async function runAnalysis(it) {
   analysisSet.delete(it.path);
 
   if (!res || res.ok === false) {
+    if (res && res.reason === 'timeout' && (it._probeRetries || 0) < 3) {
+      it._probeRetries = (it._probeRetries || 0) + 1;
+      it.analysis = 'idle';
+      scheduleRender();
+      setTimeout(() => {
+        if (it.analysis === 'idle' && !it.missing) requestAnalysis(it, state.currentPath === it.path);
+      }, 600 * it._probeRetries);
+      return;
+    }
     it.analysis = 'failed';
     if (res && res.reason === 'missing') it.missing = true;
     if (res && res.meta) it.meta = { ...(it.meta || {}), ...res.meta };
-    if (res && res.reason && res.reason !== 'missing') {
+    if (res && res.reason && res.reason !== 'missing' && res.reason !== 'timeout') {
       it.playable = false;
     }
     scheduleRender();
@@ -7072,12 +7170,19 @@ async function runAnalysis(it) {
   }
 
   it.meta = { ...(it.meta || {}), ...(res.meta || {}) };
+  // 3.6.0 同步回写文件大小、mtime 与音频载荷指纹，彻底修复大库极速导入后「大小」列永久显示 —
+  if (res.meta) {
+    if (Number(res.meta.size) > 0) it.size = Number(res.meta.size);
+    if (Number(res.meta.mtimeMs) > 0) it.mtimeMs = Number(res.meta.mtimeMs);
+    if (res.meta.audioSig) it.audioSig = res.meta.audioSig;
+  }
   if (res.playPath && res.playPath !== it.path) {
     it.transcodePath = res.playPath;
     if (!isUserRenderedPath(it, it.playPath)) it.playPath = res.playPath;
   }
   it.needsTranscode = !!res.needsTranscode || /\.(aif|aiff|aifc)$/i.test(it.path || '');
   it.analysis = 'ready';
+  it._probeRetries = 0;
   rebuildHaystack(it);
   pendingDirtyPaths.add(it.path);
   pendingDirtyItems.set(it.path, it);
@@ -7086,7 +7191,10 @@ async function runAnalysis(it) {
   scheduleRender();
   scheduleStats();
   // 正在看的这条：顺手把波形也取过来（进视口时已经排过队，这里不重复）
-  if (state.currentPath === it.path) ensurePeaks(it);
+  if (state.currentPath === it.path) {
+    ensurePeaks(it);
+    refreshWaveIfCurrent(it);
+  }
 }
 
 /**
@@ -7116,16 +7224,45 @@ function ensurePeaks(it) {
       res = { ok: false, reason: String(err) };
     }
     if (!res || res.ok === false) {
+      if (res && res.reason === 'superseded') {
+        // 3.6.0 被更新的切歌请求抢占：退回 idle，切回来时无感重试
+        it.peaksState = 'idle';
+        refreshWaveIfCurrent(it);
+        return null;
+      }
+      if (state.currentPath === it.path && !it._peakRetried && res?.reason !== 'missing' && res?.reason !== 'unsupported') {
+        it._peakRetried = true;
+        it.peaksState = 'idle';
+        setTimeout(() => {
+          if (state.currentPath === it.path && !it.peaks && !peaksInflight.has(it.path)) ensurePeaks(it);
+        }, 260);
+        refreshWaveIfCurrent(it);
+        return null;
+      }
       it.peaksState = 'failed';
       refreshWaveIfCurrent(it);
       return null;
+    }
+    it._peakRetried = false;
+    if (res.meta) {
+      const prev = it.meta || {};
+      it.meta = {
+        ...prev,
+        duration: prev.duration || res.meta.duration || 0,
+        channels: prev.channels || res.meta.channels || 0,
+        sampleRate: prev.sampleRate || res.meta.sampleRate || 0,
+        bitDepth: prev.bitDepth || res.meta.bitDepth || 0,
+        size: prev.size || res.meta.size || 0,
+        mtimeMs: prev.mtimeMs || res.meta.mtimeMs || 0
+      };
+      if (!it.size && Number(res.meta.size) > 0) it.size = Number(res.meta.size);
+      if (!it.mtimeMs && Number(res.meta.mtimeMs) > 0) it.mtimeMs = Number(res.meta.mtimeMs);
     }
     if (res.playPath && res.playPath !== it.path) {
       it.transcodePath = res.playPath;
       if (!isUserRenderedPath(it, it.playPath)) it.playPath = res.playPath;
     }
     if (res.kind === 'browser' && !(res.peaks && res.peaks.data)) {
-      // Chromium 能解码的格式：仅首次未命中磁盘缓存时才在渲染层解码，解码完落盘持久化
       it.peaksState = 'pending';
       refreshWaveIfCurrent(it);
       try {
@@ -7568,85 +7705,199 @@ function kickVisibleAnalysis(rows, first, last) {
   }
 }
 
-// 3.5.0 大库模式（megaMode）视口元数据批量秒探：滚到哪屏自动批量读哪屏音频头并防抖写回 SQLite，彻底修复描述/时长/采样率空白
+// 3.5.0 / 3.6.0 大库模式（megaMode）视口元数据批量秒探：
+// 滚屏即取消过时离屏批次、6条小批渐进秒刷、跳过 3 次随机寻道 audioSig（提速 4×）
 const megaProbeInflight = new Set();
 let megaProbeTimer = null;
 let megaProbePendingRange = null;
+let megaLastVisibleRange = null;
+let megaProbeGen = 0;
 
 function kickVisibleMegaAnalysis(first, last) {
+  megaLastVisibleRange = { first, last };
   megaProbePendingRange = { first, last };
+  megaProbeGen++;
   if (megaProbeTimer) return;
   megaProbeTimer = setTimeout(() => {
     megaProbeTimer = null;
     const rng = megaProbePendingRange;
+    const myGen = megaProbeGen;
     megaProbePendingRange = null;
     if (!state.megaMode || !rng) return;
-    const cap = (state.perf && state.perf.lowSpec) ? 18 : 36;
-    const limit = Math.min(rng.last, rng.first + cap);
     const todo = [];
-    for (let i = rng.first; i < limit; i++) {
+    for (let i = rng.first; i < rng.last; i++) {
       const it = getMegaRow(i);
       if (!it || !it.path || it.missing) continue;
       if (it.analysis === 'loading' || it.analysis === 'failed') continue;
-      const hasMeta = !!(it.meta && Number(it.meta.duration) > 0 && Number(it.meta.sampleRate) > 0);
+      const hasMeta = !!(it.meta && Number(it.meta.duration) > 0 && Number(it.meta.sampleRate) > 0 && Number(it.size || it.meta.size) > 0);
       if (it.analysis === 'ready' && hasMeta) continue;
       if (megaProbeInflight.has(it.path)) continue;
       megaProbeInflight.add(it.path);
       it.analysis = 'loading';
-      todo.push(it);
+      if (it.path === state.currentPath || it.path === state.focusPath) todo.unshift(it);
+      else todo.push(it);
     }
     if (!todo.length) return;
-    const paths = todo.map((x) => x.path);
-    sb.invoke('audio:probe-batch', paths).then((results) => {
+    // 6 条小批渐进刷屏：~120ms 即出首批元数据，滚走后立刻中止离屏批次
+    const CHUNK = (state.perf && state.perf.lowSpec) ? 4 : 6;
+    const runChunks = async () => {
       let dirty = 0;
-      for (let i = 0; i < todo.length; i++) {
-        const orig = todo[i];
-        megaProbeInflight.delete(orig.path);
-        const live = state.byPath.get(orig.path) || orig;
-        const targets = live !== orig ? [orig, live] : [orig];
-        const res = Array.isArray(results) ? results[i] : null;
-        if (!res || res.ok === false) {
-          for (const it of targets) {
-            it.analysis = 'failed';
-            if (res && res.reason === 'missing') it.missing = true;
-            if (res && res.meta) it.meta = { ...(it.meta || {}), ...res.meta };
-            if (res && res.reason && res.reason !== 'missing') it.playable = false;
+      let hadTimeout = false;
+      for (let off = 0; off < todo.length; off += CHUNK) {
+        const slice = todo.slice(off, off + CHUNK);
+        if (myGen !== megaProbeGen) {
+          // 用户已滚动到新位置：把尚未探测的离屏项立刻退回 idle，零浪费磁盘带宽
+          for (let j = off; j < todo.length; j++) {
+            const stale = todo[j];
+            megaProbeInflight.delete(stale.path);
+            if (stale.analysis === 'loading') stale.analysis = 'idle';
           }
-          if (res && res.reason === 'missing') {
-            pendingDirtyPaths.add(live.path);
-            pendingDirtyItems.set(live.path, live);
-            dirty++;
+          break;
+        }
+        const paths = slice.map((x) => x.path);
+        let results = null;
+        try {
+          results = await sb.invoke('audio:probe-batch', { paths, fast: true });
+        } catch {
+          for (const it of slice) {
+            megaProbeInflight.delete(it.path);
+            if (it.analysis === 'loading') it.analysis = 'idle';
           }
           continue;
         }
-        for (const it of targets) {
-          it.meta = { ...(it.meta || {}), ...(res.meta || {}) };
-          if (res.playPath && res.playPath !== it.path) {
-            it.transcodePath = res.playPath;
-            if (!isUserRenderedPath(it, it.playPath)) it.playPath = res.playPath;
+        for (let i = 0; i < slice.length; i++) {
+          const orig = slice[i];
+          megaProbeInflight.delete(orig.path);
+          const live = state.byPath.get(orig.path) || orig;
+          const targets = live !== orig ? [orig, live] : [orig];
+          const res = Array.isArray(results) ? results[i] : null;
+          if (!res || res.ok === false) {
+            if (res && res.reason === 'timeout' && (live._probeRetries || 0) < 3) {
+              live._probeRetries = (live._probeRetries || 0) + 1;
+              for (const it of targets) it.analysis = 'idle';
+              hadTimeout = true;
+              continue;
+            }
+            for (const it of targets) {
+              it.analysis = 'failed';
+              if (res && res.reason === 'missing') it.missing = true;
+              if (res && res.meta) it.meta = { ...(it.meta || {}), ...res.meta };
+              if (res && res.reason && res.reason !== 'missing' && res.reason !== 'timeout') it.playable = false;
+            }
+            if (res && res.reason === 'missing') {
+              pendingDirtyPaths.add(live.path);
+              pendingDirtyItems.set(live.path, live);
+              dirty++;
+            }
+            continue;
           }
-          it.needsTranscode = !!res.needsTranscode || /\.(aif|aiff|aifc)$/i.test(it.path || '');
-          it.analysis = 'ready';
-          rebuildHaystack(it);
+          for (const it of targets) {
+            it.meta = { ...(it.meta || {}), ...(res.meta || {}) };
+            if (res.meta) {
+              if (Number(res.meta.size) > 0) it.size = Number(res.meta.size);
+              if (Number(res.meta.mtimeMs) > 0) it.mtimeMs = Number(res.meta.mtimeMs);
+              if (res.meta.audioSig) it.audioSig = res.meta.audioSig;
+            }
+            if (res.playPath && res.playPath !== it.path) {
+              it.transcodePath = res.playPath;
+              if (!isUserRenderedPath(it, it.playPath)) it.playPath = res.playPath;
+            }
+            it.needsTranscode = !!res.needsTranscode || /\.(aif|aiff|aifc)$/i.test(it.path || '');
+            it.analysis = 'ready';
+            it._probeRetries = 0;
+            rebuildHaystack(it);
+          }
+          pendingDirtyPaths.add(live.path);
+          pendingDirtyItems.set(live.path, live);
+          dirty++;
+          if (state.currentPath === live.path) {
+            ensurePeaks(live);
+            refreshWaveIfCurrent(live);
+          }
         }
-        pendingDirtyPaths.add(live.path);
-        pendingDirtyItems.set(live.path, live);
-        dirty++;
-        if (state.currentPath === live.path) {
-          ensurePeaks(live);
-          refreshWaveIfCurrent(live);
-        }
+        scheduleRender();
       }
-      scheduleRender();
       scheduleStats();
       if (dirty > 0) scheduleSave();
-    }).catch(() => {
-      for (const it of todo) {
-        megaProbeInflight.delete(it.path);
-        if (it.analysis === 'loading') it.analysis = 'idle';
+      if (hadTimeout && megaLastVisibleRange && myGen === megaProbeGen) {
+        setTimeout(() => {
+          if (state.megaMode && megaLastVisibleRange) {
+            kickVisibleMegaAnalysis(megaLastVisibleRange.first, megaLastVisibleRange.last);
+          }
+        }, 900);
       }
-    });
-  }, 55);
+    };
+    void runChunks();
+  }, 20);
+}
+
+// 3.6.0 大库空闲后台静默元数据补齐器（仅在未导入/未播放/未算波形时温和补齐「待分析」条目，不抢磁盘不卡界面）
+let idleMetaTimer = null;
+let idleMetaRunning = false;
+function startIdleMetaBackfill() {
+  if (idleMetaTimer) return;
+  const tick = async () => {
+    const delay = (state.perf && state.perf.lowSpec) ? 3200 : 1400;
+    if (!libraryReady || !state.megaMode || idleMetaRunning) {
+      idleMetaTimer = setTimeout(tick, delay);
+      return;
+    }
+    const busy = state.playing || state.loading || peaksInflight.size > 0 || megaProbeInflight.size > 0
+      || (studioImportMgr && studioImportMgr.isImporting && studioImportMgr.isImporting());
+    if (busy) {
+      idleMetaTimer = setTimeout(tick, delay);
+      return;
+    }
+    idleMetaRunning = true;
+    let didWork = false;
+    try {
+      const batchN = (state.perf && state.perf.lowSpec) ? 6 : 12;
+      const r = await sb.invoke('library:unanalyzed-paths', { limit: batchN }).catch(() => null);
+      const paths = (r && r.ok && Array.isArray(r.paths)) ? r.paths : [];
+      if (paths.length) {
+        await hydratePathsFromDb(paths);
+        const results = await sb.invoke('audio:probe-batch', { paths, withSig: true }).catch(() => null);
+        if (Array.isArray(results)) {
+          let dirty = 0;
+          for (let i = 0; i < paths.length; i++) {
+            const p = paths[i];
+            const it = state.byPath.get(p);
+            const res = results[i];
+            if (!it || !res) continue;
+            if (res.ok === false) {
+              if (res.reason === 'missing') {
+                it.missing = true;
+                pendingDirtyPaths.add(p);
+                pendingDirtyItems.set(p, it);
+                dirty++;
+              }
+              continue;
+            }
+            it.meta = { ...(it.meta || {}), ...(res.meta || {}) };
+            if (res.meta) {
+              if (Number(res.meta.size) > 0) it.size = Number(res.meta.size);
+              if (Number(res.meta.mtimeMs) > 0) it.mtimeMs = Number(res.meta.mtimeMs);
+              if (res.meta.audioSig) it.audioSig = res.meta.audioSig;
+            }
+            it.analysis = 'ready';
+            rebuildHaystack(it);
+            pendingDirtyPaths.add(p);
+            pendingDirtyItems.set(p, it);
+            dirty++;
+          }
+          if (dirty > 0) {
+            didWork = true;
+            await flushDirtyDbChunk(false, { writeKv: false });
+            scheduleRender();
+            if (Math.random() < 0.25) void refreshMegaStats();
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    idleMetaRunning = false;
+    idleMetaTimer = setTimeout(tick, didWork ? delay : 8000);
+  };
+  idleMetaTimer = setTimeout(tick, 3500);
 }
 
 // ---------------------------------------------------------------------------
@@ -8416,11 +8667,13 @@ function updateWavePanelInner() {
   if (it.peaks) {
     dom.waveHint.classList.add('hidden');
     const srcKey = it.playPath || it.path;
-    // 同一个文件的波形已经在画布上了：不要重建，否则缩放和选区都会被抹掉。
-    const sameData = wave.peaks === it.peaks && wave.srcPath === srcKey;
+    const peaksDur = (it.peaks.binsPerSecond > 0 && it.peaks.bins > 0) ? (it.peaks.bins / it.peaks.binsPerSecond) : 0;
+    const effDur = (m.duration > 0 ? m.duration : 0) || (player.duration > 0 ? player.duration : 0) || peaksDur;
+    // 3.6.0 修复波形画布黑屏：必须校验 wave.duration > 0 且未发生时长补全变化，否则立刻重绘
+    const sameData = wave.peaks === it.peaks && wave.srcPath === srcKey && wave.duration > 0 && (effDur <= 0 || Math.abs(wave.duration - effDur) < 0.05);
     const silOff = getLeadingSilenceOffset(it);
     if (!sameData) {
-      wave.setData(it.peaks, m.duration || player.duration || 0, srcKey);
+      wave.setData(it.peaks, effDur, srcKey);
       if (it.trim) wave.selection = { start: it.trim.start, end: it.trim.end };
       wave.fade = it.fade || null;
       wave.silenceOffset = silOff;
@@ -8885,15 +9138,21 @@ const fxDragPending = new Map();
 /** 效果器参数是不是真的会改变声音（默认值 = 直通）。 */
 function fxAudible(f) {
   if (!f) return false;
-  return f.hp > 20.5 || f.lp < 17999 ||
-    Math.abs(f.lowMidGain || 0) > 0.05 || Math.abs(f.bellGain || 0) > 0.05 || Math.abs(f.highMidGain || 0) > 0.05 ||
+  const eqDirty = effectiveEqBands(f).some((b) =>
+    b.enabled && (b.type === 'highpass' || b.type === 'lowpass' || b.type === 'notch' || b.type === 'bandpass' || Math.abs(Number(b.gain) || 0) > 0.05)
+  );
+  return eqDirty ||
     !!f.compOn || !!f.revOn || !!f.delayOn || !!f.driveOn ||
     !!f.widthOn || !!f.modOn || !!f.ringOn || !!f.crushOn;
 }
 
 function fxSignature(fxOverride) {
   const f = fxOverride || state.fx;
-  return [f.hp, f.lp, f.lowMidFreq, f.lowMidGain, f.lowMidQ, f.bellFreq, f.bellGain, f.bellQ,
+  const eqSig = effectiveEqBands(f)
+    .filter((b) => b.enabled)
+    .map((b) => `${b.type}:${b.freq}:${b.gain}:${b.q}`)
+    .join(';');
+  return [eqSig, f.hp, f.lp, f.lowMidFreq, f.lowMidGain, f.lowMidQ, f.bellFreq, f.bellGain, f.bellQ,
     f.highMidFreq, f.highMidGain, f.highMidQ, f.compOn, f.compThreshold, f.compRatio,
     f.revOn, f.revMix, f.revTime, f.revDamp, f.delayOn, f.delayTime, f.delayFeedback, f.delayMix,
     f.driveOn, f.drive, f.driveMix, f.widthOn, f.width, f.modOn, f.modRate, f.modDepth, f.modMix,
@@ -9933,6 +10192,7 @@ async function openSettings() {
 }
 
 function closeSettings() {
+  closeSbSelectMenu();
   state.settingsOpen = false;
   dom.settings.classList.add('hidden');
   dom.settingsScrim.classList.add('hidden');
@@ -10602,8 +10862,6 @@ async function loadCoverInto(holder, it, section) {
       img.onload = () => {
         holder.textContent = '';
         holder.appendChild(img);
-        addNote(`这个目录里没有图片，占位图按目录名「${artLabelFor(it)}」生成。`);
-        addNote('想让整个包共用一张图：把 cover / folder / artwork 命名的图片放进包根或 Artwork 子目录；单条素材可用与音频同名的图片。');
       };
       img.src = placeholderArt(it);
       img.alt = it.name;
@@ -10798,6 +11056,8 @@ function setupKeyboard() {
         if (ctxEl) { closeContextMenu(); break; }
         if (studioUcsHubCtl && studioUcsHubCtl.isOpen && studioUcsHubCtl.isOpen()) { studioUcsHubCtl.close(); break; }
         if (studioWorkflowCtl && studioWorkflowCtl.isOpen && studioWorkflowCtl.isOpen()) { studioWorkflowCtl.toggleBasket(false); break; }
+        if ($('sbSelectMenu') && !$('sbSelectMenu').classList.contains('hidden')) { closeSbSelectMenu(); break; }
+        if (($('aiModelMenu') && !$('aiModelMenu').classList.contains('hidden')) || ($('aiEffortMenu') && !$('aiEffortMenu').classList.contains('hidden')) || ($('aiRolesDrawer') && !$('aiRolesDrawer').classList.contains('hidden'))) { closeAiPopMenus(true); break; }
         if (state.ai.open) { closeAiPanel(); break; }
         if (fxOpen) {
           // 3.5.0 原厂插件界面开着时，按 Esc 先仅关闭原厂插件，再按一次 Esc 才关闭整个效果器面板
@@ -13504,7 +13764,16 @@ function openAiPanel() {
   renderAiChips();
   renderAiResults();
   renderAiModelBar();
+  renderAiTelemetry();
   syncAiPanelBounds();
+  if (!state.ai.offline) {
+    if (state.agentCli && state.agentCli.mode === 'cli' && state.agentCli.cliId === 'codebuddy') {
+      const hasRich = Array.isArray(state.codebuddyModels) && state.codebuddyModels.some((m) => m && (m.credits || (m.effortOptions && m.effortOptions.length)));
+      if (!hasRich) void refreshCodebuddyModels({ forceRefresh: false, silent: true });
+    } else if (state.agentCli && state.agentCli.mode === 'api' && state.apiAgentOk) {
+      void refreshAiBalance({ silent: true });
+    }
+  }
   const deepBox = $('aiDeep');
   if (deepBox) deepBox.checked = !!state.ai.deep;
   const keepBox = $('aiKeepLocal');
@@ -13519,6 +13788,8 @@ function openAiPanel() {
 }
 
 function closeAiPanel() {
+  closeSbSelectMenu();
+  closeAiPopMenus(true);
   state.ai.open = false;
   synth.open = false;
   try { synthStop(); } catch { /* 合成没开过就算了 */ }
@@ -13674,6 +13945,7 @@ async function aiAnalyzeImage(query) {
   const ask = async (budget) =>
     sb.invoke('agent:chat', {
       messages: buildImageMessages(query, img.dataUrl),
+      role: 'vision',
       temperature: 0.2,
       maxTokens: budget,
       timeoutMs: 120000
@@ -13690,6 +13962,7 @@ async function aiAnalyzeImage(query) {
   if (!r || !r.ok) {
     return { ok: false, error: (r && r.error) || '接口没有返回内容', scene: '', sounds: [], terms: [], avoid: [], note: '' };
   }
+  recordAiUsage(r, 'vision');
   const parsed = parseImageReply(r.text);
   if (parsed.error) return { ok: false, error: parsed.error, scene: '', sounds: [], terms: [], avoid: [], note: '' };
   return { ok: true, ...parsed, ms: r.ms };
@@ -13990,7 +14263,7 @@ function toggleAiList(view) {
 }
 
 // 交给模型终排的候选上限（再多 token 就不划算了）
-const AI_TERM_LIMIT = 160;
+const AI_TERM_LIMIT = 240;
 // 全库扫描：每段条数 / 最多看多少条 / 并发几段
 const AI_SCAN_CHUNK = 900;
 const AI_SCAN_MAX = 12000;
@@ -14057,7 +14330,8 @@ async function aiRankRows(rows, headText, opts = {}) {
   for (const it of state.items) if (it && it.path && !poolMap.has(it.path)) poolMap.set(it.path, it);
   const fullPool = [...poolMap.values()];
 
-  const messages = buildStreamRankMessages(state.ai.query, rows, { target, ucsCatIds: opts.ucsCatIds });
+  const maxPicks = Math.max(12, Math.min(100, Number(opts.maxPicks) || getAiResultLimit()));
+  const messages = buildStreamRankMessages(state.ai.query, rows, { target, ucsCatIds: opts.ucsCatIds, maxPicks, vision: opts.vision || null });
   const onPick = typeof opts.onPick === 'function' ? opts.onPick : null;
   aiStatus(headText || '✦ AI 正在实时筛选最匹配素材（出一条显一条）…', 'busy');
 
@@ -14121,12 +14395,13 @@ async function aiRankRows(rows, headText, opts = {}) {
     }
   });
 
+  const tokBudget = Math.min(4800, 1400 + maxPicks * 45);
   let r;
   try {
-    r = await sb.invoke('agent:chat-stream', { streamId, messages, temperature: 0.2, maxTokens: 1600 });
+    r = await sb.invoke('agent:chat-stream', { streamId, messages, role: 'rank', temperature: 0.2, maxTokens: tokBudget });
     if (r && !r.ok && /空内容/.test(String(r.error))) {
       aiStatus('模型把预算花在推理上了，加大预算再试一次…', 'busy');
-      r = await sb.invoke('agent:chat', { messages, temperature: 0.2, maxTokens: 3200 });
+      r = await sb.invoke('agent:chat', { messages, role: 'rank', temperature: 0.2, maxTokens: Math.min(6000, tokBudget + 1600) });
     }
   } catch (err) {
     aiStatus('Agent 请求失败，已用本地结果：' + (err && err.message ? err.message : err), 'err');
@@ -14138,6 +14413,7 @@ async function aiRankRows(rows, headText, opts = {}) {
     aiStatus('Agent 不可用，已用本地结果：' + (r && r.error ? String(r.error).slice(0, 160) : '未知错误'), 'err');
     return null;
   }
+  recordAiUsage(r, 'rank');
 
   // 兜底把未触发换行的整包文本再扫一遍（兼顾非流式回退或标准 JSON 阵列的模型）
   const parsed = parseStreamRankFull(r.text);
@@ -14168,25 +14444,44 @@ async function aiRankRows(rows, headText, opts = {}) {
   return { picked: livePicked, note: finalNote };
 }
 
-/** 2.1.9 统计用户当前真实库目录清单，发给 AI 做「智能选库路由」 */
-function buildLibraryCatalog(items, maxDirs = 60) {
+function getAiResultLimit() {
+  const sel = $('aiLimitSelect');
+  const raw = sel ? Number(sel.value) : Number(state.ai.limit);
+  return Number.isFinite(raw) ? Math.max(12, Math.min(100, raw)) : 36;
+}
+
+/** 3.6.0 统计用户当前真实库目录清单（支持按需求双语关键词优先置顶相关中英文小目录） */
+function buildLibraryCatalog(items, maxDirs = 100, hintTerms = []) {
   const counts = new Map();
   for (const it of (items || [])) {
     if (!it || it.missing) continue;
     const key = libraryKeyOf(it) || (it.dir ? it.dir.split(/[\\/]/).filter(Boolean).slice(-1)[0] : '');
     if (!key) continue;
     counts.set(key, (counts.get(key) || 0) + 1);
-    // 也把最后一级有意义的子文件夹名纳入目录提示（如「门窗」「城市夜景」），大幅提升选库精度
     const tail = it.dir ? it.dir.split(/[\\/]/).filter(Boolean).slice(-1)[0] : '';
     if (tail && tail !== key && tail.length >= 2) {
       const subKey = `${key} / ${tail}`;
       counts.set(subKey, (counts.get(subKey) || 0) + 1);
     }
   }
-  return [...counts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, maxDirs)
-    .map(([name, count]) => ({ name, count }));
+  const toks = [...new Set((hintTerms || []).map((t) => String(t || '').trim().toLowerCase()).filter((t) => t.length >= 2))].slice(0, 48);
+  const matched = [];
+  const rest = [];
+  for (const [name, count] of counts.entries()) {
+    const lo = name.toLowerCase();
+    let sc = 0;
+    let hits = 0;
+    for (const tk of toks) {
+      if (lo.includes(tk)) { sc += tk.length >= 3 ? 3.5 : 2.2; hits++; }
+    }
+    if (hits >= 2) sc += hits * 2;
+    if (sc > 0) matched.push({ name, count, sc });
+    else rest.push({ name, count, sc: 0 });
+  }
+  matched.sort((a, b) => b.sc - a.sc || b.count - a.count);
+  rest.sort((a, b) => b.count - a.count);
+  const mQuota = Math.min(matched.length, Math.max(40, Math.ceil(maxDirs * 0.7)));
+  return matched.slice(0, mQuota).concat(rest.slice(0, Math.max(0, maxDirs - mQuota))).map(({ name, count }) => ({ name, count }));
 }
 
 function itemMatchesTargetLibs(it, targetLibs) {
@@ -14207,32 +14502,50 @@ function itemMatchesTargetLibs(it, targetLibs) {
 }
 
 /**
- * 第一步：让模型结合「真实目录清单 + 官方 UCS v8.2.1 表」智能选库路由 + 拆解关键词 + 声学画像。
+ * 第一步：让模型结合「真实目录清单（按需求优先筛出全部相关中英文目录）+ 官方 UCS v8.2.1 表」智能选库路由 + 拆解关键词 + 声学画像。
  */
 async function aiExpandQuery(queryOverride, { silent = false } = {}) {
   if (!state.ai.agentOk) return null;
   const q = queryOverride || state.ai.query;
   if (!silent) aiStatus('✦ AI 正在分析需求并挑选相关音效库…', 'busy');
-  const ucsHints = searchUcs(q, 22);
-  let libCatalog = buildLibraryCatalog(state.items, 55);
-  if (state.megaMode && !libCatalog.length) {
-    const catRes = await sb.invoke('library:sample-catalog', 55).catch(() => null);
+  const ucsHints = searchUcs(q, 26);
+  const prePlan = q ? parseOfflineQuery(q, { smart: true }) : null;
+  const preTokens = [];
+  for (const g of (prePlan?.groups || [])) for (const a of (g.alts || [])) preTokens.push(a);
+  for (const u of ucsHints.slice(0, 8)) {
+    if (u.cat) preTokens.push(u.cat);
+    if (u.sub) preTokens.push(u.sub);
+    if (u.catZh) preTokens.push(u.catZh);
+    if (u.subZh) preTokens.push(u.subZh);
+  }
+  let libCatalog = [];
+  if (state.megaMode) {
+    const catRes = await sb.invoke('library:sample-catalog', { maxDirs: 100, query: q, terms: preTokens }).catch(() => null);
     if (catRes && catRes.ok && Array.isArray(catRes.dirs)) {
-      const counts = new Map();
+      const seen = new Map();
       for (const row of catRes.dirs) {
         const segs = String(row.dir || '').split(/[\\/]/).filter(Boolean);
         const tail = segs[segs.length - 1] || '';
         const parent = segs.length >= 2 ? segs[segs.length - 2] : tail;
         const key = parent && tail && parent !== tail ? `${parent} / ${tail}` : tail;
         if (!key) continue;
-        counts.set(key, (counts.get(key) || 0) + (Number(row.count) || 0));
+        const prev = seen.get(key);
+        if (prev) {
+          prev.count += (Number(row.count) || 0);
+          prev.matched = prev.matched || !!row.matched;
+        } else {
+          seen.set(key, { name: key, count: Number(row.count) || 0, matched: !!row.matched });
+        }
       }
-      libCatalog = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 55).map(([name, count]) => ({ name, count }));
+      libCatalog = [...seen.values()].slice(0, 100);
     }
+  }
+  if (!libCatalog.length) {
+    libCatalog = buildLibraryCatalog(state.items, 100, preTokens);
   }
   let r;
   try {
-    r = await sb.invoke('agent:chat', { messages: buildExpandMessages(q, ucsHints, libCatalog), temperature: 0.2, maxTokens: 1600 });
+    r = await sb.invoke('agent:chat', { messages: buildExpandMessages(q, ucsHints, libCatalog), role: 'expand', temperature: 0.2, maxTokens: 1800 });
   } catch (err) {
     if (!silent) aiStatus('AI 请求异常，已退回本地检索：' + (err?.message || err), 'err');
     return { _error: String(err?.message || err) };
@@ -14241,6 +14554,7 @@ async function aiExpandQuery(queryOverride, { silent = false } = {}) {
     if (!silent) aiStatus('AI 接口返回错误，已退回本地检索：' + (r?.error || '未知错误'), 'err');
     return { _error: String(r?.error || 'agent-error') };
   }
+  recordAiUsage(r, 'expand');
   const parsed = parseExpandReply(r.text);
   if (parsed.error) {
     if (!silent) aiStatus('AI 拆词解析失败，已退回本地检索：' + parsed.error, 'err');
@@ -14267,7 +14581,7 @@ async function aiClassifyItemsUcs(items) {
   if (useAgent && candSet.size > 0) {
     try {
       const msgs = buildUcsClassifyMessages(list, [...candSet.values()]);
-      const r = await sb.invoke('agent:chat', { messages: msgs, temperature: 0.1, maxTokens: 1400 });
+      const r = await sb.invoke('agent:chat', { messages: msgs, role: 'rank', temperature: 0.1, maxTokens: 1400 });
       if (r && r.ok) {
         const picked = parseUcsClassifyReply(r.text);
         for (const p of picked) {
@@ -14308,15 +14622,16 @@ function matchWordInHay(hay, w) {
   return false;
 }
 
-function aiRecallByHints(pool, expand, maxLimit = 140) {
-  const norm = (arr) => (Array.isArray(arr) ? arr : [])
+function aiRecallByHints(pool, expand, maxLimit = 220) {
+  const norm = (arr) => [...new Set((Array.isArray(arr) ? arr : [])
     .map((w) => String(w || '').trim().toLowerCase())
-    .filter((w) => w.length >= 2 || CJK_CORE_1.test(w));
-  const kws = norm([...(expand?.keywords || []), ...(expand?.terms || []).slice(0, 16)]);
+    .filter((w) => w.length >= 2 || CJK_CORE_1.test(w)))];
+  const kws = norm([...(expand?.keywords || []), ...(expand?.terms || []).slice(0, 24)]);
   const wheres = norm(expand?.where);
   const avoid = norm(expand?.avoid);
   const targetLibs = Array.isArray(expand?.targetLibs) ? expand.targetLibs : [];
-  if (!kws.length && !wheres.length && !targetLibs.length) return [];
+  const ucsSet = new Set((Array.isArray(expand?.ucsCatIds) ? expand.ucsCatIds : []).map((u) => String(u || '').toUpperCase()).filter(Boolean));
+  if (!kws.length && !wheres.length && !targetLibs.length && !ucsSet.size) return [];
   const out = [];
   for (const it of pool) {
     if (!it || it.missing) continue;
@@ -14325,24 +14640,30 @@ function aiRecallByHints(pool, expand, maxLimit = 140) {
     const inTarget = targetLibs.length ? itemMatchesTargetLibs(it, targetLibs) : false;
     const kwHit = kws.filter((w) => matchWordInHay(hay, w));
     const whHit = wheres.filter((w) => matchWordInHay(hay, w));
-    if (!kwHit.length && !whHit.length && !inTarget) continue;
+    const itemUcs = String(it.ucsCatId || it.ucs?.catId || '').toUpperCase();
+    const ucsHit = !!(itemUcs && ucsSet.size && (ucsSet.has(itemUcs) || [...ucsSet].some((u) => itemUcs.startsWith(u))));
+    if (!kwHit.length && !whHit.length && !inTarget && !ucsHit) continue;
     let score = 0;
     const why = [];
     if (kwHit.length) {
-      score = Math.min(0.95, 0.56 + 0.12 * Math.min(3, kwHit.length));
+      score = Math.min(0.94, 0.50 + 0.11 * Math.min(4, kwHit.length));
       why.push('命中 ' + kwHit.slice(0, 3).join('/'));
     }
     if (whHit.length) {
-      score = Math.max(score, Math.min(0.82, 0.34 + 0.10 * Math.min(3, whHit.length)));
+      score = Math.max(score, Math.min(0.80, 0.34 + 0.09 * Math.min(3, whHit.length)));
       if (!kwHit.length) why.push('范围 ' + whHit.slice(0, 2).join('/'));
     }
+    if (ucsHit) {
+      score = Math.min(0.98, Math.max(score + 0.12, 0.54));
+      why.push('UCS:' + itemUcs);
+    }
     if (inTarget) {
-      score = kwHit.length || whHit.length ? Math.min(0.99, score + 0.16) : 0.32;
+      score = kwHit.length || whHit.length || ucsHit ? Math.min(0.99, score + 0.15) : 0.34;
       why.unshift('AI选库命中');
     }
-    out.push({ item: it, score, inTarget, why: why.join(' · ') });
+    out.push({ item: it, score, inTarget, ucsHit, why: why.join(' · ') });
   }
-  out.sort((a, b) => b.score - a.score || (b.inTarget - a.inTarget) || String(a.item.name).localeCompare(String(b.item.name)));
+  out.sort((a, b) => b.score - a.score || (b.inTarget - a.inTarget) || (b.ucsHit - a.ucsHit) || String(a.item.name).localeCompare(String(b.item.name)));
   return out.slice(0, maxLimit).map((h) => ({
     item: h.item,
     score: h.score,
@@ -14355,7 +14676,7 @@ function aiRecallByHints(pool, expand, maxLimit = 140) {
  * 第三步（可选）：全库扫描。把整库的「名字 + 分类」分段发给模型逐段点名，
  * 这样即使本地一个词都没命中，也能靠模型自己把素材找出来。
  */
-async function aiDeepScan(query, onProgress, chunkSize = AI_SCAN_CHUNK, pool = state.items) {
+async function aiDeepScan(query, onProgress, chunkSize = AI_SCAN_CHUNK, pool = state.items, extraOpts = {}) {
   const total = Math.min(pool.length, AI_SCAN_MAX);
   const step = Math.max(20, Math.floor(chunkSize));
   const jobs = [];
@@ -14372,10 +14693,10 @@ async function aiDeepScan(query, onProgress, chunkSize = AI_SCAN_CHUNK, pool = s
       const slot = next++;
       if (slot >= jobs.length) return;
       const job = jobs[slot];
-      const payload = buildScanMessages(query, pool, job);
+      const payload = buildScanMessages(query, pool, { ...job, vision: extraOpts.vision || null });
       let r = null;
       try {
-        r = await sb.invoke('agent:chat', { messages: payload.messages, temperature: 0.2, maxTokens: 1800 });
+        r = await sb.invoke('agent:chat', { messages: payload.messages, role: 'rank', temperature: 0.2, maxTokens: 2000 });
       } catch {
         r = null;
       }
@@ -14383,6 +14704,7 @@ async function aiDeepScan(query, onProgress, chunkSize = AI_SCAN_CHUNK, pool = s
       if (!r || !r.ok) {
         failed++;
       } else {
+        recordAiUsage(r, 'scan');
         const parsed = parseScanReply(r.text);
         for (const p of parsed.picks) {
           const it = pool[payload.start + p.i];
@@ -14544,6 +14866,7 @@ async function runAiSearch() {
   const deepEl = $('aiDeep');
   const deep = !!(deepEl && deepEl.checked);
   state.ai.busy = true;
+  beginAiSearchUsage();
   const btn = $('aiRun');
   if (btn) btn.disabled = true;
 
@@ -14599,15 +14922,29 @@ async function runAiSearch() {
       return;
     }
     state.ai.query = q;
+    // 3.6.0 多 AI 协作看图接力：把视觉模型解析出的画面与声音清单完整传递给下游检索与精排模型，
+    // 绝不让纯文本精排模型只收到「这个图片里可能出现的所有声音」而误报「图片未提供」！
+    const visionBrief = look ? { scene: look.scene || '', sounds: look.sounds || [], note: look.note || '' } : null;
+    const effectiveQ = look
+      ? [look.scene, ...(look.sounds || []), q].filter(Boolean).join(' ')
+      : q;
 
     // 1) 有接口就先让模型结合官方 UCS v8.2.1 拆需求 + 声学画像；离线也用本地 UCS 双语同义词扩召回
     const expand = look
-      ? { terms: look.terms, avoid: look.avoid, ucsCatIds: [], targetLibs: [], acoustic: null, note: look.note }
+      ? {
+          terms: look.terms || [],
+          keywords: (look.sounds || []).slice(0, 12),
+          avoid: look.avoid || [],
+          ucsCatIds: [],
+          targetLibs: [],
+          acoustic: null,
+          note: look.note || ''
+        }
       : (useAgent ? await aiExpandQuery() : null);
     const expandOk = !!(expand && !expand._error);
     const matchedUcsIds = (expandOk && Array.isArray(expand.ucsCatIds) && expand.ucsCatIds.length)
       ? expand.ucsCatIds
-      : searchUcs(q, 4).map((u) => u.id);
+      : searchUcs(effectiveQ, 5).map((u) => u.id);
     const ucsExtra = expandTermsFromCatIds(matchedUcsIds, 26);
     if (expandOk) {
       expand.ucsCatIds = matchedUcsIds;
@@ -14619,7 +14956,7 @@ async function runAiSearch() {
     const extraAvoid = expandOk ? expand.avoid : [];
 
     // 2) 先按需求取向与组合式硬技术条件筛一遍（2.2.0：支持 UI 筛选条联动 + 自然语言技术参数解析）
-    const intent = classifyQuery(q);
+    const intent = classifyQuery(effectiveQ);
     const useHardChk = $('aiUseHardFilters');
     const uiHardActive = (!useHardChk || useHardChk.checked) && countActiveAdvFilters(state.advFilter) > 0;
     const parsedHard = extractTechConstraintsFromText(q);
@@ -14631,18 +14968,26 @@ async function runAiSearch() {
     let megaTotalCount = 0;
     if (state.megaMode) {
       aiStatus('正在从 SQLite 索引高速召回候选…', 'busy');
-      const offPlanPre = q ? parseOfflineQuery(q, { smart: true }) : null;
+      const offPlanPre = effectiveQ ? parseOfflineQuery(effectiveQ, { smart: true }) : null;
       const offAlts = [];
-      for (const g of (offPlanPre?.groups || [])) for (const a of (g.alts || [])) offAlts.push(a);
+      const coreGroups = [];
+      for (const g of (offPlanPre?.groups || [])) {
+        const alts = Array.isArray(g.alts) ? g.alts.filter(Boolean) : [];
+        if (alts.length) {
+          coreGroups.push(alts.slice(0, 14));
+          for (const a of alts) offAlts.push(a);
+        }
+      }
       const fetched = await fetchMegaAiCandidates({
-        query: q,
+        query: effectiveQ,
         terms: [...new Set([...(extraTerms || []), ...offAlts])],
         keywords: expandOk ? (expand.keywords || []) : [],
+        coreGroups,
         ucsCatIds: matchedUcsIds,
         targetLibs: expandOk ? (expand.targetLibs || []) : [],
         avoid: [...new Set([...(extraAvoid || []), ...(offPlanPre?.excludes || [])])],
         advFilter: hardBits.length ? mergedHard : null,
-        limit: 480
+        limit: 640
       });
       baseItems = fetched.items;
       megaTotalCount = fetched.total;
@@ -14674,7 +15019,7 @@ async function runAiSearch() {
     aiStatus(expand ? `用 Agent 给的 ${extraTerms.length} 个词筛全库…` : '正在本地检索…', 'busy');
     await new Promise((r) => setTimeout(r, 0));
 
-    const res = searchLibrary(pool, q, {
+    const res = searchLibrary(pool, effectiveQ, {
       limit: AI_TERM_LIMIT,
       extraTerms,
       extraAvoid,
@@ -14682,8 +15027,8 @@ async function runAiSearch() {
     });
 
     // 3.2.0 与主搜索栏彻底统一离线多语语义规则（中文→英文扩词 / -排除词 / "精确短语"）
-    if (q) {
-      const offPlan = parseOfflineQuery(q, { smart: true });
+    if (effectiveQ) {
+      const offPlan = parseOfflineQuery(effectiveQ, { smart: true });
       if (offPlan && ((offPlan.groups && offPlan.groups.length) || (offPlan.excludes && offPlan.excludes.length))) {
         const byP = new Map(res.results.map((r) => [r.item.path, r]));
         let mergedChanged = false;
@@ -14747,13 +15092,13 @@ async function runAiSearch() {
       aiStatus(state.ai.offline ? `纯本地离线未命中（共 ${res.total} 条素材），可尝试换词或切回「云端 AI 检索」` : `本地初筛暂未命中（共 ${res.total} 条素材）`, '');
     }
 
-    // 3.5) 2.1.9 AI 智能选库 + 关键词多路召回（含目标目录优先加权）
+    // 3.5) 2.1.9 / 3.6.0 AI 智能选库 + 关键词多路召回（含目标目录优先加权）
     if (useAgent && expand && !expand._error && (expand.where?.length || expand.keywords?.length || expand.targetLibs?.length)) {
-      const recalled = aiRecallByHints(pool, expand, 140);
+      const recalled = aiRecallByHints(pool, expand, 220);
       if (recalled.length) {
         const seen = new Set(recalled.map((r) => r.item.path));
         const keep = res.results.filter((r) => !seen.has(r.item.path));
-        state.ai.results = recalled.concat(keep).slice(0, 140);
+        state.ai.results = recalled.concat(keep).slice(0, 220);
         const libStr = expand.targetLibs?.length ? `选库「${expand.targetLibs.slice(0, 2).join(' / ')}」` : '';
         const kk = (expand.keywords || []).slice(0, 3).join('/');
         aiStatus(`✦ AI ${[libStr, kk].filter(Boolean).join(' · ')} 召回 ${state.ai.results.length} 条候选，正在流式精选…`, 'busy');
@@ -14781,7 +15126,7 @@ async function runAiSearch() {
       if (samplePool.length) {
         const scopeName = tLibs.length ? `目标库（${tLibs.slice(0, 2).join('、')}）` : '代表库';
         aiStatus(`✦ AI 正在定向翻阅${scopeName}的 ${samplePool.length} 条素材…`, 'busy');
-        const tScan = await aiDeepScan(q, null, 80, samplePool);
+        const tScan = await aiDeepScan(effectiveQ, null, 80, samplePool, { vision: visionBrief });
         if (tScan.found.length) {
           const seen = new Set(tScan.found.map((r) => r.item.path));
           const merged = tScan.found.concat(state.ai.results.filter((r) => !seen.has(r.item.path))).slice(0, 80);
@@ -14809,9 +15154,9 @@ async function runAiSearch() {
         }
         deepPool = batches;
       }
-      const scan = await aiDeepScan(q, (done, total, bad) => {
+      const scan = await aiDeepScan(effectiveQ, (done, total, bad) => {
         aiStatus(`深度翻库 ${done}/${total} 条…${bad ? '（' + bad + ' 段失败）' : ''}`, 'busy');
-      }, AI_SCAN_CHUNK, deepPool);
+      }, AI_SCAN_CHUNK, deepPool, { vision: visionBrief });
       if (scan.found.length) {
         const seen = new Set(scan.found.map((r) => r.item.path));
         const merged = scan.found.slice(0, 60);
@@ -14903,26 +15248,30 @@ async function runAiSearch() {
       }
     }
 
-    // 4) 有接口就让模型在候选里流式终排（最多 40 行，短序号 NDJSON 逐条弹出，结束平滑排序；失败自动兜底本地初筛）
+    // 4) 有接口就让模型在候选里流式终排（动态上限 20/36/60/100，短序号 NDJSON 逐条弹出，失败自动兜底本地初筛）
+    const aiMaxPicks = getAiResultLimit();
     if (useAgent && state.ai.results.length) {
       const localRows = state.ai.results.slice();
-      const rows = candidateRows(localRows, 40, spectralMap);
-      const better = await aiRankRows(rows, '✦ 候选就绪，AI 正在实时筛选高匹配音频（出一条显一条）…', {
+      const candCap = Math.min(120, Math.max(60, aiMaxPicks * 2));
+      const rows = candidateRows(localRows, candCap, spectralMap);
+      const better = await aiRankRows(rows, `✦ 候选就绪，AI 正在实时筛选高匹配音频（上限 ${aiMaxPicks} 条，出一条显一条）…`, {
         ucsCatIds: matchedUcsIds,
         localRows,
+        maxPicks: aiMaxPicks,
+        vision: visionBrief,
         onPick: (liveList) => {
           state.ai.results = liveList;
           renderAiResults();
         }
       });
       if (better) {
-        let merged = better.picked;
+        let merged = better.picked.slice(0, aiMaxPicks);
         let extra = 0;
         if (state.ai.keepLocal) {
-          const seen = new Set(better.picked.map((r) => r.item.path));
-          const rest = localRows.filter((r) => !seen.has(r.item.path)).slice(0, Math.max(0, 40 - better.picked.length));
+          const seen = new Set(merged.map((r) => r.item.path));
+          const rest = localRows.filter((r) => !seen.has(r.item.path)).slice(0, Math.max(0, aiMaxPicks - merged.length));
           extra = rest.length;
-          merged = better.picked.concat(rest.map((r) => ({ ...r, local: true })));
+          merged = merged.concat(rest.map((r) => ({ ...r, local: true })));
         }
         state.ai.results = merged;
         renderAiResults();
@@ -14932,7 +15281,7 @@ async function runAiSearch() {
         aiStatus(`Agent 流式精选出 ${better.picked.length} 条${tail}${ucsNote}${note}`, 'ok');
       } else {
         // AI 未返回有效命中或接口异常时，兜底展示本地初筛
-        state.ai.results = localRows;
+        state.ai.results = localRows.slice(0, aiMaxPicks);
         renderAiResults();
       }
     } else if (!res.results.length && state.ai.agentOk && !deep) {
@@ -14944,6 +15293,10 @@ async function runAiSearch() {
   } finally {
     state.ai.busy = false;
     if (btn) btn.disabled = false;
+    renderAiTelemetry();
+    if (state.agentCli && state.agentCli.mode === 'api' && state.aiUsage.balance && state.aiUsage.balance.supportsBalance) {
+      void refreshAiBalance({ silent: true });
+    }
     // 每次检索完自动记一条历史（不用点保存）；空结果不记，免得列表里全是空壳
     try {
       recordAiHistory();
@@ -15216,7 +15569,10 @@ function syncFxUI() {
   const cDotSpace = $('fxChainDotSpace');
   const cDotColor = $('fxChainDotColor');
   const cDotVst = $('fxChainDotVst');
-  const eqActive = !!(p.compOn || p.widthOn || p.hp > 25 || p.lp < 17500 || Math.abs(p.lowMidGain || 0) >= 0.5 || Math.abs(p.bellGain || 0) >= 0.5 || Math.abs(p.highMidGain || 0) >= 0.5);
+  const dynEqActive = effectiveEqBands(p).some((b) =>
+    b.enabled && (b.type === 'highpass' || b.type === 'lowpass' || b.type === 'notch' || b.type === 'bandpass' || Math.abs(Number(b.gain) || 0) >= 0.3)
+  );
+  const eqActive = !!(p.compOn || p.widthOn || dynEqActive);
   const spActive = !!(p.revOn || p.delayOn);
   const colActive = !!(p.driveOn || p.modOn || p.ringOn || p.crushOn);
   const curIt = state.currentPath ? state.byPath.get(state.currentPath) : null;
@@ -15249,8 +15605,48 @@ function syncFxMini() {
   set(dom.fxMiniRev, $('fxMiniRevVal'), Math.round(p.revMix * 100), (v) => Math.round(v) + '%');
 }
 
+const LEGACY_EQ_KEYS = ['hp', 'lp', 'lowMidFreq', 'lowMidGain', 'lowMidQ', 'bellFreq', 'bellGain', 'bellQ', 'highMidFreq', 'highMidGain', 'highMidQ'];
+
+/** 3.6.0 合并效果器补丁：无缝桥接动态 Pro-Q 3 eqBands 与 XY Control / 迷你旋钮 / 内置预设的旧字段 */
+function mergeFxPatch(cur, patch = {}) {
+  const p = patch && typeof patch === 'object' ? patch : {};
+  const merged = { ...cur, ...p };
+  if (Object.prototype.hasOwnProperty.call(p, 'eqBands')) {
+    const out = clampFx(merged);
+    // 同步低切/高切读数给底部迷你栏
+    if (Array.isArray(out.eqBands)) {
+      const hpB = out.eqBands.find((b) => b.enabled && b.type === 'highpass');
+      const lpB = out.eqBands.find((b) => b.enabled && b.type === 'lowpass');
+      out.hp = hpB ? hpB.freq : 20;
+      out.lp = lpB ? lpB.freq : 18000;
+    }
+    return out;
+  }
+  const touchesLegacyEq = LEGACY_EQ_KEYS.some((k) => Object.prototype.hasOwnProperty.call(p, k));
+  if (touchesLegacyEq && Array.isArray(cur.eqBands)) {
+    const bands = cur.eqBands.map((b) => ({ ...b }));
+    const upsertLegacy = (id, type, freq, gain, q, color, active) => {
+      const idx = bands.findIndex((b) => b.id === id || b.type === type);
+      if (!active) {
+        if (idx >= 0 && bands[idx].id === id) bands.splice(idx, 1);
+        return;
+      }
+      const next = normalizeEqBand({ id, type, freq, gain, q, enabled: true, color }, idx >= 0 ? idx : bands.length);
+      if (idx >= 0) bands[idx] = { ...bands[idx], ...next, id: bands[idx].id };
+      else if (bands.length < 12) bands.push(next);
+    };
+    if ('hp' in p) upsertLegacy('leg-hp', 'highpass', merged.hp, 0, 0.71, '#38bdf8', Number(merged.hp) > 20.5);
+    if ('lp' in p) upsertLegacy('leg-lp', 'lowpass', merged.lp, 0, 0.71, '#a78bfa', Number(merged.lp) < 17950);
+    if ('bellFreq' in p || 'bellGain' in p || 'bellQ' in p) {
+      upsertLegacy('leg-mid', 'peaking', merged.bellFreq, merged.bellGain, merged.bellQ, '#fbbf24', Math.abs(Number(merged.bellGain) || 0) >= 0.05);
+    }
+    merged.eqBands = bands;
+  }
+  return clampFx(merged);
+}
+
 function fxApply(patch = {}, save = true) {
-  state.fx = clampFx({ ...state.fx, ...patch });
+  state.fx = mergeFxPatch(state.fx, patch);
   player.setFx(!!state.fx.enabled, state.fx);
   if (player.fx && player.fx.flushImpulse) player.fx.flushImpulse();
   // 1.9.4：抽屉里改参数 → 写回这条素材自己的 it.fx，并同步面板光点
@@ -15268,7 +15664,10 @@ function openImportMenu(anchor) {
   const r = el ? el.getBoundingClientRect() : { left: 24, bottom: 24 };
   showContextMenu(r.left, r.bottom + 4, null, [
     { label: '导入文件…', run: () => importViaDialog('files') },
-    { label: '导入文件夹…', run: () => importViaDialog('folder') }
+    { label: '导入文件夹…', run: () => importViaDialog('folder') },
+    { sep: true },
+    { label: '移动硬盘便携记录…', run: () => studioV36Tools && studioV36Tools.openCatalogModal() },
+    { label: '全库音频查重…', run: () => studioV36Tools && studioV36Tools.openLibraryDedupeModal() }
   ]);
 }
 
@@ -15636,50 +16035,947 @@ function closeSynthPanel() {
   setAiTab('search');
 }
 
-/** 两个板块顶部的模型条：显示当前用的是哪套配置，点一下就能换 */
+function isCliProfile(p) {
+  const prov = agentProviderOf(p);
+  return prov === 'codebuddy' || prov === 'claude' || prov === 'codex' || prov === 'gemini';
+}
+
+/** 两个板块顶部的模型条：同时支持「本机 CLI 模型」与「云端 API 配置」一键切换，互不删除 */
+// ---------------------------------------------------------------------------
+// 3.6.0 官方模型品牌 SVG 图标（见 brand-icons.js）+ 思考强度 + 积分/余额/消耗实时展示
+// ---------------------------------------------------------------------------
+
+const EFFORT_ITEMS = [
+  { id: 'auto', short: '默认', shortEn: 'Auto', name: '默认思考', desc: '跟随模型默认' },
+  { id: 'low', short: '低', shortEn: 'Low', name: '低强度', desc: '响应更快、更省积分' },
+  { id: 'medium', short: '中', shortEn: 'Med', name: '中等思考', desc: '速度与精度均衡' },
+  { id: 'high', short: '高', shortEn: 'High', name: '高强度', desc: '复杂描述深度分析' },
+  { id: 'max', short: '极致', shortEn: 'Max', name: '极致思考', desc: '最强推理（耗时长）' },
+  { id: 'off', short: '关', shortEn: 'Off', name: '关闭思考', desc: '兼容模型直出结果' }
+];
+
+function fmtTokShort(n) {
+  const v = Number(n) || 0;
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (v >= 1000) return (v / 1000).toFixed(1) + 'k';
+  return String(Math.round(v));
+}
+
+function fmtCreditsNum(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '0';
+  if (v === 0) return '0';
+  if (v < 0.01) return v.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  return v.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function beginAiSearchUsage() {
+  state.aiUsage.lastCredits = 0;
+  state.aiUsage.lastHasCredits = false;
+  state.aiUsage.lastTokens = 0;
+  state.aiUsage.lastStages = [];
+  renderAiTelemetry();
+}
+
+function recordAiUsage(res, stage = '') {
+  if (!res || typeof res !== 'object') return;
+  const u = res.usage || null;
+  const tok = u
+    ? (Number(u.total_tokens) || ((Number(u.prompt_tokens || u.inputTokens) || 0) + (Number(u.completion_tokens || u.outputTokens) || 0)))
+    : 0;
+  const hasCred = !!(res.hasCredits || (res.provider === 'codebuddy' && Number.isFinite(Number(res.credits))));
+  const cred = hasCred ? Math.max(0, Number(res.credits) || 0) : 0;
+  if (tok > 0) {
+    state.aiUsage.lastTokens += tok;
+    state.aiUsage.totalTokens += tok;
+  }
+  if (hasCred) {
+    state.aiUsage.lastHasCredits = true;
+    state.aiUsage.totalHasCredits = true;
+    state.aiUsage.lastCredits = (Number(state.aiUsage.lastCredits) || 0) + cred;
+    state.aiUsage.totalCredits += cred;
+  }
+  if (stage || res.model) {
+    state.aiUsage.lastStages.push({
+      stage: stage || 'chat',
+      model: res.model || '',
+      credits: hasCred ? cred : null,
+      tokens: tok
+    });
+  }
+  renderAiTelemetry();
+}
+
+async function refreshAiBalance({ silent = false } = {}) {
+  const cli = state.agentCli || { mode: 'api' };
+  if (cli.mode === 'cli') {
+    state.aiUsage.balance = { ok: true, kind: cli.cliId === 'codebuddy' ? 'codebuddy' : 'cli', supportsBalance: false };
+    renderAiTelemetry();
+    return state.aiUsage.balance;
+  }
+  if (state.aiUsage.balanceFetching) return state.aiUsage.balance;
+  state.aiUsage.balanceFetching = true;
+  const btn = $('aiBalanceRefresh');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await sb.invoke('agent:balance', { mode: 'api' });
+    state.aiUsage.balance = r || null;
+    renderAiTelemetry();
+    if (!silent && r && r.supportsBalance) {
+      toast(r.ok && r.formatted ? `当前 API 余额：${r.formatted}` : ('余额刷新失败：' + (r.error || '未知错误')));
+    }
+    return r;
+  } catch {
+    return null;
+  } finally {
+    state.aiUsage.balanceFetching = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+function getActiveCbModelMeta() {
+  const cli = state.agentCli || {};
+  if (cli.mode !== 'cli' || cli.cliId !== 'codebuddy') return null;
+  const list = Array.isArray(state.codebuddyModels) ? state.codebuddyModels : [];
+  return list.find((m) => m && m.id === cli.cliModel) || null;
+}
+
+function renderAiTelemetry() {
+  const bar = $('aiTelemetryBar');
+  const txt = $('aiCostText');
+  const refBtn = $('aiBalanceRefresh');
+  if (!bar || !txt) return;
+  if (state.ai.offline) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const cli = state.agentCli || { mode: 'api' };
+  const u = state.aiUsage;
+
+  if (cli.mode === 'cli' && cli.cliId === 'codebuddy') {
+    if (refBtn) refBtn.classList.add('hidden');
+    const meta = getActiveCbModelMeta();
+    const mult = String(meta?.credits || '').replace(/\s*credits?/i, '').trim();
+    const isFree = /x0\.00/i.test(mult) || /free/i.test(String(cli.cliModel || ''));
+    const multHtml = isFree
+      ? `<span class="ai-cost-free">◇ ${escapeHtml(tr('限时免费'))}</span>`
+      : (mult ? `<span>◇ ${escapeHtml(tr('倍率'))} <b>${escapeHtml(mult)}</b></span>` : `<span>◇ ${escapeHtml(tr('CodeBuddy 积分'))}</span>`);
+
+    if (u.totalHasCredits || u.totalTokens > 0) {
+      const unitCred = escapeHtml(tr('积分'));
+      const curStr = u.lastHasCredits
+        ? (u.lastCredits === 0 ? `<span class="ai-cost-free">${escapeHtml(tr('免费'))}</span>` : `<b>${fmtCreditsNum(u.lastCredits)}</b> ${unitCred}`)
+        : (u.lastTokens > 0 ? `<b>${fmtTokShort(u.lastTokens)}</b> tok` : '—');
+      const totStr = u.totalHasCredits
+        ? `${escapeHtml(tr('累计'))} <b>${fmtCreditsNum(u.totalCredits)}</b> ${unitCred}` + (u.totalTokens > 0 ? ` (${fmtTokShort(u.totalTokens)} tok)` : '')
+        : `${escapeHtml(tr('累计'))} <b>${fmtTokShort(u.totalTokens)}</b> tok`;
+      txt.innerHTML = `${multHtml} · ${escapeHtml(tr('本次'))} ${curStr} · ${totStr}`;
+    } else {
+      txt.innerHTML = `${multHtml} · ${escapeHtml(tr('检索后实时显示本次与累计积分消耗'))}`;
+    }
+    const stageTip = u.lastStages.length
+      ? `\n${tr('本次各阶段')}：` + u.lastStages.map((s) => `${s.stage}(${s.model || '?'}): ${s.credits !== null ? fmtCreditsNum(s.credits) + ' ' + tr('积分') : ''}${s.tokens ? ' ' + fmtTokShort(s.tokens) + 'tok' : ''}`).join(' → ')
+      : '';
+    bar.title = tr('CodeBuddy CLI 实时返回单次/会话积分账本与 Token 消耗（WorkBuddy 账号总剩余积分请在 WorkBuddy 客户端查看）。') + stageTip;
+    return;
+  }
+
+  if (cli.mode === 'cli') {
+    if (refBtn) refBtn.classList.add('hidden');
+    const cliLbl = escapeHtml(CLI_LABELS[cli.cliId] || cli.cliId);
+    txt.innerHTML = u.totalTokens > 0
+      ? `${escapeHtml(tr('本机'))} ${cliLbl} · ${escapeHtml(tr('本次'))} <b>${fmtTokShort(u.lastTokens)}</b> tok · ${escapeHtml(tr('累计'))} <b>${fmtTokShort(u.totalTokens)}</b> tok`
+      : `${escapeHtml(tr('本机'))} ${cliLbl} · ${escapeHtml(tr('免密钥直连'))}`;
+    bar.title = tr('本机无头 CLI 调用统计');
+    return;
+  }
+
+  const bal = u.balance;
+  const showBalRefresh = !!(bal && bal.supportsBalance);
+  if (refBtn) refBtn.classList.toggle('hidden', !showBalRefresh);
+  const parts = [];
+  if (bal && bal.supportsBalance) {
+    if (bal.ok && bal.formatted) parts.push(`${escapeHtml(tr('余额'))} <span class="ai-cost-bal">${escapeHtml(bal.formatted)}</span>`);
+    else parts.push(`${escapeHtml(tr('余额'))} <b>${escapeHtml(tr('暂不可用'))}</b>`);
+  }
+  if (u.totalTokens > 0) {
+    parts.push(`${escapeHtml(tr('本次'))} <b>${fmtTokShort(u.lastTokens)}</b> tok`);
+    parts.push(`${escapeHtml(tr('累计'))} <b>${fmtTokShort(u.totalTokens)}</b> tok`);
+  } else if (!parts.length) {
+    parts.push(escapeHtml(tr('云端 API 就绪 · 检索后实时显示 Token 消耗')));
+  }
+  txt.innerHTML = parts.join(' · ');
+  bar.title = bal && bal.supportsBalance
+    ? tr('已支持实时查询余额（DeepSeek / OpenRouter / Moonshot / SiliconFlow），点击右侧 ↻ 可手动刷新')
+    : tr('当前服务商未开放通用余额查询接口，仅实时统计本次与累计 Token 消耗');
+}
+
+function closeAiPopMenus(includeRoles = false) {
+  const m1 = $('aiModelMenu');
+  const m2 = $('aiEffortMenu');
+  if (m1) m1.classList.add('hidden');
+  if (m2) m2.classList.add('hidden');
+  const t1 = $('aiModelTrigger');
+  const t2 = $('aiEffortBtn');
+  if (t1) t1.classList.remove('open');
+  if (t2) t2.classList.remove('open');
+  if (includeRoles) {
+    const dr = $('aiRolesDrawer');
+    const pl = $('aiRolesPill');
+    if (dr) dr.classList.add('hidden');
+    if (pl) pl.classList.remove('open');
+  }
+}
+
+/** 3.6.0 通用顶层视口边界钳制定位：确保菜单永远挂载在 document.body 下且绝不超出软件四边 */
+function positionFixedPop(menu, anchor, opts = {}) {
+  if (!menu || !anchor) return;
+  if (menu.parentElement !== document.body) document.body.appendChild(menu);
+  const pad = 10;
+  const gap = 5;
+  const r = anchor.getBoundingClientRect();
+  const availBelow = Math.max(0, window.innerHeight - r.bottom - gap - pad);
+  const availAbove = Math.max(0, r.top - gap - pad);
+  const wantMaxH = Math.min(opts.maxHeight || 360, window.innerHeight - pad * 2);
+
+  if (opts.minWidth) menu.style.minWidth = Math.round(Math.min(opts.minWidth, window.innerWidth - pad * 2)) + 'px';
+  else menu.style.minWidth = '';
+
+  menu.style.maxHeight = Math.round(wantMaxH) + 'px';
+  menu.style.visibility = 'hidden';
+  menu.classList.remove('hidden');
+
+  const naturalH = menu.scrollHeight || menu.offsetHeight || 220;
+  let placeAbove = false;
+  let maxH = wantMaxH;
+  if (naturalH <= availBelow || availBelow >= wantMaxH) {
+    placeAbove = false;
+    maxH = Math.min(wantMaxH, Math.max(120, availBelow));
+  } else if (availAbove > availBelow) {
+    placeAbove = true;
+    maxH = Math.min(wantMaxH, Math.max(120, availAbove));
+  } else {
+    placeAbove = false;
+    maxH = Math.min(wantMaxH, Math.max(120, availBelow));
+  }
+  menu.style.maxHeight = Math.round(maxH) + 'px';
+
+  const mw = menu.offsetWidth || 268;
+  const mh = menu.offsetHeight || Math.min(naturalH, maxH);
+  let left = opts.alignRight ? (r.right - mw) : r.left;
+  if (left + mw > window.innerWidth - pad) left = window.innerWidth - mw - pad;
+  if (left < pad) left = pad;
+
+  let top = placeAbove ? (r.top - mh - gap) : (r.bottom + gap);
+  if (top + mh > window.innerHeight - pad) top = window.innerHeight - mh - pad;
+  if (top < pad) top = pad;
+
+  menu.style.left = Math.round(left) + 'px';
+  menu.style.top = Math.round(top) + 'px';
+  menu.style.visibility = '';
+}
+
+// ---------------------------------------------------------------------------
+// 3.6.0 窗口内边界钳制自定义下拉（彻底杜绝 Windows 原生 <select> 冲出软件边框）
+// ---------------------------------------------------------------------------
+const boundedSelectMap = new Map();
+let activeSbSelect = null;
+
+function resolveModelOptionMeta(sel, val, label) {
+  const isModelSel = sel && sel.dataset && sel.dataset.sbModelIcons === '1';
+  if (!isModelSel) return { iconHtml: '', badge: '', badgeCls: '', display: label };
+  const raw = String(val || '');
+  if (!raw) {
+    return { iconHtml: '', badge: '', badgeCls: '', display: label };
+  }
+  let modelId = raw;
+  let providerHint = '';
+  if (raw.startsWith('codebuddy:')) {
+    modelId = raw.slice('codebuddy:'.length);
+    providerHint = 'codebuddy';
+  } else if (raw.startsWith('cli:')) {
+    const rest = raw.slice(4);
+    const idx = rest.indexOf(':');
+    providerHint = idx >= 0 ? rest.slice(0, idx) : rest;
+    modelId = idx >= 0 ? rest.slice(idx + 1) : rest;
+  } else if (raw.startsWith('profile:')) {
+    const pid = raw.slice('profile:'.length);
+    const prof = ((state.agentProfiles && state.agentProfiles.profiles) || []).find((p) => p.id === pid);
+    modelId = prof ? (prof.model || prof.name || raw) : raw;
+    providerHint = prof ? (prof.baseUrl || '') : '';
+  } else if (sel.id === 'cliModelSelect') {
+    providerHint = (state.agentCli && state.agentCli.cliId) || 'codebuddy';
+  }
+  const cbMeta = (providerHint === 'codebuddy')
+    ? (state.codebuddyModels || []).find((m) => m && m.id === modelId)
+    : null;
+  let badge = '';
+  let badgeCls = '';
+  let display = label;
+  if (cbMeta) {
+    const mult = String(cbMeta.credits || '').replace(/\s*credits?/i, '').trim();
+    const isFree = /x0\.00/i.test(mult) || /free/i.test(modelId);
+    badge = isFree ? tr('限时免费') : mult;
+    badgeCls = isFree ? 'free' : (mult ? 'muted' : '');
+    display = (cbMeta.name && cbMeta.name !== cbMeta.id) ? cbMeta.name : cbMeta.id;
+  } else if (raw.startsWith('profile:')) {
+    badge = 'API';
+    badgeCls = 'muted';
+  }
+  return {
+    iconHtml: modelBrandSvg(modelId, providerHint),
+    badge,
+    badgeCls,
+    display
+  };
+}
+
+function closeSbSelectMenu() {
+  const menu = $('sbSelectMenu');
+  if (menu) menu.classList.add('hidden');
+  if (activeSbSelect) {
+    const rec = boundedSelectMap.get(activeSbSelect);
+    if (rec && rec.btn) rec.btn.classList.remove('open');
+    activeSbSelect = null;
+  }
+}
+
+function syncBoundedSelect(sel) {
+  if (typeof sel === 'string') sel = $(sel);
+  if (!sel) return;
+  const rec = boundedSelectMap.get(sel);
+  if (!rec) return;
+  const { btn, icoEl, txtEl, tagEl } = rec;
+  const isHidden = sel.classList.contains('hidden');
+  btn.classList.toggle('hidden', isHidden);
+  btn.disabled = !!sel.disabled;
+  if (sel.title) btn.title = sel.title;
+  const opt = sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+  const rawVal = opt ? opt.value : (sel.value || '');
+  const rawLabel = opt ? (opt.textContent || opt.label || rawVal) : '';
+  const skipI18n = sel.hasAttribute('data-i18n-skip');
+  const displayRaw = skipI18n ? rawLabel : tr(rawLabel);
+  const meta = resolveModelOptionMeta(sel, rawVal, displayRaw);
+  if (icoEl) {
+    if (meta.iconHtml) {
+      icoEl.innerHTML = meta.iconHtml;
+      icoEl.classList.remove('hidden');
+    } else {
+      icoEl.textContent = '';
+      icoEl.classList.add('hidden');
+    }
+  }
+  if (txtEl) txtEl.textContent = meta.display || tr('选择…');
+  if (tagEl) {
+    if (meta.badge) {
+      tagEl.textContent = meta.badge;
+      tagEl.className = 'ai-model-trigger-tag' + (meta.badgeCls === 'free' ? ' free' : '');
+    } else {
+      tagEl.textContent = '';
+      tagEl.className = 'ai-model-trigger-tag hidden';
+    }
+  }
+}
+
+function syncAllBoundedSelects() {
+  for (const sel of boundedSelectMap.keys()) syncBoundedSelect(sel);
+}
+
+function openSbSelectMenu(sel) {
+  const menu = $('sbSelectMenu');
+  const rec = boundedSelectMap.get(sel);
+  if (!menu || !rec || sel.disabled) return;
+  const wasSame = activeSbSelect === sel && !menu.classList.contains('hidden');
+  closeSbSelectMenu();
+  if (wasSame) return;
+
+  const isInsideRoles = !!(sel.closest && sel.closest('#aiRolesDrawer'));
+  closeAiPopMenus(!isInsideRoles);
+
+  activeSbSelect = sel;
+  rec.btn.classList.add('open');
+
+  const skipI18n = sel.hasAttribute('data-i18n-skip');
+  const curVal = sel.value;
+  const totalOpts = sel.options ? sel.options.length : 0;
+
+  menu.textContent = '';
+  let filterInp = null;
+  if (totalOpts >= 12) {
+    const sw = document.createElement('div');
+    sw.className = 'sb-sel-search-wrap';
+    filterInp = document.createElement('input');
+    filterInp.type = 'text';
+    filterInp.className = 'sb-sel-search';
+    filterInp.placeholder = tr('搜索过滤…');
+    filterInp.spellcheck = false;
+    filterInp.autocomplete = 'off';
+    sw.appendChild(filterInp);
+    menu.appendChild(sw);
+  }
+
+  const listWrap = document.createElement('div');
+  listWrap.className = 'sb-sel-list';
+  menu.appendChild(listWrap);
+
+  const renderOptions = (q = '') => {
+    const needle = String(q || '').trim().toLowerCase();
+    listWrap.textContent = '';
+    let rendered = 0;
+
+    const appendOpt = (opt) => {
+      if (!opt || opt.hidden) return false;
+      const val = opt.value;
+      const rawTxt = opt.textContent || opt.label || val;
+      const labelTxt = skipI18n ? rawTxt : tr(rawTxt);
+      const meta = resolveModelOptionMeta(sel, val, labelTxt);
+      if (needle && !meta.display.toLowerCase().includes(needle) && !String(val).toLowerCase().includes(needle) && !rawTxt.toLowerCase().includes(needle)) {
+        return false;
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ai-pop-item' + (val === curVal ? ' selected' : '');
+      btn.disabled = !!opt.disabled;
+      if (meta.iconHtml) {
+        const ico = document.createElement('span');
+        ico.className = 'ai-brand-ico';
+        ico.innerHTML = meta.iconHtml;
+        btn.appendChild(ico);
+      }
+      const nm = document.createElement('span');
+      nm.className = 'ai-pop-name';
+      nm.textContent = meta.display;
+      btn.appendChild(nm);
+      if (meta.badge) {
+        const b = document.createElement('span');
+        b.className = 'ai-pop-badge' + (meta.badgeCls ? ' ' + meta.badgeCls : '');
+        b.textContent = meta.badge;
+        btn.appendChild(b);
+      }
+      const chk = document.createElement('span');
+      chk.className = 'ai-pop-check';
+      chk.textContent = val === curVal ? '✓' : '';
+      btn.appendChild(chk);
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        closeSbSelectMenu();
+        if (sel.value !== val) {
+          sel.value = val;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        syncBoundedSelect(sel);
+      });
+      listWrap.appendChild(btn);
+      rendered++;
+      return true;
+    };
+
+    for (const child of sel.children) {
+      if (child.tagName === 'OPTGROUP') {
+        const grpLabel = skipI18n ? child.label : tr(child.label);
+        const matching = [];
+        for (const opt of child.children) {
+          if (opt.tagName !== 'OPTION' || opt.hidden) continue;
+          const val = opt.value;
+          const rawTxt = opt.textContent || opt.label || val;
+          const labelTxt = skipI18n ? rawTxt : tr(rawTxt);
+          const meta = resolveModelOptionMeta(sel, val, labelTxt);
+          if (!needle || meta.display.toLowerCase().includes(needle) || String(val).toLowerCase().includes(needle) || rawTxt.toLowerCase().includes(needle)) {
+            matching.push(opt);
+          }
+        }
+        if (matching.length) {
+          if (listWrap.children.length) {
+            const sep = document.createElement('div');
+            sep.className = 'ai-pop-sep';
+            listWrap.appendChild(sep);
+          }
+          if (grpLabel) {
+            const g = document.createElement('div');
+            g.className = 'ai-pop-group';
+            g.textContent = grpLabel;
+            listWrap.appendChild(g);
+          }
+          for (const opt of matching) appendOpt(opt);
+        }
+      } else if (child.tagName === 'OPTION') {
+        appendOpt(child);
+      }
+    }
+
+    if (!rendered) {
+      const empty = document.createElement('div');
+      empty.className = 'sb-sel-empty';
+      empty.textContent = tr('无匹配项');
+      listWrap.appendChild(empty);
+    }
+  };
+
+  renderOptions('');
+  if (filterInp) {
+    filterInp.addEventListener('input', () => renderOptions(filterInp.value));
+    filterInp.addEventListener('click', (e) => e.stopPropagation());
+    filterInp.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); closeSbSelectMenu(); }
+    });
+  }
+
+  const trigRect = rec.btn.getBoundingClientRect();
+  positionFixedPop(menu, rec.btn, {
+    minWidth: Math.max(210, Math.min(340, trigRect.width)),
+    maxHeight: 340
+  });
+
+  const selItem = listWrap.querySelector('.ai-pop-item.selected');
+  if (selItem && typeof selItem.scrollIntoView === 'function') {
+    selItem.scrollIntoView({ block: 'nearest' });
+  }
+  if (filterInp) setTimeout(() => filterInp.focus(), 10);
+}
+
+function enhanceBoundedSelect(id, opts = {}) {
+  const sel = typeof id === 'string' ? $(id) : id;
+  if (!sel || boundedSelectMap.has(sel)) return;
+  if (opts.modelIcons) sel.dataset.sbModelIcons = '1';
+  sel.classList.add('sb-sel-native');
+  sel.tabIndex = -1;
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'sb-sel-trigger' + (opts.compact ? ' compact' : '') + (opts.inline ? ' inline' : '');
+  btn.setAttribute('data-i18n-skip', '1');
+  btn.setAttribute('aria-haspopup', 'listbox');
+
+  const icoEl = document.createElement('span');
+  icoEl.className = 'ai-brand-ico' + (opts.compact ? ' sm' : '') + ' hidden';
+  const txtEl = document.createElement('span');
+  txtEl.className = 'sb-sel-trigger-text';
+  const tagEl = document.createElement('span');
+  tagEl.className = 'ai-model-trigger-tag hidden';
+  const caret = document.createElement('span');
+  caret.className = 'ai-caret';
+  caret.textContent = '▾';
+  btn.append(icoEl, txtEl, tagEl, caret);
+
+  sel.insertAdjacentElement('afterend', btn);
+  boundedSelectMap.set(sel, { btn, icoEl, txtEl, tagEl, opts });
+
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openSbSelectMenu(sel);
+  });
+  sel.addEventListener('change', () => syncBoundedSelect(sel));
+
+  const mo = new MutationObserver(() => syncBoundedSelect(sel));
+  mo.observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'class', 'title'] });
+  syncBoundedSelect(sel);
+}
+
+function initBoundedSelects() {
+  const modelIds = [
+    ['cliModelSelect', { modelIcons: true }],
+    ['agentRoleVision', { modelIcons: true }],
+    ['agentRoleExpand', { modelIcons: true }],
+    ['agentRoleRank', { modelIcons: true }],
+    ['aiPopRoleVision', { modelIcons: true, compact: true }],
+    ['aiPopRoleExpand', { modelIcons: true, compact: true }],
+    ['aiPopRoleRank', { modelIcons: true, compact: true }]
+  ];
+  for (const [id, opts] of modelIds) enhanceBoundedSelect(id, opts);
+
+  const regularIds = [
+    ['cliAgentSelect', {}],
+    ['agentProvider', {}],
+    ['agentProfile', {}],
+    ['genProvider', {}],
+    ['genProfile', {}],
+    ['selLang', {}],
+    ['selAudioOut', {}],
+    ['v36DedupeModeSel', { inline: true }],
+    ['megaModeSel', { inline: true }],
+    ['cacheMaxSel', { inline: true }],
+    ['aiLimitSelect', { inline: true }],
+    ['fxPreset', { inline: true }],
+    ['vstPlugin', { compact: true }],
+    ['vstName', { compact: true }],
+    ['sboxModel', { compact: true }],
+    ['genModelSelect', { compact: true }],
+    ['genKind', { compact: true }],
+    ['genCount', { compact: true }]
+  ];
+  for (const [id, opts] of regularIds) enhanceBoundedSelect(id, opts);
+}
+
+function openAiModelMenu() {
+  const menu = $('aiModelMenu');
+  const trig = $('aiModelTrigger');
+  if (!menu || !trig) return;
+  const wasOpen = !menu.classList.contains('hidden');
+  closeAiPopMenus();
+  if (wasOpen) return;
+
+  const apiList = ((state.agentProfiles && state.agentProfiles.profiles) || []).filter((p) => !isCliProfile(p));
+  const activeApi = (state.agentProfiles && state.agentProfiles.active) || '';
+  const cli = state.agentCli || { mode: 'api', cliId: 'codebuddy', cliModel: 'hy4flash-free' };
+  const installedClis = (Array.isArray(state.localAgents) ? state.localAgents : []).filter((a) => a.installed && a.id !== 'ollama');
+  const cbModels = state.codebuddyModels && state.codebuddyModels.length
+    ? state.codebuddyModels
+    : CLI_MODEL_PRESETS.codebuddy.map((id) => ({ id, name: id }));
+  const curVal = cli.mode === 'cli'
+    ? `cli:${cli.cliId || 'codebuddy'}:${cli.cliModel || 'hy4flash-free'}`
+    : (activeApi ? `api:${activeApi}` : '');
+
+  menu.textContent = '';
+  const addItem = (val, modelIdForIcon, displayName, badgeText, badgeCls, providerHint = '') => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ai-pop-item' + (val === curVal ? ' selected' : '');
+    btn.dataset.val = val;
+    const ico = document.createElement('span');
+    ico.className = 'ai-brand-ico';
+    ico.innerHTML = modelBrandSvg(modelIdForIcon, providerHint);
+    const nm = document.createElement('span');
+    nm.className = 'ai-pop-name';
+    nm.textContent = displayName;
+    btn.append(ico, nm);
+    if (badgeText) {
+      const b = document.createElement('span');
+      b.className = 'ai-pop-badge' + (badgeCls ? ' ' + badgeCls : '');
+      b.textContent = badgeText;
+      btn.appendChild(b);
+    }
+    const chk = document.createElement('span');
+    chk.className = 'ai-pop-check';
+    chk.textContent = val === curVal ? '✓' : '';
+    btn.appendChild(chk);
+    btn.addEventListener('click', () => {
+      closeAiPopMenus();
+      void switchAiProfile(val);
+    });
+    menu.appendChild(btn);
+  };
+
+  if (cli.mode === 'cli' || installedClis.length) {
+    const g = document.createElement('div');
+    g.className = 'ai-pop-group';
+    g.textContent = tr('⚡ 本机 Agent CLI（免密钥）');
+    menu.appendChild(g);
+    const curCliId = cli.cliId || 'codebuddy';
+    const curModels = curCliId === 'codebuddy'
+      ? cbModels
+      : (CLI_MODEL_PRESETS[curCliId] || []).map((m) => ({ id: m, name: m }));
+    for (const m of curModels) {
+      const val = `cli:${curCliId}:${m.id}`;
+      const mult = String(m.credits || '').replace(/\s*credits?/i, '').trim();
+      const isFree = /x0\.00/i.test(mult) || /free/i.test(m.id);
+      const badge = isFree ? tr('限时免费') : (mult || (curCliId !== 'codebuddy' ? (CLI_LABELS[curCliId] || curCliId) : ''));
+      const bCls = isFree ? 'free' : (mult ? 'muted' : '');
+      const lbl = m.name && m.name !== m.id && !/^\s*$/.test(m.name) ? m.name : m.id;
+      addItem(val, m.id, lbl, badge, bCls, curCliId);
+    }
+    for (const ag of installedClis) {
+      if (ag.id === curCliId) continue;
+      const dm = (cli.modelsByCli && cli.modelsByCli[ag.id]) || (CLI_MODEL_PRESETS[ag.id] && CLI_MODEL_PRESETS[ag.id][0]) || '';
+      if (!dm) continue;
+      addItem(`cli:${ag.id}:${dm}`, dm, `${ag.name} · ${dm}`, 'CLI', 'muted', ag.id);
+    }
+  }
+
+  if (apiList.length) {
+    if (menu.children.length) {
+      const sep = document.createElement('div');
+      sep.className = 'ai-pop-sep';
+      menu.appendChild(sep);
+    }
+    const g = document.createElement('div');
+    g.className = 'ai-pop-group';
+    g.textContent = tr('☁ 云端 API 接口');
+    menu.appendChild(g);
+    for (const p of apiList) {
+      const base = p.name || p.model || tr('未命名');
+      const lbl = p.model && !base.includes(p.model) ? `${base} · ${p.model}` : base;
+      const badge = agentProviderOf(p) === 'ollama' ? tr('本地') : (p.keyTail ? `…${p.keyTail}` : 'API');
+      addItem(`api:${p.id}`, p.model || p.name || '', lbl, badge, 'muted', p.baseUrl || '');
+    }
+  }
+
+  const sep2 = document.createElement('div');
+  sep2.className = 'ai-pop-sep';
+  menu.appendChild(sep2);
+  const foot = document.createElement('button');
+  foot.type = 'button';
+  foot.className = 'ai-pop-foot';
+  foot.textContent = '⚙ ' + tr('配置接口 / 密钥…');
+  foot.addEventListener('click', () => {
+    closeAiPopMenus(true);
+    setSettingsTab('ai');
+    openSettings();
+  });
+  menu.appendChild(foot);
+
+  trig.classList.add('open');
+  positionFixedPop(menu, trig, { maxHeight: 360 });
+}
+
+function openAiEffortMenu() {
+  const menu = $('aiEffortMenu');
+  const trig = $('aiEffortBtn');
+  if (!menu || !trig) return;
+  const wasOpen = !menu.classList.contains('hidden');
+  closeSbSelectMenu();
+  closeAiPopMenus(true);
+  if (wasOpen) return;
+
+  const curEff = (state.agentRoles && state.agentRoles.effort) || 'auto';
+  const cbMeta = getActiveCbModelMeta();
+  const supSet = cbMeta && Array.isArray(cbMeta.effortOptions) && cbMeta.effortOptions.length
+    ? new Set(cbMeta.effortOptions.map((o) => String(o.value || '').toLowerCase()))
+    : null;
+
+  menu.textContent = '';
+  const g = document.createElement('div');
+  g.className = 'ai-pop-group';
+  g.textContent = tr('思考强度（Reasoning Effort）');
+  menu.appendChild(g);
+
+  for (const item of EFFORT_ITEMS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ai-pop-item' + (item.id === curEff ? ' selected' : '');
+    const nm = document.createElement('span');
+    nm.className = 'ai-pop-name';
+    nm.textContent = tr(item.name);
+    const sub = document.createElement('span');
+    sub.className = 'ai-pop-sub';
+    if (supSet && item.id !== 'auto' && item.id !== 'off') {
+      sub.textContent = supSet.has(item.id) ? tr('原生') : tr('自动就近');
+    } else {
+      sub.textContent = tr(item.desc);
+    }
+    const chk = document.createElement('span');
+    chk.className = 'ai-pop-check';
+    chk.textContent = item.id === curEff ? '✓' : '';
+    btn.append(nm, sub, chk);
+    btn.addEventListener('click', () => {
+      closeAiPopMenus();
+      void setAgentEffort(item.id);
+    });
+    menu.appendChild(btn);
+  }
+  trig.classList.add('open');
+  positionFixedPop(menu, trig, { maxHeight: 300 });
+}
+
+async function setAgentEffort(eff) {
+  const clean = String(eff || 'auto').trim().toLowerCase();
+  state.agentRoles = { ...(state.agentRoles || {}), effort: clean };
+  renderAiEffortUi();
+  try {
+    await sb.invoke('agent:roles-save', { effort: clean });
+  } catch { /* ignore */ }
+}
+
+function renderAiEffortUi() {
+  const eff = (state.agentRoles && state.agentRoles.effort) || 'auto';
+  const info = EFFORT_ITEMS.find((x) => x.id === eff) || EFFORT_ITEMS[0];
+  const lbl = $('aiEffortLabel');
+  const btn = $('aiEffortBtn');
+  if (lbl) lbl.textContent = tr(info.short, info.shortEn);
+  if (btn) {
+    btn.classList.toggle('custom', eff !== 'auto');
+    btn.title = `${tr('思考强度')}：${tr(info.name)}（${tr(info.desc)}）`;
+  }
+}
+
+function syncInlineRoleIcons() {
+  for (const id of ['aiPopRoleVision', 'aiPopRoleExpand', 'aiPopRoleRank']) {
+    syncBoundedSelect(id);
+  }
+}
+
+function toggleAiRolesDrawer(force) {
+  const drawer = $('aiRolesDrawer');
+  const pill = $('aiRolesPill');
+  if (!drawer) return;
+  const isOpen = !drawer.classList.contains('hidden');
+  const open = typeof force === 'boolean' ? force : !isOpen;
+  if (open === isOpen) return;
+  closeSbSelectMenu();
+  if (open) closeAiPopMenus(false);
+  drawer.classList.toggle('hidden', !open);
+  if (pill) pill.classList.toggle('open', open);
+  if (open) {
+    renderAgentRolesUi();
+    syncInlineRoleIcons();
+    const anchor = pill || $('aiModelBar');
+    positionFixedPop(drawer, anchor, { alignRight: true, maxHeight: 300 });
+  }
+}
+
 function renderAiModelBar() {
-  const list = (state.agentProfiles && state.agentProfiles.profiles) || [];
-  const active = (state.agentProfiles && state.agentProfiles.active) || '';
+  const apiList = ((state.agentProfiles && state.agentProfiles.profiles) || []).filter((p) => !isCliProfile(p));
+  const activeApi = (state.agentProfiles && state.agentProfiles.active) || '';
+  const cli = state.agentCli || { mode: 'api', cliId: 'codebuddy', cliModel: 'hy4flash-free' };
+  const installedClis = (Array.isArray(state.localAgents) ? state.localAgents : []).filter((a) => a.installed && a.id !== 'ollama');
+  const cbModels = state.codebuddyModels && state.codebuddyModels.length
+    ? state.codebuddyModels
+    : CLI_MODEL_PRESETS.codebuddy.map((id) => ({ id, name: id }));
+
   for (const id of ['aiModelSelect', 'synthModelSelect']) {
     const sel = $(id);
     if (!sel) continue;
-    const keep = sel.value;
     sel.textContent = '';
-    if (!list.length) {
+
+    let hasAny = false;
+    if (cli.mode === 'cli' || installedClis.length) {
+      const grpCli = document.createElement('optgroup');
+      grpCli.label = tr('⚡ 本机 Agent CLI（免密钥）');
+      const curCliId = cli.cliId || 'codebuddy';
+      const curModels = curCliId === 'codebuddy'
+        ? cbModels
+        : (CLI_MODEL_PRESETS[curCliId] || []).map((m) => ({ id: m, name: m }));
+      const cliLabel = CLI_LABELS[curCliId] || curCliId;
+      for (const m of curModels) {
+        const o = document.createElement('option');
+        o.value = `cli:${curCliId}:${m.id}`;
+        o.textContent = `⚡ ${cliLabel} · ${m.id}`;
+        grpCli.appendChild(o);
+        hasAny = true;
+      }
+      if (cli.cliModel && !curModels.some((m) => m.id === cli.cliModel)) {
+        const o = document.createElement('option');
+        o.value = `cli:${curCliId}:${cli.cliModel}`;
+        o.textContent = `⚡ ${cliLabel} · ${cli.cliModel}`;
+        grpCli.appendChild(o);
+        hasAny = true;
+      }
+      for (const ag of installedClis) {
+        if (ag.id === curCliId) continue;
+        const dm = (cli.modelsByCli && cli.modelsByCli[ag.id]) || (CLI_MODEL_PRESETS[ag.id] && CLI_MODEL_PRESETS[ag.id][0]) || '';
+        if (!dm) continue;
+        const o = document.createElement('option');
+        o.value = `cli:${ag.id}:${dm}`;
+        o.textContent = `⚡ ${ag.name} · ${dm}`;
+        grpCli.appendChild(o);
+        hasAny = true;
+      }
+      if (grpCli.children.length) sel.appendChild(grpCli);
+    }
+
+    if (apiList.length) {
+      const grpApi = document.createElement('optgroup');
+      grpApi.label = tr('☁ 云端 API 接口');
+      for (const p of apiList) {
+        const o = document.createElement('option');
+        o.value = `api:${p.id}`;
+        const tail = agentProviderOf(p) === 'ollama'
+          ? ' · 本地'
+          : (p.keyTail ? ` · 尾号 ${p.keyTail}` : (p.keyUnreadable ? ' · 密钥需重填' : ' · 无密钥'));
+        const base = p.name || p.model || '未命名';
+        const modelPart = p.model && !base.includes(p.model) ? ` · ${p.model}` : '';
+        o.textContent = `☁ ${base}${modelPart}${tail}`;
+        grpApi.appendChild(o);
+        hasAny = true;
+      }
+      sel.appendChild(grpApi);
+    }
+
+    if (!hasAny) {
       const o = document.createElement('option');
       o.value = '';
-      o.textContent = '未配置（点「管理…」填接口和密钥）';
+      o.textContent = tr('未配置（点「管理…」选择 API 或本机 CLI）');
       sel.appendChild(o);
       sel.disabled = true;
       continue;
     }
     sel.disabled = false;
-    for (const p of list) {
-      const o = document.createElement('option');
-      o.value = p.id;
-      const tail = p.keyTail ? ` · 尾号 ${p.keyTail}` : (p.keyUnreadable ? ' · 密钥需重填' : ' · 无密钥');
-      // 名字里常常已经带了模型名（比如「deepseek-flash（767a）」），别重复写两遍
-      const base = p.name || p.model || '未命名';
-      const modelPart = p.model && !base.includes(p.model) ? ` · ${p.model}` : '';
-      o.textContent = `${base}${modelPart}${tail}`;
-      sel.appendChild(o);
-    }
-    const want = active || (list[0] && list[0].id) || '';
-    // 始终跟着「当前生效的那套」走：在别处切换后这里要立刻反映出来
-    sel.value = want;
+    const wantVal = cli.mode === 'cli'
+      ? `cli:${cli.cliId || 'codebuddy'}:${cli.cliModel || 'hy4flash-free'}`
+      : (activeApi && apiList.some((p) => p.id === activeApi) ? `api:${activeApi}` : (apiList[0] ? `api:${apiList[0].id}` : ''));
+    if (wantVal) sel.value = wantVal;
   }
+
+  const trigIco = $('aiModelTriggerIco');
+  const trigName = $('aiModelTriggerName');
+  const trigTag = $('aiModelTriggerTag');
+  if (trigIco && trigName) {
+    if (cli.mode === 'cli') {
+      const curCliId = cli.cliId || 'codebuddy';
+      const curModel = cli.cliModel || 'hy4flash-free';
+      const cbMeta = curCliId === 'codebuddy' ? cbModels.find((m) => m.id === curModel) : null;
+      trigIco.innerHTML = modelBrandSvg(curModel, curCliId);
+      trigName.textContent = (cbMeta && cbMeta.name) ? cbMeta.name : curModel;
+      if (trigTag) {
+        const mult = String(cbMeta?.credits || '').replace(/\s*credits?/i, '').trim();
+        const isFree = /x0\.00/i.test(mult) || /free/i.test(curModel);
+        if (isFree) {
+          trigTag.textContent = tr('限时免费');
+          trigTag.className = 'ai-model-trigger-tag free';
+        } else if (mult) {
+          trigTag.textContent = mult;
+          trigTag.className = 'ai-model-trigger-tag';
+        } else {
+          trigTag.textContent = 'CLI';
+          trigTag.className = 'ai-model-trigger-tag';
+        }
+      }
+    } else if (apiList.length) {
+      const prof = apiList.find((p) => p.id === activeApi) || apiList[0];
+      trigIco.innerHTML = modelBrandSvg(prof.model || prof.name || '', prof.baseUrl || '');
+      trigName.textContent = prof.model || prof.name || tr('未命名');
+      if (trigTag) {
+        trigTag.textContent = agentProviderOf(prof) === 'ollama' ? tr('本地') : 'API';
+        trigTag.className = 'ai-model-trigger-tag';
+      }
+    } else {
+      trigIco.innerHTML = modelBrandSvg('');
+      trigName.textContent = tr('选择模型…');
+      if (trigTag) trigTag.classList.add('hidden');
+    }
+  }
+
+  const pill = $('aiRolesPill');
+  if (pill) {
+    const r = state.agentRoles || {};
+    const anyAssigned = !!(r.vision || r.expand || r.rank);
+    pill.classList.toggle('active', !!(r.enabled && anyAssigned));
+    pill.title = r.enabled && anyAssigned
+      ? tr('多模型分工已启用，点击直接在当前面板修改（不跳设置）')
+      : tr('展开/收起多模型分工协作（无需跳转设置）');
+  }
+  renderAiEffortUi();
+  syncInlineRoleIcons();
+  renderAiTelemetry();
 }
 
-/** 模型条换一套即生效（写回 agent.json，并把界面状态刷新一遍） */
-async function switchAiProfile(id) {
-  if (!id || id === state.agentProfiles.active) return;
+/** 模型条切换：支持直接切本机 CLI 模型或切回云端 API 配置（互不覆盖） */
+async function switchAiProfile(val) {
+  if (!val) return;
+  if (val.startsWith('cli:')) {
+    const rest = val.slice(4);
+    const idx = rest.indexOf(':');
+    const cliId = idx >= 0 ? rest.slice(0, idx) : rest;
+    const cliModel = idx >= 0 ? rest.slice(idx + 1) : '';
+    await saveAgentCliPatch({ mode: 'cli', cliId, cliModel }, false);
+    renderAiTelemetry();
+    toast(`已切换至本机 CLI：${CLI_LABELS[cliId] || cliId} · ${cliModel}`);
+    return;
+  }
+  const id = val.startsWith('api:') ? val.slice(4) : val;
   try {
-    const r = await sb.invoke('agent:profile-activate', { id });
-    if (!r || !r.ok) throw new Error((r && r.error) || '切换失败');
+    if (state.agentCli.mode !== 'api') {
+      await saveAgentCliPatch({ mode: 'api' }, true);
+    }
+    if (id && id !== state.agentProfiles.active) {
+      const r = await sb.invoke('agent:profile-activate', { id });
+      if (!r || !r.ok) throw new Error((r && r.error) || '切换失败');
+    }
     await loadAgentConfig();
     await loadAgentProfiles();
     renderAiModelBar();
-    toast('已切换：' + (state.agentProfiles.profiles.find((p) => p.id === id) || {}).name);
+    void refreshAiBalance({ silent: true });
+    toast('已切换至云端 API：' + ((state.agentProfiles.profiles.find((p) => p.id === id) || {}).name || '当前配置'));
   } catch (err) {
     toast('切换失败：' + (err && err.message ? err.message : err));
     await loadAgentProfiles();
@@ -15999,10 +17295,11 @@ async function synthPlan(query, layersOverride) {
     try {
       const r = await sb.invoke('agent:chat', {
         messages: buildExpandMessages(q),
+        role: 'expand',
         temperature: 0.2,
         maxTokens: 3500
       });
-      if (r && r.ok) expand = parseExpandReply(r.text);
+      if (r && r.ok) { recordAiUsage(r, 'expand'); expand = parseExpandReply(r.text); }
       else if (r && !r.ok) synth.degradeReason = String(r.error || '拆词接口没返回内容').slice(0, 80);
     } catch { /* 没网 / 接口挂了，下面走降级 */ }
   }
@@ -16102,8 +17399,8 @@ async function synthPlan(query, layersOverride) {
       }
     ];
     try {
-      const r = await sb.invoke('agent:chat', { messages, temperature: 0.2, maxTokens: 3500 });
-      if (r && r.ok) picked = parseSynthLayers(r.text, layers || 4, shown);
+      const r = await sb.invoke('agent:chat', { messages, role: 'rank', temperature: 0.2, maxTokens: 3500 });
+      if (r && r.ok) { recordAiUsage(r, 'rank'); picked = parseSynthLayers(r.text, layers || 4, shown); }
       else if (r && !r.ok) synth.degradeReason = String(r.error || '接口没有返回内容').slice(0, 80);
     } catch { /* 同上去降级 */ }
   }
@@ -16843,10 +18140,12 @@ async function genTranslateToEnglish(text) {
           { role: 'system', content: sys },
           { role: 'user', content: raw }
         ],
+        role: 'expand',
         temperature: 0.2,
         maxTokens: budgets[attempt]
       });
       if (r && r.ok) {
+        recordAiUsage(r, 'translate');
         const lines = cleanEn(r.text || r.content || '').split(/\r?\n/).map((s) =>
           s.trim().replace(/^[-*\d.)\s]+/, '').replace(/^["'`]+|["'`]+$/g, '').replace(/\s+/g, ' ').trim()
         ).filter(Boolean);
@@ -18458,17 +19757,35 @@ function setAgentStatus(text) {
 // 下次打开设置已经填好了。密钥只回尾号，输入框永远是空的（留空 = 不改）。
 let agentSaveTimer = 0;
 
+const CLI_LABELS = {
+  codebuddy: 'CodeBuddy CLI',
+  claude: 'Claude Code CLI',
+  codex: 'Codex CLI',
+  gemini: 'Gemini CLI'
+};
+
+const CLI_MODEL_PRESETS = {
+  codebuddy: ['hy4flash-free', 'hy4std', 'deepseek-v4.1-flash', 'glm-5.3-flash', 'glm-5.4', 'kimi-k3-1', 'minimax-m4', 'deepseek-v4-pro'],
+  claude: ['sonnet', 'haiku', 'opus'],
+  codex: ['gpt-5.3-codex', 'gpt-5-codex', 'o4-mini'],
+  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro']
+};
+
 function agentKeyHint(cfg) {
   const el = $('agentKey');
   if (!el) return;
+  el.disabled = false;
+  const prov = agentProviderOf(cfg);
+  if (prov === 'ollama') {
+    el.placeholder = '本地 Ollama 无需密钥（留空即可）';
+    return;
+  }
   el.placeholder = cfg && cfg.hasKey
     ? '已记住（尾号 ' + (cfg.keyTail || '****') + '），留空 = 不修改'
-    : '留空 = 不修改';
+    : '粘贴密钥（留空 = 不修改）';
 }
 
-/* 服务商预设：选中就自动带出接口地址和常用模型。
-   「自定义」不碰地址：用户手填的代理地址 / 自建网关原样保留。
-   地址是 OpenAI 兼容格式（/v1 + /chat/completions），三家都能直接用。 */
+/* 云端 API 服务商预设（仅 API 板块使用，与本机 CLI 板块完全分离） */
 const AGENT_PROVIDERS = {
   deepseek: {
     label: 'DeepSeek',
@@ -18483,6 +19800,7 @@ const AGENT_PROVIDERS = {
   ollama: {
     label: 'Ollama（本地）',
     baseUrl: 'http://127.0.0.1:11434/v1',
+    keyless: true,
     models: ['qwen2.5:7b', 'llama3.1:8b']
   },
   custom: { label: '自定义', baseUrl: '', models: [] }
@@ -18491,6 +19809,10 @@ const AGENT_PROVIDERS = {
 /** 从接口地址（地址为空时再看模型名）判断是哪一家。 */
 function agentProviderOf(cfg) {
   const url = String((cfg && cfg.baseUrl) || '').toLowerCase();
+  if (/^codebuddy:\/\//.test(url)) return 'codebuddy';
+  if (/^cli:\/\/claude$/.test(url)) return 'claude';
+  if (/^cli:\/\/codex$/.test(url)) return 'codex';
+  if (/^cli:\/\/gemini$/.test(url)) return 'gemini';
   if (/deepseek\.com/.test(url)) return 'deepseek';
   if (/openai\.com/.test(url)) return 'openai';
   if (/(127\.0\.0\.1|localhost):11434/.test(url)) return 'ollama';
@@ -18502,21 +19824,411 @@ function agentProviderOf(cfg) {
   return 'custom';
 }
 
-/** 模型下拉的预设：跟着服务商换；用户照样能手输。 */
+function isKeylessAgent(cfg) {
+  const p = agentProviderOf(cfg);
+  return p === 'codebuddy' || p === 'claude' || p === 'codex' || p === 'gemini' || p === 'ollama';
+}
+
+function recomputeAgentOk() {
+  if (state.agentCli && state.agentCli.mode === 'cli') {
+    state.ai.agentOk = !!(state.agentCli.cliId && state.agentCli.cliModel);
+  } else {
+    state.ai.agentOk = !!state.apiAgentOk;
+  }
+}
+
+function renderAgentModeUi() {
+  const mode = state.agentCli && state.agentCli.mode === 'cli' ? 'cli' : 'api';
+  const sw = $('agentModeSwitch');
+  if (sw) {
+    sw.querySelectorAll('[data-agent-mode]').forEach((b) => {
+      const on = b.dataset.agentMode === mode;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+  }
+  const boardApi = $('agentBoardApi');
+  const boardCli = $('agentBoardCli');
+  if (boardApi) boardApi.classList.toggle('hidden', mode !== 'api');
+  if (boardCli) boardCli.classList.toggle('hidden', mode !== 'cli');
+
+  const keepNote = $('agentCliKeepNote');
+  if (keepNote) {
+    keepNote.textContent = state.apiAgentOk
+      ? tr('已保留您的云端 API 配置（当前暂未启用，切回随时恢复）。')
+      : tr('云端 API 配置会完整保留，当前仅暂停使用，随时可切回。');
+  }
+
+  recomputeAgentOk();
+  if (mode === 'cli') {
+    const cliId = state.agentCli.cliId || 'codebuddy';
+    const m = state.agentCli.cliModel || '';
+    setAgentStatus(`本机 CLI · ${CLI_LABELS[cliId] || cliId}${m ? ' · ' + m : ''}`);
+  } else {
+    setAgentStatus(state.apiStatusText || '未配置');
+  }
+  renderCliBoardUi();
+  renderAiModelBar();
+}
+
+function renderCliBoardUi() {
+  const cli = state.agentCli || { cliId: 'codebuddy', cliModel: 'hy4flash-free', modelsByCli: {} };
+  const cliId = cli.cliId || 'codebuddy';
+  const agentSel = $('cliAgentSelect');
+  if (agentSel) agentSel.value = cliId;
+
+  const refBtn = $('btnCodebuddyRefresh');
+  if (refBtn) refBtn.classList.toggle('hidden', cliId !== 'codebuddy');
+
+  const modelSel = $('cliModelSelect');
+  const customInp = $('cliModelCustom');
+  const list = cliId === 'codebuddy' && state.codebuddyModels && state.codebuddyModels.length
+    ? state.codebuddyModels
+    : (CLI_MODEL_PRESETS[cliId] || []).map((id) => ({ id, name: id }));
+  const curModel = cli.cliModel || (list[0] ? list[0].id : '');
+  if (modelSel) {
+    modelSel.innerHTML = list.map((m) => {
+      const lbl = m.name && m.name !== m.id ? `${m.id} (${m.name})` : m.id;
+      return `<option value="${escapeHtml(m.id)}">${escapeHtml(lbl)}</option>`;
+    }).join('');
+    if (curModel && list.some((m) => m.id === curModel)) {
+      modelSel.value = curModel;
+      if (customInp && document.activeElement !== customInp) customInp.value = '';
+    } else if (curModel) {
+      const o = document.createElement('option');
+      o.value = curModel;
+      o.textContent = curModel;
+      modelSel.appendChild(o);
+      modelSel.value = curModel;
+      if (customInp && document.activeElement !== customInp) customInp.value = curModel;
+    }
+  }
+
+  const pill = $('codebuddyStatusPill');
+  if (pill) {
+    const found = (state.localAgents || []).find((a) => a.id === cliId);
+    if (cliId === 'codebuddy' && state.codebuddyModels.length) {
+      pill.textContent = tr(`已连接 · ${state.codebuddyModels.length} 模型`);
+    } else if (found) {
+      pill.textContent = found.installed ? tr('已安装') : tr('未安装');
+    }
+  }
+  renderLocalAgentsStrip();
+  syncBoundedSelect('cliAgentSelect');
+  syncBoundedSelect('cliModelSelect');
+}
+
+async function saveAgentCliPatch(patch = {}, silent = true) {
+  try {
+    const r = await sb.invoke('agent:cli-save', patch);
+    if (r && r.ok) {
+      state.agentCli = {
+        mode: r.mode === 'cli' ? 'cli' : 'api',
+        cliId: r.cliId || 'codebuddy',
+        cliModel: r.cliModel || '',
+        cliUrl: r.cliUrl || 'codebuddy://127.0.0.1:18765',
+        modelsByCli: r.modelsByCli || {}
+      };
+      renderAgentModeUi();
+      if (state.agentCli.mode === 'cli' && state.agentCli.cliId === 'codebuddy' && !state.codebuddyModels.length) {
+        refreshCodebuddyModels({ forceRefresh: false, silent: true }).catch(() => {});
+      }
+      if (!silent) toast(state.agentCli.mode === 'cli' ? `已启用本机 CLI（${CLI_LABELS[state.agentCli.cliId] || state.agentCli.cliId}）` : '已切回云端 API 接口');
+      return r;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+async function loadAgentCliConfig() {
+  try {
+    const r = await sb.invoke('agent:cli-load');
+    if (r && r.ok) {
+      state.agentCli = {
+        mode: r.mode === 'cli' ? 'cli' : 'api',
+        cliId: r.cliId || 'codebuddy',
+        cliModel: r.cliModel || 'hy4flash-free',
+        cliUrl: r.cliUrl || 'codebuddy://127.0.0.1:18765',
+        modelsByCli: r.modelsByCli || {}
+      };
+      renderAgentModeUi();
+      if (state.agentCli.mode === 'cli' && state.agentCli.cliId === 'codebuddy' && !state.codebuddyModels.length) {
+        refreshCodebuddyModels({ forceRefresh: false, silent: true }).catch(() => {});
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+function renderLocalAgentsStrip() {
+  const box = $('localAgentsChips');
+  if (!box) return;
+  const list = (Array.isArray(state.localAgents) ? state.localAgents : []).filter((a) => a.id !== 'ollama');
+  if (!list.length) {
+    box.innerHTML = `<span class="setting-desc small">${escapeHtml(tr('点击「扫描本机」自动检测已安装的 Agent CLI'))}</span>`;
+    return;
+  }
+  const activeCliId = (state.agentCli && state.agentCli.cliId) || 'codebuddy';
+  box.textContent = '';
+  for (const ag of list) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'local-agent-chip'
+      + (ag.installed ? ' installed' : ' missing')
+      + (ag.id === activeCliId ? ' active' : '');
+    btn.title = ag.installed
+      ? `${ag.name} · ${ag.cliPath || ag.baseUrl}（点击选中）`
+      : `${ag.name}（未检测到安装 · ${ag.installCmd}）`;
+    const dot = document.createElement('i');
+    dot.className = 'local-agent-dot';
+    const nameEl = document.createElement('span');
+    nameEl.textContent = tr(ag.name);
+    const tagEl = document.createElement('span');
+    tagEl.className = 'local-agent-tag';
+    tagEl.textContent = ag.installed ? tr('已安装') : tr('未安装');
+    btn.append(dot, nameEl, tagEl);
+    btn.addEventListener('click', async () => {
+      if (!ag.installed) {
+        setAgentStatus(`未检测到本机安装 ${ag.name}（安装命令：${ag.installCmd}），可直接使用已装 CLI 或切回云端 API。`);
+        toast(`本机未安装 ${ag.name}`);
+        return;
+      }
+      const nextModel = (state.agentCli.modelsByCli && state.agentCli.modelsByCli[ag.id])
+        || (CLI_MODEL_PRESETS[ag.id] && CLI_MODEL_PRESETS[ag.id][0]) || '';
+      await saveAgentCliPatch({ mode: 'cli', cliId: ag.id, cliModel: nextModel }, true);
+      if (ag.id === 'codebuddy') refreshCodebuddyModels({ forceRefresh: false, silent: true }).catch(() => {});
+      toast(`已选中本机 CLI：${ag.name}`);
+    });
+    box.appendChild(btn);
+  }
+}
+
+async function scanLocalAgentsUi({ forceRefresh = false, silent = false } = {}) {
+  const btn = $('btnLocalAgentsScan');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await sb.invoke('local-agents:scan', { forceRefresh });
+    if (r && r.ok && Array.isArray(r.agents)) {
+      state.localAgents = r.agents;
+      const oll = r.agents.find((a) => a.id === 'ollama' && a.running && Array.isArray(a.models) && a.models.length);
+      if (oll) AGENT_PROVIDERS.ollama.models = oll.models.map((m) => m.id);
+      renderCliBoardUi();
+      renderAgentRolesUi();
+      if (!silent) {
+        const found = r.agents.filter((a) => a.installed && a.id !== 'ollama').map((a) => a.name);
+        toast(found.length ? `已检测到本机 CLI：${found.join('、')}` : '暂未检测到本机 Agent CLI，可继续使用云端 API 或本地离线检索');
+      }
+    }
+  } catch { /* ignore */ } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function refreshCodebuddyModels({ forceRefresh = false, silent = false } = {}) {
+  const pill = $('codebuddyStatusPill');
+  const btn = $('btnCodebuddyRefresh');
+  if (pill && !silent) pill.textContent = '连接中…';
+  if (btn) btn.disabled = true;
+  try {
+    const baseUrl = (state.agentCli && state.agentCli.cliUrl) || (state.agentRoles && state.agentRoles.codebuddyUrl) || 'codebuddy://127.0.0.1:18765';
+    const r = await sb.invoke('codebuddy:status', { baseUrl, forceRefresh });
+    if (r && r.ok && Array.isArray(r.models)) {
+      state.codebuddyModels = r.models;
+      if (pill) pill.textContent = `已连接 · ${r.models.length} 模型`;
+      renderCliBoardUi();
+      renderAgentRolesUi();
+      renderAiModelBar();
+      if (!silent) toast(`CodeBuddy 已连接，读取到 ${r.models.length} 个可用模型`);
+      return r;
+    }
+    if (pill) pill.textContent = r && r.installed ? '未就绪' : '未安装 CLI';
+    if (!silent) toast(r && r.error ? r.error : '未能连接本机 CodeBuddy CLI');
+    return r;
+  } catch (err) {
+    if (pill) pill.textContent = '连接失败';
+    if (!silent) toast('CodeBuddy 探测失败：' + (err && err.message ? err.message : err));
+    return null;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function testCliAgent() {
+  const pill = $('codebuddyStatusPill');
+  setAgentStatus('正在测试本机 CLI 连接…');
+  if (pill) pill.textContent = '测试中…';
+  let r = null;
+  try {
+    r = await sb.invoke('agent:test', { mode: 'cli' });
+  } catch (err) {
+    setAgentStatus('CLI 测试失败：' + (err && err.message ? err.message : err));
+    if (pill) pill.textContent = '测试失败';
+    return null;
+  }
+  if (r && r.ok) {
+    recomputeAgentOk();
+    setAgentStatus(`本机 CLI 可用（${r.ms} ms · ${r.model || state.agentCli.cliModel}），返回：${r.reply}`);
+    if (pill) pill.textContent = `可用 · ${r.ms} ms`;
+    toast('本机 Agent CLI 连接正常');
+  } else {
+    setAgentStatus('本机 CLI 不可用：' + (r && r.error ? String(r.error).slice(0, 260) : '未知错误'));
+    if (pill) pill.textContent = '不可用';
+  }
+  return r;
+}
+
+function renderAgentRolesUi() {
+  const roles = state.agentRoles || {};
+  const chk = $('agentRolesEnabled');
+  if (chk) chk.checked = !!roles.enabled;
+  const badge = $('agentRolesBadge');
+  const anyAssigned = !!(roles.vision || roles.expand || roles.rank);
+  if (badge) badge.classList.toggle('hidden', !(roles.enabled && anyAssigned));
+
+  const cbList = state.codebuddyModels && state.codebuddyModels.length
+    ? state.codebuddyModels
+    : CLI_MODEL_PRESETS.codebuddy.map((id) => ({ id, name: id }));
+  const profiles = ((state.agentProfiles && state.agentProfiles.profiles) || []).filter((p) => !isCliProfile(p));
+
+  const buildOpts = () => {
+    const parts = [`<option value="">${escapeHtml(tr('跟随默认主模型'))}</option>`];
+    if (cbList.length) {
+      parts.push(`<optgroup label="${escapeHtml(tr('CodeBuddy 本机内置模型（免密钥）'))}">`);
+      for (const m of cbList) {
+        const val = 'codebuddy:' + m.id;
+        const lbl = m.name && m.name !== m.id ? `${m.id} (${m.name})` : m.id;
+        parts.push(`<option value="${escapeHtml(val)}">${escapeHtml(lbl)}</option>`);
+      }
+      parts.push('</optgroup>');
+    }
+    const installedClis = (Array.isArray(state.localAgents) ? state.localAgents : [])
+      .filter((a) => a.installed && a.transport === 'headless-cli');
+    if (installedClis.length) {
+      parts.push(`<optgroup label="${escapeHtml(tr('本机已装 Agent CLI（免密钥）'))}">`);
+      for (const a of installedClis) {
+        for (const m of (a.models || []).slice(0, 3)) {
+          const val = `cli:${a.id}:${m.id}`;
+          parts.push(`<option value="${escapeHtml(val)}">${escapeHtml(a.name)} · ${escapeHtml(m.id)}</option>`);
+        }
+      }
+      parts.push('</optgroup>');
+    }
+    if (profiles.length) {
+      parts.push(`<optgroup label="${escapeHtml(tr('已保存云端 API 配置'))}">`);
+      for (const p of profiles) {
+        const val = 'profile:' + p.id;
+        const lbl = (p.name || p.model || tr('未命名')) + (p.model && !(p.name || '').includes(p.model) ? ` · ${p.model}` : '');
+        parts.push(`<option value="${escapeHtml(val)}">${escapeHtml(lbl)}</option>`);
+      }
+      parts.push('</optgroup>');
+    }
+    return parts.join('');
+  };
+
+  const popChk = $('aiPopRolesEnabled');
+  if (popChk) popChk.checked = !!roles.enabled;
+
+  const optsHtml = buildOpts();
+  for (const [id, key] of [
+    ['agentRoleVision', 'vision'], ['agentRoleExpand', 'expand'], ['agentRoleRank', 'rank'],
+    ['aiPopRoleVision', 'vision'], ['aiPopRoleExpand', 'expand'], ['aiPopRoleRank', 'rank']
+  ]) {
+    const sel = $(id);
+    if (!sel) continue;
+    const val = String(roles[key] || '');
+    sel.innerHTML = optsHtml;
+    if (val && ![...sel.options].some((o) => o.value === val)) {
+      const o = document.createElement('option');
+      o.value = val;
+      o.textContent = val.replace(/^(codebuddy|profile|cli):/, '');
+      sel.appendChild(o);
+    }
+    sel.value = val;
+    sel.disabled = !roles.enabled;
+    syncBoundedSelect(sel);
+  }
+  syncInlineRoleIcons();
+  renderAiModelBar();
+}
+
+async function loadAgentRoles() {
+  try {
+    const r = await sb.invoke('agent:roles-load');
+    if (r && r.ok) {
+      state.agentRoles = {
+        enabled: !!r.enabled,
+        vision: String(r.vision || ''),
+        expand: String(r.expand || ''),
+        rank: String(r.rank || ''),
+        effort: String(r.effort || 'auto'),
+        codebuddyUrl: String(r.codebuddyUrl || 'codebuddy://127.0.0.1:18765')
+      };
+      renderAgentRolesUi();
+    }
+  } catch { /* ignore */ }
+}
+
+async function saveAgentRolesFromUi(silent = true, source = 'settings') {
+  const fromPop = source === 'popover';
+  const next = {
+    enabled: !!(fromPop
+      ? ($('aiPopRolesEnabled') && $('aiPopRolesEnabled').checked)
+      : ($('agentRolesEnabled') && $('agentRolesEnabled').checked)),
+    vision: ((fromPop ? $('aiPopRoleVision') : $('agentRoleVision'))?.value) || '',
+    expand: ((fromPop ? $('aiPopRoleExpand') : $('agentRoleExpand'))?.value) || '',
+    rank: ((fromPop ? $('aiPopRoleRank') : $('agentRoleRank'))?.value) || '',
+    effort: (state.agentRoles && state.agentRoles.effort) || 'auto'
+  };
+  try {
+    const r = await sb.invoke('agent:roles-save', next);
+    if (r && r.ok) {
+      state.agentRoles = { ...state.agentRoles, ...next };
+      renderAgentRolesUi();
+      if (!silent) toast('多 Agent 分工配置已保存');
+    }
+  } catch { /* ignore */ }
+}
+
+async function applyCodebuddyThreeModelPreset() {
+  let list = state.codebuddyModels;
+  if (!list || !list.length) {
+    const st = await refreshCodebuddyModels({ forceRefresh: false, silent: true });
+    list = (st && Array.isArray(st.models) && st.models.length) ? st.models : CLI_MODEL_PRESETS.codebuddy.map((id) => ({ id, name: id }));
+  }
+  const has = (id) => list.some((m) => m.id === id);
+  const pickFirst = (cands, fb) => cands.find((c) => has(c)) || (list[0] ? list[0].id : fb);
+  const vModel = pickFirst(['hy4std', 'glm-5.4', 'kimi-k3-1'], 'hy4std');
+  const eModel = pickFirst(['hy4flash-free', 'glm-5.3-flash', 'hy4flash'], 'hy4flash-free');
+  const rModel = pickFirst(['deepseek-v4.1-flash', 'deepseek-v4-pro', 'minimax-m4', 'hy4flash-free'], 'deepseek-v4.1-flash');
+  state.agentRoles = {
+    ...state.agentRoles,
+    enabled: true,
+    vision: 'codebuddy:' + vModel,
+    expand: 'codebuddy:' + eModel,
+    rank: 'codebuddy:' + rModel
+  };
+  const r = await sb.invoke('agent:roles-save', state.agentRoles).catch(() => null);
+  renderAgentRolesUi();
+  if (r && r.ok) {
+    toast(`已套用三模型分工：识图 ${vModel} · 扩词 ${eModel} · 精排 ${rModel}`);
+  }
+}
+
+/** 模型下拉的预设：跟着云端 API 服务商换；用户照样能手输。 */
 function renderAgentModelPresets(providerId) {
   const list = $('agentModelPresets');
   const conf = AGENT_PROVIDERS[providerId] || AGENT_PROVIDERS.custom;
+  const models = conf.models || [];
   if (list) {
-    list.innerHTML = conf.models
+    list.innerHTML = models
       .map((m) => `<option value="${escapeHtml(m)}"></option>`)
       .join('');
   }
   const model = $('agentModel');
-  if (model) model.placeholder = conf.models.length ? conf.models.join(' / ') : '模型名，可自由输入';
+  if (model) model.placeholder = models.length ? models.slice(0, 4).join(' / ') : '模型名，可自由输入';
   const hint = $('agentModelHint');
   if (hint) {
-    hint.textContent = conf.models.length
-      ? `预设：${conf.models.join(' / ')}（也可以手输别的）`
+    hint.textContent = models.length
+      ? `预设：${models.slice(0, 6).join(' / ')}（也可以手输别的）`
       : '自定义服务商没有预设，直接填模型名。';
   }
 }
@@ -18529,26 +20241,33 @@ async function loadAgentConfig() {
   if (url) url.value = cfg.baseUrl || '';
   const model = $('agentModel');
   if (model) model.value = cfg.model || '';
-  const provider = agentProviderOf(cfg);
+  const rawProv = agentProviderOf(cfg);
+  const provider = AGENT_PROVIDERS[rawProv] ? rawProv : 'custom';
   const provSel = $('agentProvider');
   if (provSel) provSel.value = provider;
   renderAgentModelPresets(provider);
   const keyEl = $('agentKey');
   if (keyEl) keyEl.value = '';
   agentKeyHint(cfg);
-  state.ai.agentOk = !!(cfg.hasKey && cfg.baseUrl && cfg.model);
-  if (cfg.hasKey) {
-    setAgentStatus('已记住：' +
+  const keyless = provider === 'ollama';
+  state.apiAgentOk = !!(cfg.baseUrl && cfg.model && (cfg.hasKey || keyless));
+  if (provider === 'ollama' && cfg.baseUrl && cfg.model) {
+    state.apiStatusText = `Ollama 本地 · 模型 ${cfg.model}`;
+  } else if (cfg.hasKey) {
+    state.apiStatusText = '已记住：' +
       (cfg.baseUrl ? '接口 ' + cfg.baseUrl : '接口未填') +
       (cfg.model ? '，模型 ' + cfg.model : '，模型未填') +
       '，密钥尾号 ' + (cfg.keyTail || '****') + '。改完自动保存，不用再点保存。' +
-      (cfg.hasPlainKey ? '（这台机器没法用系统加密，密钥在 data\\agent.json 里是明文）' : ''));
+      (cfg.hasPlainKey ? '（这台机器没法用系统加密，密钥在 data\\agent.json 里是明文）' : '');
   } else if (cfg.baseUrl || cfg.model) {
-    setAgentStatus('已记住接口和模型，还差密钥');
+    state.apiStatusText = '已记住接口和模型，还差密钥';
   } else {
-    setAgentStatus('未配置');
+    state.apiStatusText = '未配置';
   }
+  await loadAgentCliConfig();
   loadAgentProfiles().catch(() => {});
+  loadAgentRoles().catch(() => {});
+  if (!state.localAgents.length) scanLocalAgentsUi({ forceRefresh: false, silent: true }).catch(() => {});
   return cfg;
 }
 
@@ -18639,20 +20358,24 @@ async function loadAgentProfiles() {
 function renderAgentProfiles() {
   const sel = $('agentProfile');
   if (!sel) return;
-  const { active, profiles } = state.agentProfiles;
+  const active = state.agentProfiles.active;
+  const profiles = (state.agentProfiles.profiles || []).filter((p) => !isCliProfile(p));
   const opts = profiles.map((p) => {
-    const tail = p.hasKey && p.keyTail ? ' · 尾号 ' + p.keyTail : (p.keyUnreadable ? ' · 密钥需重填' : ' · 无密钥');
+    const tail = agentProviderOf(p) === 'ollama'
+      ? ' · 本地'
+      : (p.hasKey && p.keyTail ? ' · 尾号 ' + p.keyTail : (p.keyUnreadable ? ' · 密钥需重填' : ' · 无密钥'));
     return `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name || p.model || '未命名')}${escapeHtml(tail)}</option>`;
   });
   if (!profiles.length) opts.push('<option value="">（还没有保存过配置）</option>');
   sel.innerHTML = opts.join('');
-  sel.value = active || (profiles[0] ? profiles[0].id : '');
+  sel.value = (active && profiles.some((p) => p.id === active)) ? active : (profiles[0] ? profiles[0].id : '');
   const hint = $('agentProfileHint');
   if (hint) {
     hint.textContent = profiles.length
       ? `共 ${profiles.length} 套配置；换厂家或换号时切一下，接口、模型、密钥会一起换。`
       : '每套配置各自记住接口地址、模型和密钥；换厂家（DeepSeek / OpenAI / 本地 Ollama）时切一下就行。';
   }
+  renderAgentRolesUi();
 }
 
 async function activateAgentProfile(id) {
@@ -18748,17 +20471,26 @@ async function saveAgentConfig(opts = {}) {
   if (r && r.ok) {
     if (key && keyEl) keyEl.value = '';
     agentKeyHint(r);
-    state.ai.agentOk = !!(r.hasKey && r.baseUrl && r.model);
-    if (silent) {
-      setAgentStatus(r.hasKey
+    const keyless = agentProviderOf(r) === 'ollama';
+    state.apiAgentOk = !!(r.baseUrl && r.model && (r.hasKey || keyless));
+    recomputeAgentOk();
+    if (keyless) {
+      state.apiStatusText = `本地 Ollama · 模型 ${r.model}`;
+      if (state.agentCli.mode === 'api') setAgentStatus(state.apiStatusText);
+      if (!silent) toast('Agent 配置已保存');
+    } else if (silent) {
+      state.apiStatusText = r.hasKey
         ? '已自动记住（密钥尾号 ' + (r.keyTail || '****') + '）'
-        : '已自动记住接口和模型，还差密钥');
+        : '已自动记住接口和模型，还差密钥';
+      if (state.agentCli.mode === 'api') setAgentStatus(state.apiStatusText);
     } else {
-      setAgentStatus(r.hasKey
+      state.apiStatusText = r.hasKey
         ? '已保存（密钥尾号 ' + (r.keyTail || '****') + '，不会显示明文）'
-        : '已保存，但还没有密钥');
+        : '已保存，但还没有密钥';
+      if (state.agentCli.mode === 'api') setAgentStatus(state.apiStatusText);
       toast('Agent 配置已保存');
     }
+    loadAgentProfiles().catch(() => {});
   } else {
     setAgentStatus('保存失败：' + (r && r.error ? r.error : '未知错误'));
   }
@@ -18774,11 +20506,13 @@ function queueAgentAutoSave(delay = 700) {
 async function clearAgentKey() {
   const r = await sb.invoke('agent:config-save', { apiKey: null });
   if (r && r.ok) {
-    state.ai.agentOk = false;
+    state.apiAgentOk = false;
+    recomputeAgentOk();
     const keyEl = $('agentKey');
     if (keyEl) keyEl.value = '';
     agentKeyHint(null);
-    setAgentStatus('密钥已删除。接口地址和模型还留着。');
+    state.apiStatusText = '密钥已删除。接口地址和模型还留着。';
+    if (state.agentCli.mode === 'api') setAgentStatus(state.apiStatusText);
     toast('已删除 Agent 密钥');
   } else {
     setAgentStatus('删除失败：' + (r && r.error ? r.error : '未知错误'));
@@ -18787,18 +20521,19 @@ async function clearAgentKey() {
 
 async function testAgent() {
   setAgentStatus('正在请求接口…');
-  // 先把界面上刚填的存下来，这样「填完直接测试」也能用
   await saveAgentConfig({ silent: true });
   let r = null;
   try {
-    r = await sb.invoke('agent:test');
+    r = await sb.invoke('agent:test', { mode: 'api' });
   } catch (err) {
     setAgentStatus('请求失败：' + (err && err.message ? err.message : err));
     return null;
   }
   if (r && r.ok) {
-    state.ai.agentOk = true;
-    setAgentStatus(`接口可用（${r.ms} ms），模型回：${r.reply}`);
+    state.apiAgentOk = true;
+    recomputeAgentOk();
+    state.apiStatusText = `接口可用（${r.ms} ms），模型回：${r.reply}`;
+    setAgentStatus(state.apiStatusText);
     toast('Agent 接口可用');
   } else {
     setAgentStatus('接口不可用：' + (r && r.error ? String(r.error).slice(0, 300) : '未知错误'));
@@ -19303,7 +21038,61 @@ function setupDockAndPanels() {
   }
   for (const id of ['aiModelManage', 'synthModelManage']) {
     const b = $(id);
-    if (b) b.addEventListener('click', () => { setSettingsTab('ai'); openSettings(); });
+    if (b) b.addEventListener('click', () => {
+      closeAiPopMenus();
+      setSettingsTab('ai');
+      openSettings();
+    });
+  }
+  const aiModelTrigger = $('aiModelTrigger');
+  if (aiModelTrigger) aiModelTrigger.addEventListener('click', (e) => { e.stopPropagation(); closeSbSelectMenu(); openAiModelMenu(); });
+  const aiEffortBtn = $('aiEffortBtn');
+  if (aiEffortBtn) aiEffortBtn.addEventListener('click', (e) => { e.stopPropagation(); closeSbSelectMenu(); openAiEffortMenu(); });
+  const aiRolesPill = $('aiRolesPill');
+  if (aiRolesPill) aiRolesPill.addEventListener('click', (e) => { e.stopPropagation(); toggleAiRolesDrawer(); });
+  const aiPopRolesClose = $('aiPopRolesClose');
+  if (aiPopRolesClose) aiPopRolesClose.addEventListener('click', () => toggleAiRolesDrawer(false));
+  const aiPopRolesEnabled = $('aiPopRolesEnabled');
+  if (aiPopRolesEnabled) aiPopRolesEnabled.addEventListener('change', () => saveAgentRolesFromUi(true, 'popover'));
+  for (const id of ['aiPopRoleVision', 'aiPopRoleExpand', 'aiPopRoleRank']) {
+    const s = $(id);
+    if (s) s.addEventListener('change', () => { syncInlineRoleIcons(); void saveAgentRolesFromUi(true, 'popover'); });
+  }
+  const aiPopRolesPreset = $('aiPopRolesPreset');
+  if (aiPopRolesPreset) aiPopRolesPreset.addEventListener('click', () => applyCodebuddyThreeModelPreset());
+  const aiBalRefresh = $('aiBalanceRefresh');
+  if (aiBalRefresh) aiBalRefresh.addEventListener('click', () => refreshAiBalance({ silent: false }));
+  document.addEventListener('click', (ev) => {
+    const t = ev.target;
+    if (!t || !t.closest) return;
+    if (!t.closest('#sbSelectMenu') && !t.closest('.sb-sel-trigger')) {
+      closeSbSelectMenu();
+    }
+    if (!t.closest('#aiModelMenu') && !t.closest('#aiModelTrigger') && !t.closest('#aiEffortMenu') && !t.closest('#aiEffortBtn')) {
+      closeAiPopMenus(false);
+    }
+    if (!t.closest('#aiRolesDrawer') && !t.closest('#aiRolesPill') && !t.closest('#sbSelectMenu')) {
+      toggleAiRolesDrawer(false);
+    }
+  });
+  window.addEventListener('resize', () => { closeSbSelectMenu(); closeAiPopMenus(true); });
+  const settingsBodyEl = document.querySelector('#settings .settings-body');
+  if (settingsBodyEl) settingsBodyEl.addEventListener('scroll', () => closeSbSelectMenu(), { passive: true });
+  initBoundedSelects();
+  const aiLimitSel = $('aiLimitSelect');
+  if (aiLimitSel) {
+    try {
+      const savedLim = Number(localStorage.getItem('sbAiLimit'));
+      if ([20, 36, 60, 100].includes(savedLim)) {
+        state.ai.limit = savedLim;
+        aiLimitSel.value = String(savedLim);
+      }
+    } catch { /* ignore */ }
+    aiLimitSel.addEventListener('change', () => {
+      const v = Number(aiLimitSel.value) || 36;
+      state.ai.limit = v;
+      try { localStorage.setItem('sbAiLimit', String(v)); } catch { /* ignore */ }
+    });
   }
 
   // ---- 生成底噪 ----
@@ -19363,7 +21152,7 @@ function setupDockAndPanels() {
         const del = $('fxPresetDel');
         if (del) del.disabled = true;
         const note = $('fxPresetNote');
-        if (note) note.textContent = '内置 11 套，选择即应用';
+        if (note) note.textContent = '';
       }
     });
   }
@@ -19468,9 +21257,8 @@ function setupDockAndPanels() {
     recordAudioFxHistory('重置效果器参数', before, captureAudioFxSnap());
     syncFxPresetUI('');
     const note = $('fxPresetNote');
-    if (note) note.textContent = '内置 11 套，选择即应用';
-    const old = $('fxNote');
-    if (old) old.textContent = '已恢复默认参数（Ctrl+Z 可撤回）。';
+    if (note) note.textContent = '';
+    toast('已重置为默认效果（Ctrl+Z 可撤回）');
   });
   const fxExportBtn = $('fxExport');
   if (fxExportBtn) fxExportBtn.addEventListener('click', () => fxExport());
@@ -19483,7 +21271,7 @@ function setupDockAndPanels() {
     getAnalyser: () => (player && player.analyser) || null,
     getCompReduction: () => (player && player.fx && player.fx.nodes && player.fx.nodes.comp ? player.fx.nodes.comp.reduction : 0),
     applyFxLive: (patch) => {
-      state.fx = clampFx({ ...state.fx, ...patch });
+      state.fx = mergeFxPatch(state.fx, patch);
       player.setFx(!!state.fx.enabled, state.fx);
       if (storeFxToItem()) scheduleSave();
       syncFxUI();
@@ -19505,7 +21293,7 @@ function setupDockAndPanels() {
       const p = { ...(patch || {}) };
       const wantGain = Object.prototype.hasOwnProperty.call(p, 'gainDb') ? p.gainDb : null;
       if (Object.prototype.hasOwnProperty.call(p, 'gainDb')) delete p.gainDb;
-      state.fx = clampFx({ ...state.fx, ...p, enabled: forceOn ? true : !!state.fx.enabled });
+      state.fx = mergeFxPatch(state.fx, { ...p, enabled: forceOn ? true : !!state.fx.enabled });
       if (Number.isFinite(wantGain)) setGainDb(wantGain, false);
       player.setFx(!!state.fx.enabled, state.fx);
       if (storeFxToItem()) scheduleSave();
@@ -19554,7 +21342,17 @@ function setupDockAndPanels() {
     });
   }
 
-  // ---- 设置里的 Agent / 插件 ----
+  // ---- 设置里的 Agent / 插件（API 与 CLI 双板块分离）----
+  const modeSwitch = $('agentModeSwitch');
+  if (modeSwitch) {
+    modeSwitch.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('[data-agent-mode]') : null;
+      if (!btn) return;
+      const nextMode = btn.dataset.agentMode === 'cli' ? 'cli' : 'api';
+      if (state.agentCli.mode === nextMode) return;
+      saveAgentCliPatch({ mode: nextMode }, false);
+    });
+  }
   const btnAgentSave = $('btnAgentSave');
   if (btnAgentSave) btnAgentSave.addEventListener('click', () => saveAgentConfig());
   const btnAgentTest = $('btnAgentTest');
@@ -19569,6 +21367,56 @@ function setupDockAndPanels() {
   if (agentProviderSel) {
     agentProviderSel.addEventListener('change', () => onAgentProviderChange());
   }
+  const cliAgentSel = $('cliAgentSelect');
+  if (cliAgentSel) {
+    cliAgentSel.addEventListener('change', () => {
+      const id = cliAgentSel.value || 'codebuddy';
+      const nextModel = (state.agentCli.modelsByCli && state.agentCli.modelsByCli[id])
+        || (CLI_MODEL_PRESETS[id] && CLI_MODEL_PRESETS[id][0]) || '';
+      saveAgentCliPatch({ mode: 'cli', cliId: id, cliModel: nextModel }, true);
+      if (id === 'codebuddy' && !state.codebuddyModels.length) {
+        refreshCodebuddyModels({ forceRefresh: false, silent: true }).catch(() => {});
+      }
+    });
+  }
+  const cliModelSel = $('cliModelSelect');
+  if (cliModelSel) {
+    cliModelSel.addEventListener('change', () => {
+      const customInp = $('cliModelCustom');
+      if (customInp) customInp.value = '';
+      saveAgentCliPatch({ mode: 'cli', cliModel: cliModelSel.value }, true);
+    });
+  }
+  const cliModelCustom = $('cliModelCustom');
+  if (cliModelCustom) {
+    let cliCustomTimer = 0;
+    const applyCustom = () => {
+      const v = cliModelCustom.value.trim();
+      const chosen = v || ($('cliModelSelect') && $('cliModelSelect').value) || '';
+      if (chosen) saveAgentCliPatch({ mode: 'cli', cliModel: chosen }, true);
+    };
+    cliModelCustom.addEventListener('input', () => {
+      clearTimeout(cliCustomTimer);
+      cliCustomTimer = setTimeout(applyCustom, 500);
+    });
+    cliModelCustom.addEventListener('change', applyCustom);
+  }
+  const btnCliTest = $('btnCliTest');
+  if (btnCliTest) btnCliTest.addEventListener('click', () => testCliAgent());
+  const btnLocalScan = $('btnLocalAgentsScan');
+  if (btnLocalScan) btnLocalScan.addEventListener('click', () => scanLocalAgentsUi({ forceRefresh: true, silent: false }));
+  const btnCbRef = $('btnCodebuddyRefresh');
+  if (btnCbRef) btnCbRef.addEventListener('click', () => refreshCodebuddyModels({ forceRefresh: true, silent: false }));
+  const rolesChk = $('agentRolesEnabled');
+  if (rolesChk) rolesChk.addEventListener('change', () => saveAgentRolesFromUi(true));
+  for (const rid of ['agentRoleVision', 'agentRoleExpand', 'agentRoleRank']) {
+    const sel = $(rid);
+    if (sel) sel.addEventListener('change', () => saveAgentRolesFromUi(true));
+  }
+  const btnRolesPreset = $('btnAgentRolesPreset');
+  if (btnRolesPreset) btnRolesPreset.addEventListener('click', () => applyCodebuddyThreeModelPreset());
+  const btnRolesRefCb = $('btnAgentRolesRefreshCb');
+  if (btnRolesRefCb) btnRolesRefCb.addEventListener('click', () => refreshCodebuddyModels({ forceRefresh: true, silent: false }));
   const btnProfileSave = $('btnAgentProfileSave');
   if (btnProfileSave) btnProfileSave.addEventListener('click', () => saveAgentProfileAsNew());
   const btnProfileDel = $('btnAgentProfileDelete');
@@ -19971,12 +21819,166 @@ async function init() {
     meterCanvas: dom.outMeterCanvas,
     isPlaying: () => !!(state.playing && !player.paused)
   });
+  studioV36Tools = createV36Tools({
+    sb,
+    state,
+    categoryName,
+    fmtSize,
+    toast,
+    previewPath: async (p) => {
+      if (!p) return;
+      let it = state.byPath.get(p);
+      if (!it) {
+        await hydratePathsFromDb([p]);
+        it = state.byPath.get(p);
+      }
+      if (!it) it = makeItem({ path: p, name: baseName(p) });
+      void playItem(it);
+    },
+    importRawFiles: async (rawFiles, opts) => {
+      if (!Array.isArray(rawFiles) || !rawFiles.length) return;
+      const res = addFiles(rawFiles, {
+        silent: true,
+        analyzeFirst: true,
+        deferRender: false,
+        deferSave: false,
+        collectionId: opts?.collectionId || null,
+        categoryId: opts?.categoryId || null,
+        buildCategoryTree: !!opts?.buildCategoryTree,
+        rootPaths: opts?.rootPaths || null,
+        catCache: opts?.catCache || null,
+        createdCatIds: opts?.createdCatIds || null
+      });
+      if (res.writePromise) await res.writePromise;
+      if (res.promotePromise) await res.promotePromise;
+      await flushDirtyDbChunk(true, { writeKv: true }).catch(() => {});
+      if (state.megaMode) await refreshMegaStats({ force: true });
+      computeView();
+      renderSidebar();
+      scheduleRender();
+    },
+    removePathsFromLibrary: async (paths) => {
+      const set = new Set(paths || []);
+      if (!set.size) return;
+      if (state.megaMode) {
+        const list = [...set];
+        for (let i = 0; i < list.length; i += 2000) {
+          await sb.invoke('library:save-delta', { upserts: [], deletes: list.slice(i, i + 2000), kv: null, allowEmpty: true });
+        }
+        evictMegaCachedItems((_it, p) => set.has(p));
+        await refreshMegaStats({ force: true });
+        clearMegaPageCache();
+        computeView();
+        renderSidebar();
+        scheduleRender();
+      } else {
+        for (const p of set) {
+          state.byPath.delete(p);
+          pendingDirtyPaths.delete(p);
+          pendingDirtyItems.delete(p);
+          pendingDeletedPaths.add(p);
+          state.selection.delete(p);
+        }
+        state.items = state.items.filter((it) => it && !set.has(it.path));
+        if (state.currentPath && set.has(state.currentPath)) {
+          player.stop();
+          state.currentPath = null;
+          state.playing = false;
+          updateWavePanel();
+          updateTransport();
+        }
+        computeView();
+        renderSidebar();
+        scheduleRender();
+        scheduleSave();
+      }
+    },
+    reloadAfterCatalogImport: async (res) => {
+      if (Array.isArray(res?.categories)) state.categories = res.categories;
+      if (Array.isArray(res?.collections)) state.collections = res.collections;
+      const total = Number(res?.total) || 0;
+      if (total >= MEGA_THRESHOLD || state.megaMode) {
+        state.megaMode = true;
+        state.megaTotal = total;
+        state.items = [];
+        state.byPath.clear();
+        clearMegaPageCache();
+        await refreshMegaStats({ force: true });
+      } else {
+        const loaded = await sb.invoke('library:load').catch(() => null);
+        if (loaded && Array.isArray(loaded.items)) {
+          state.items = [];
+          state.byPath.clear();
+          for (const raw of loaded.items) {
+            const it = hydrateRawItem(raw);
+            if (it) {
+              state.items.push(it);
+              state.byPath.set(it.path, it);
+            }
+          }
+        }
+      }
+      emptyByUser = false;
+      computeView();
+      renderSidebar();
+      scheduleRender();
+      scheduleStats();
+    },
+    pruneEmptyCategories: async (createdCatIds) => {
+      if (!createdCatIds || !createdCatIds.size) return;
+      if (state.megaMode) await refreshMegaStats({ force: true });
+      const pruned = pruneEmptyCreatedCategories(createdCatIds);
+      if (pruned > 0) {
+        await flushDirtyDbChunk(true, { writeKv: true }).catch(() => {});
+        if (state.megaMode) await refreshMegaStats({ force: true });
+        renderSidebar();
+      }
+    }
+  });
+
+  // 3.6.0 设置页：重复音频策略 & 硬盘便携记录控件绑定
+  const dedupeSel = $('v36DedupeModeSel');
+  if (dedupeSel) {
+    dedupeSel.value = studioV36Tools.getDedupeMode();
+    dedupeSel.addEventListener('change', () => {
+      studioV36Tools.setDedupeMode(dedupeSel.value);
+      toast('已更新导入查重策略');
+    });
+  }
+  const btnScanDupes = $('btnV36ScanDupes');
+  if (btnScanDupes) btnScanDupes.addEventListener('click', () => studioV36Tools.openLibraryDedupeModal());
+  const chkCatAuto = $('chkV36CatalogAuto');
+  if (chkCatAuto) {
+    chkCatAuto.checked = studioV36Tools.getCatalogAutoSave();
+    chkCatAuto.addEventListener('change', () => studioV36Tools.setCatalogAutoSave(chkCatAuto.checked));
+  }
+  const btnCatMgr = $('btnV36CatalogMgr');
+  if (btnCatMgr) btnCatMgr.addEventListener('click', () => studioV36Tools.openCatalogModal());
+
   let _lastImportMegaStatsAt = 0;
   studioImportMgr = createImportManager({
     sb,
     state,
+    onImportStart: (targets, opts) => {
+      if (studioV36Tools) studioV36Tools.beginImportSession(targets, opts);
+    },
+    onImportComplete: (summary) => {
+      if (studioV36Tools) void studioV36Tools.onImportFinished(summary);
+    },
     addFilesChunk: async (chunk, opts) => {
-      const res = addFiles(chunk, {
+      let toAdd = chunk;
+      let heldDupes = 0;
+      let autoSkipped = 0;
+      if (studioV36Tools) {
+        const filtered = await studioV36Tools.filterImportChunk(chunk, opts);
+        toAdd = filtered.pass;
+        heldDupes = filtered.heldCount || 0;
+        autoSkipped = filtered.autoSkipped || 0;
+      }
+      if (!toAdd.length) {
+        return { added: 0, skipped: autoSkipped, rebound: 0, heldDupes, fresh: [], streamedToDb: state.megaMode };
+      }
+      const res = addFiles(toAdd, {
         silent: true,
         analyzeFirst: false,
         deferRender: true,
@@ -19996,6 +21998,8 @@ async function init() {
           res.rebound = wr.rebound || 0;
         }
       }
+      res.skipped = (res.skipped || 0) + autoSkipped;
+      res.heldDupes = heldDupes;
       if (res.promotePromise) {
         await res.promotePromise;
       }
@@ -20059,6 +22063,10 @@ async function init() {
         const res = byPath.get(it.path);
         analysisSet.delete(it.path);
         if (!res || res.ok === false) {
+          if (res && res.reason === 'timeout') {
+            it.analysis = 'idle';
+            return true;
+          }
           it.analysis = 'failed';
           if (res && res.reason === 'missing') it.missing = true;
           if (res && res.meta) it.meta = { ...(it.meta || {}), ...res.meta };
@@ -20068,6 +22076,7 @@ async function init() {
         it.meta = { ...(it.meta || {}), ...(res.meta || {}) };
         if (res.meta && res.meta.size) it.size = res.meta.size;
         if (res.meta && res.meta.mtimeMs) it.mtimeMs = res.meta.mtimeMs;
+        if (res.meta && res.meta.audioSig) it.audioSig = res.meta.audioSig;
         if (res.playPath && res.playPath !== it.path) {
           it.transcodePath = res.playPath;
           if (!isUserRenderedPath(it, it.playPath)) it.playPath = res.playPath;
@@ -20429,13 +22438,13 @@ async function init() {
     } else if (r && !r.canceled) toast('导入失败：' + (r.error || '格式无效'));
   });
 
-  // 2.6.0 后台静默听感学习：仅在开启自动学习且非导入空闲期才延迟启动，避免启动期 I/O 撞车
+  // 2.6.0 / 3.6.0 后台静默听感学习：推迟到启动空闲 12s 后温和启动，且用户滚屏/点播时主进程即时让出磁盘
   setTimeout(() => {
     const hasItems = state.megaMode ? ((state.megaStats && state.megaStats.total > 0) || state.megaTotal > 0) : state.items.length > 0;
     if (studioSpectralCtl && hasItems && state.perf.autoSpectral && !(studioImportMgr && studioImportMgr.isImporting())) {
-      studioSpectralCtl.scheduleIdleIndex(null, state.perf.lowSpec ? 6000 : 3000);
+      studioSpectralCtl.scheduleIdleIndex(null, state.perf.lowSpec ? 8000 : 4000);
     }
-  }, state.perf.lowSpec ? 6000 : 3500);
+  }, state.perf.lowSpec ? 10000 : 8000);
 
   initUcsEngine(sb).then((meta) => {
     if (studioWorkflowCtl) studioWorkflowCtl.refreshUcs();
@@ -20617,6 +22626,14 @@ async function init() {
         for (const b of aiEngineSwitch.querySelectorAll('.ai-eng-btn')) b.classList.toggle('active', b.dataset.aiEng === eng);
       }
       if (aiModelBar) aiModelBar.classList.toggle('hidden', isOff);
+      const aiTel = $('aiTelemetryBar');
+      if (aiTel) aiTel.classList.toggle('hidden', isOff);
+      if (isOff) {
+        toggleAiRolesDrawer(false);
+        closeAiPopMenus();
+      } else {
+        renderAiTelemetry();
+      }
       scheduleSave();
     };
     syncAiMode(state.ai.offline ? 'offline' : 'smart');
@@ -21149,6 +23166,9 @@ async function init() {
       }
     }, 60);
   }
+  // 3.6.0 启动大库空闲元数据补齐器 + 自动检测已挂载移动硬盘的 SoundBin 便携记录
+  startIdleMetaBackfill();
+  setTimeout(() => { if (studioV36Tools) void studioV36Tools.checkPortableDrivesBanner(); }, 2200);
 }
 
 init().catch((err) => {
@@ -21163,6 +23183,7 @@ let studioThemeCtl = null;
 let studioWinModeCtl = null;
 let studioVisCtl = null;
 let studioImportMgr = null;
+let studioV36Tools = null;
 let studioIconCtl = null;
 let studioAppearCtl = null;
 let studioWorkflowCtl = null;
@@ -22077,10 +24098,10 @@ async function vstScan() {
     const pickIdx = curIdx >= 0 ? String(curIdx) : '0';
     const sel = document.getElementById('vstPlugin');
     if (sel) sel.value = pickIdx;
-    vstStatus(`找到 ${vst.plugins.length} 个 64 位效果器${skippedInst ? `（已自动过滤 ${skippedInst} 个乐器/非效果插件）` : ''}`);
+    vstStatus(`就绪 · ${vst.plugins.length} 插件`);
     vstPick(pickIdx);
   } else {
-    vstStatus('这台机器上没有扫描到 64 位效果类 VST3 / AU 插件', 'err');
+    vstStatus('未检测到 64 位 VST3 / AU 效果器', 'err');
   }
 }
 
@@ -22094,7 +24115,6 @@ async function vstPick(value) {
   vst.values = {};
   vst.rawState = null;
   document.getElementById('vstParamBox').innerHTML = '';
-  // 同步高亮右侧分类库里的当前选中插件卡片
   const grid = document.getElementById('vstCatGrid');
   if (grid) {
     for (const card of grid.querySelectorAll('[data-vst-idx]')) {
@@ -22106,17 +24126,16 @@ async function vstPick(value) {
 
   nameRow.style.display = 'flex';
   document.getElementById('vstNameText').value = '';
-  // 3.2.0 命中本地 WaveShell 子插件缓存时立刻秒出列表，免重复耗时扫描
   const cache = loadVstNamesCache();
   if (Array.isArray(cache[vst.plugin]) && cache[vst.plugin].length) {
     vst.names = cache[vst.plugin];
     renderVstSubOptions('');
-    vstStatus(`已从本地缓存秒载入 ${vst.names.length} 个子插件，可在下方直接搜索`);
+    vstStatus(`已载入 ${vst.names.length} 个子插件`);
     return;
   }
   vst.name = null;
-  document.getElementById('vstName').innerHTML = '<option value="">（点「列子插件」或直接手填）</option>';
-  vstStatus('插件就绪：普通插件直接点「读参数」；壳插件（比如 Waves 15）点「列子插件」自动缓存');
+  document.getElementById('vstName').innerHTML = '<option value="">（子插件）</option>';
+  vstStatus(`就绪 · ${vst.plugins[idx]?.name || 'VST3'}`);
 }
 
 async function vstListNames(forceRefresh = false) {
@@ -22125,30 +24144,30 @@ async function vstListNames(forceRefresh = false) {
   if (!forceRefresh && Array.isArray(cache[vst.plugin]) && cache[vst.plugin].length) {
     vst.names = cache[vst.plugin];
     renderVstSubOptions(document.getElementById('vstNameText').value);
-    vstStatus(`壳插件：已载入缓存的 ${vst.names.length} 个子插件`);
+    vstStatus(`已载入 ${vst.names.length} 个子插件`);
     return;
   }
   const btn = document.getElementById('vstNames');
   btn.disabled = true;
-  vstStatus('正在列举子插件…（Waves 等壳插件首次可能需十几秒，完成后会自动缓存）', 'busy');
+  vstStatus('列举子插件中…', 'busy');
   const res = await sb.invoke('vst:names', { plugin: vst.plugin });
   btn.disabled = false;
   if (!res || !res.ok) {
-    vstStatus('列举失败：' + ((res && res.error) || '未知原因') + '（可以在右边直接手填子插件名）', 'err');
+    vstStatus('列举失败：' + ((res && res.error) || '未知原因'), 'err');
     return;
   }
   const names = (res.names || []).filter(Boolean);
-  if (!names.length) { vstStatus('这个插件没有子插件', 'err'); return; }
+  if (!names.length) { vstStatus('无子插件', 'err'); return; }
   cache[vst.plugin] = names;
   saveVstNamesCache(cache);
   vst.names = names;
   renderVstSubOptions(document.getElementById('vstNameText').value);
-  vstStatus(`壳插件：已缓存 ${names.length} 个子插件，可直接搜索或点「读参数」`);
+  vstStatus(`已缓存 ${names.length} 个子插件`);
 }
 
 async function vstLoadParams() {
   if (!vst.plugin) { vstStatus('先选插件', 'err'); return; }
-  vstStatus('正在读参数…', 'busy');
+  vstStatus('读取参数中…', 'busy');
   const res = await sb.invoke('vst:params', {
     plugin: vst.plugin,
     pluginName: vst.name,
@@ -22163,7 +24182,7 @@ async function vstLoadParams() {
     vst.values[p.name] = typeof p.value === 'number' ? p.value : p.min_value;
   }
   renderVstParams();
-  vstStatus(`${res.name || '插件'}：${vst.params.length} 个可调参数`);
+  vstStatus(`${res.name || 'VST'} · ${vst.params.length} params`);
 }
 
 function renderVstParams() {
@@ -22252,7 +24271,7 @@ async function vstOpenEditor() {
   vst.busy = true;
   vst.editorOpen = true;
   syncVstEditorButtons();
-  vstStatus('● 实时监听中：已停靠到软件内部（拖标题栏移动 · 拖边缘缩放 · 边调参按空格实时听）', 'busy');
+  vstStatus('● 实时监听中', 'busy');
 
   if (it && !it.missing) {
     if (state.currentPath !== it.path) {
@@ -22327,24 +24346,20 @@ async function vstOpenEditor() {
   const plugTitle = res.name || vst.name || baseName(vst.plugin);
   if (res.bypass || vst.bypass) {
     syncPlayerToCurrentAfterExit();
-    vstStatus(`「${plugTitle}」当前处于旁通状态，未修改音频`, 'ok');
-    renderVstDirectStateCard(plugTitle, '当前已开启旁通，未写入处理结果；关闭旁通后可重新打开原厂界面或点「重新应用」。', '已旁通');
+    vstStatus(`${plugTitle} · Bypassed`, 'ok');
+    renderVstDirectStateCard(plugTitle, 'Bypassed', '已旁通');
     return;
   }
   if (res.renderedPath && activeItem) {
     vst.lastOut = res.renderedPath;
     applyVstAudioPathToItem(activeItem, res.renderedPath, false);
     const mb = ((Number(res.renderedBytes) || 0) / 1024 / 1024).toFixed(1);
-    vstStatus(`已通过「${plugTitle}」原厂直接渲染并应用（${mb} MB，干湿 ${Math.round(vst.wetDry * 100)}%），按空格立刻试听`, 'ok');
-    renderVstDirectStateCard(
-      plugTitle,
-      `已按原厂界面调音直接渲染并替换当前试听音频（干湿 ${Math.round(vst.wetDry * 100)}%）。现在按空格试听或直接拖入 DAW，均为处理后的声音；点「还原原始」可随时恢复原文件。`,
-      '已应用'
-    );
-    toast(`已应用「${plugTitle}」，按空格试听`);
+    vstStatus(`已应用 · ${plugTitle} (${mb} MB · ${Math.round(vst.wetDry * 100)}% Wet)`, 'ok');
+    renderVstDirectStateCard(plugTitle, `${Math.round(vst.wetDry * 100)}% Wet`, '已应用');
+    toast(`已应用「${plugTitle}」`);
     return;
   }
-  vstStatus(`已保存「${plugTitle}」原厂状态`, 'ok');
+  vstStatus(`已保存 · ${plugTitle}`, 'ok');
   if (activeItem) {
     await vstRenderNow();
   }
@@ -22352,12 +24367,12 @@ async function vstOpenEditor() {
 
 async function vstRenderNow() {
   const it = currentVstItem();
-  if (!it) { vstStatus('先在列表里选一条音频', 'err'); return; }
+  if (!it) { vstStatus('请先选择音频', 'err'); return; }
   if (!vst.plugin) { vstStatus('先选插件', 'err'); return; }
   if (vst.busy) return;
   vst.busy = true;
   syncVstEditorButtons();
-  vstStatus('正在用原厂插件直接渲染…', 'busy');
+  vstStatus('渲染中…', 'busy');
   const t0 = performance.now();
   const res = await sb.invoke('vst:render', {
     plugin: vst.plugin,
@@ -22365,7 +24380,6 @@ async function vstRenderNow() {
     path: it.path,
     params: vst.values,
     rawStateBase64: vst.rawState || null,
-    // 有原厂状态且未手动拖过参数快调时，严格只走原厂 rawState
     applyParamValues: !vst.rawState || !!vst.paramsDirty,
     wetDry: vst.wetDry,
     label: vst.name || undefined,
@@ -22381,21 +24395,17 @@ async function vstRenderNow() {
   const ms = Math.round(performance.now() - t0);
   applyVstAudioPathToItem(it, res.path, false);
   const plugTitle = vst.name || baseName(vst.plugin);
-  vstStatus(`已应用「${plugTitle}」（${(res.bytes / 1024 / 1024).toFixed(1)} MB，${ms} ms，干湿 ${Math.round(vst.wetDry * 100)}%）${res.cached ? '，命中缓存' : ''}，按空格试听`, 'ok');
-  renderVstDirectStateCard(
-    plugTitle,
-    `已直接渲染并替换当前试听音频（干湿 ${Math.round(vst.wetDry * 100)}%）。按空格试听或拖入 DAW 均为处理后的声音。`,
-    '已应用'
-  );
-  toast('插件处理已应用，按空格试听');
+  vstStatus(`已应用 · ${plugTitle} (${ms} ms · ${Math.round(vst.wetDry * 100)}% Wet)`, 'ok');
+  renderVstDirectStateCard(plugTitle, `${Math.round(vst.wetDry * 100)}% Wet`, '已应用');
+  toast(`已应用「${plugTitle}」`);
 }
 
 function vstRestore() {
   const it = currentVstItem();
-  if (!it) { vstStatus('先选一条音频', 'err'); return; }
+  if (!it) { vstStatus('请先选择音频', 'err'); return; }
   applyVstAudioPathToItem(it, it.path, true);
-  vstStatus('已还原成原始素材，按空格立即听原声');
-  renderVstDirectStateCard('已还原', '当前音频已恢复为原始文件。', '原始');
+  vstStatus('已还原原始音频');
+  renderVstDirectStateCard('已还原', '', '原始');
   toast('已还原成原始音频');
 }
 
@@ -23582,8 +25592,19 @@ async function updatePerfSetting(patch) {
       if (typeof xySyncReadout === 'function') xySyncReadout();
       if (typeof xyRenderUserPresets === 'function') xyRenderUserPresets();
       if (dom.xyMenu) applyDomI18n(dom.xyMenu);
+      closeSbSelectMenu();
+      closeAiPopMenus(true);
+      renderAgentModeUi();
+      renderAgentRolesUi();
+      renderAiModelBar();
+      renderAiEffortUi();
+      renderAiTelemetry();
+      syncAllBoundedSelects();
     } catch { /* ignore */ }
-    requestAnimationFrame(() => applyDomI18n(document.body));
+    requestAnimationFrame(() => {
+      applyDomI18n(document.body);
+      syncAllBoundedSelects();
+    });
   });
   void initI18n().then((lang) => {
     syncLangControl(lang);

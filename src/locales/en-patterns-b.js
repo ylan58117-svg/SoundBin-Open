@@ -184,5 +184,79 @@ export const EN_RULES_B = [
   [/^已切换为标准性能模式$/, 'Switched to standard performance mode'],
   [/^Agent\s*流式精选出\s*(\d+)\s*条(.*)$/, 'AI streamed top $1 matches$2'],
   [/^同专辑「(.+?)」·\s*共\s*([\d,]+)\s*条音频$/, 'Album "$1" · $2 items'],
-  [/^同素材包「(.+?)」·\s*共\s*([\d,]+)\s*条音频$/, 'Pack "$1" · $2 items']
+  [/^同素材包「(.+?)」·\s*共\s*([\d,]+)\s*条音频$/, 'Pack "$1" · $2 items'],
+  // 3.6.0 Import, edit, category, FX/VST & portable catalog dynamic toasts
+  [/^流式直写 SQLite：新增\s*([\d,]+)\s*个音频$/, 'Streamed to SQLite: +$1 audio file(s)'],
+  [/^导入\s*([\d,]+)\s*个音频(.*)$/, (_, n, tail) => `Imported ${n} audio file(s)${tail
+    .replace(/，跳过\s*([\d,]+)\s*个重复/, ', skipped $1 duplicate(s)')
+    .replace(/，加入「(.+?)」/, ', added to "$1"')
+    .replace(/，归入「(.+?)」/, ', placed in "$1"')}`],
+  [/^跳过\s*([\d,]+)\s*个重复(.*)$/, (_, n, tail) => `Skipped ${n} duplicate(s)${tail
+    .replace(/，加入「(.+?)」/, ', added to "$1"')
+    .replace(/，归入「(.+?)」/, ', placed in "$1"')}`],
+  [/^已改名\s*([\d,]+)\s*条$/, 'Renamed $1 item(s)'],
+  [/^已写入\s*([\d,]+)\s*个文件(.*)$/, (_, n, tail) => `Wrote metadata to ${n} file(s)${tail
+    .replace(/，([\d,]+)\s*个失败/, ', $1 failed')
+    .replace(/，跳过\s*([\d,]+)\s*个含中文的字段/, ', skipped $1 non-ASCII field(s)')
+    .replace(/；([\d,]+)\s*个非 WAV 未处理/, '; $1 non-WAV skipped')}`],
+  [/^已导出\s*([\d,]+)\s*条到\s*(.+)$/, 'Exported $1 item(s) to $2'],
+  [/^已复制\s*([\d,]+)\s*条到「(.+?)」(.*)$/, (_, n, dest, tail) => `Copied ${n} item(s) to "${dest}"${tail.replace(/，([\d,]+)\s*条失败/, ', $1 failed')}`],
+  [/^已移动到「(.+?)」(?:（(\d+)\s*个）)?$/, (_, cat, n) => n ? `Moved ${n} item(s) to "${cat}"` : `Moved to "${cat}"`],
+  [/^已在「(.+?)」中$/, 'Already in "$1"'],
+  [/^已删除分类「(.+?)」(.*)$/, (_, cat, tail) => `Deleted category "${cat}"${tail
+    .replace(/（含\s*(\d+)\s*个子分类）/, ' (incl. $1 sub-categories)')
+    .replace(/，([\d,]+)\s*个音频一并移除/, ' and removed $1 item(s)')}`],
+  [/^已恢复分类「(.+?)」(?:，([\d,]+)\s*个音频)?$/, (_, cat, n) => n ? `Restored category "${cat}" (${n} items)` : `Restored category "${cat}"`],
+  [/^「(.+?)」是内置分类，不能删除$/, '"$1" is a built-in category and cannot be deleted'],
+  [/^已将「(.+?)」移入「(.+?)」下$/, 'Moved "$1" under "$2"'],
+  [/^已调整「(.+?)」排序$/, 'Reordered "$1"'],
+  [/^已清除\s*([\d,]+)\s*条已丢失的音频$/, 'Removed $1 missing audio item(s)'],
+  [/^已清除\s*([\d,]+)\s*个空分类$/, 'Removed $1 empty categor(y/ies)'],
+  [/^合并\s*(\d+)\s*个资料库为「(.+?)」，共\s*([\d,]+)\s*个音频$/, 'Merged $1 libraries into "$2" ($3 items)'],
+  [/^找回了\s*([\d,]+)\s*条(.*)$/, (_, n, tail) => `Found ${n} item(s)${tail
+    .replace(/，还剩\s*([\d,]+)\s*条没找到/, ', $1 still missing')
+    .replace(/，全部齐了/, ' — all recovered')}`],
+  [/^这\s*([\d,]+)\s*条还是找不到文件（盘没插上？）$/, '$1 file(s) still missing (drive unplugged?)'],
+  [/^在「(.+?)」里没对上任何一条（([\d,]+)\s*条缺失）$/, 'No matches in "$1" ($2 missing)'],
+  [/^找到了：(.+)$/, 'Found: $1'],
+  [/^还是找不到：(.+)$/, 'Still missing: $1'],
+  [/^已应用「(.+?)」(.*)$/, 'Applied "$1"$2'],
+  [/^已应用\s*·\s*(.+)$/, 'Applied · $1'],
+  [/^已保存\s*·\s*(.+)$/, 'Saved · $1'],
+  [/^就绪\s*·\s*(\d+)\s*插件$/, 'Ready · $1 plugins'],
+  [/^就绪\s*·\s*(.+)$/, 'Ready · $1'],
+  [/^已载入\s*(\d+)\s*个子插件$/, 'Loaded $1 sub-plugins'],
+  [/^已缓存\s*(\d+)\s*个子插件$/, 'Cached $1 sub-plugins'],
+  [/^已备份：(.+)$/, 'Backup saved: $1'],
+  [/^备份失败：(.+)$/, 'Backup failed: $1'],
+  [/^迁移失败：(.+)$/, 'Migration failed: $1'],
+  [/^恢复失败：(.+)$/, 'Restore failed: $1'],
+  [/^复制失败：(.+)$/, 'Copy failed: $1'],
+  [/^渲染失败：(.+)$/, 'Render failed: $1'],
+  [/^列举失败：(.+)$/, 'List failed: $1'],
+  [/^读参数失败：(.+)$/, 'Load params failed: $1'],
+  [/^悬停\s*([\d.]+)s\s*试听（手动播放优先）$/, 'Hover $1s to audition (manual playback takes priority)'],
+  [/^已保存预设[：:「](.+?)[」]?$/, 'Saved preset "$1"'],
+  [/^已更新预设[：:「](.+?)[」]?$/, 'Updated preset "$1"'],
+  [/^已删除预设[：:「](.+?)[」]?$/, 'Deleted preset "$1"'],
+  [/^已应用预设[：:「](.+?)[」]?$/, 'Applied preset "$1"'],
+  [/^已应用：(.+)$/, 'Applied: $1'],
+  [/^已更新：(.+)$/, 'Updated: $1'],
+  [/^已保存：(.+)$/, 'Saved: $1'],
+  [/^已删除：(.+)$/, 'Deleted: $1'],
+  [/^悬停试听已关闭$/, 'Hover audition off'],
+  [/^一键清理：(.+)$/, (_, rest) => 'Cleanup: ' + rest.replace('没有变化', 'no changes')],
+  [/^已连接\s*·\s*(\d+)\s*模型$/, 'Connected · $1 models'],
+  [/^可用\s*·\s*(\d+)\s*ms$/, 'Ready · $1 ms'],
+  [/^本机 CLI\s*·\s*(.+)$/, 'Local CLI · $1'],
+  [/^当前 API 余额：(.+)$/, 'API Balance: $1'],
+  [/^余额刷新失败：(.+)$/, 'Balance check failed: $1'],
+  [/^已切换至本机 CLI：(.+)$/, 'Switched to Local CLI: $1'],
+  [/^已切换至云端 API：(.+)$/, 'Switched to Cloud API: $1'],
+  [/^已启用本机 CLI（(.+?)）$/, 'Local CLI enabled ($1)'],
+  [/^已切回云端 API 接口$/, 'Switched back to Cloud API'],
+  [/^CodeBuddy 已连接，读取到\s*(\d+)\s*个可用模型$/, 'CodeBuddy connected ($1 models available)'],
+  [/^已套用三模型分工：(.+)$/, 'Applied 3-model roles: $1'],
+  [/^多 Agent 分工配置已保存$/, 'Multi-agent role settings saved'],
+  [/^检测到硬盘\s*(.+?)\s*的 SoundBin 便携记录（(.+?)）$/, (_, root, meta) => `Portable SoundBin catalog detected on ${root} (${meta.replace(/\s*条/g, ' items').replace(/\s*分类/g, ' categories')})`]
 ];
