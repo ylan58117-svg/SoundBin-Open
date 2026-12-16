@@ -258,5 +258,8 @@ export const EN_RULES_B = [
   [/^CodeBuddy 已连接，读取到\s*(\d+)\s*个可用模型$/, 'CodeBuddy connected ($1 models available)'],
   [/^已套用三模型分工：(.+)$/, 'Applied 3-model roles: $1'],
   [/^多 Agent 分工配置已保存$/, 'Multi-agent role settings saved'],
-  [/^检测到硬盘\s*(.+?)\s*的 SoundBin 便携记录（(.+?)）$/, (_, root, meta) => `Portable SoundBin catalog detected on ${root} (${meta.replace(/\s*条/g, ' items').replace(/\s*分类/g, ' categories')})`]
+  [/^检测到硬盘\s*(.+?)\s*的 SoundBin 便携记录（(.+?)）$/, (_, root, meta) => `Portable SoundBin catalog detected on ${root} (${meta.replace(/\s*条/g, ' items').replace(/\s*分类/g, ' categories')})`],
+  [/^检索历史（(\d+)\s*条，每次检索自动记，点一条回到那次的结果）$/, 'Search History ($1 — auto-saved, click to restore)'],
+  [/^已保存（(\d+)\s*条，点一条就回到那次的搜索结果）$/, 'Saved Searches ($1 — click to restore)'],
+  [/^回到\s*(.+?)\s*的检索：(.+?)\s*·\s*(\d+)\s*条(.*)$/, (_, when, q, n, tail) => `Restored ${when} search: ${q} · ${n} items${tail ? tail.replace(/，(\d+)\s*条已不在库里/, ' ($1 no longer in library)') : ''}`]
 ];

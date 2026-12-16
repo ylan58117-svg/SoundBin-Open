@@ -2141,6 +2141,7 @@ body.dock-docked #aiScrim {
 .ai-results { display: flex; flex-direction: column; gap: 2px; margin-top: 12px; }
 .ai-row {
   position: relative;
+  flex: 0 0 auto;
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr) 34px;
   gap: 8px;
@@ -2520,57 +2521,106 @@ body.dock-docked .fx-mini.on .fx-mini-body { display: none; }
   display: none;
 }
 
-/* 语义检索历史 */
+/* 语义检索历史（3.6.1 禁止被 flex 压扁 + 突出显示检索词与时间元信息） */
 .ai-hist-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 11.5px;
   color: var(--tx-3);
-  padding: 2px 2px 8px;
+  padding: 2px 2px 6px;
 }
-.ai-hist-clear { margin-left: auto; }
+.ai-hist-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.4;
+}
+.ai-hist-clear { margin-left: auto; flex: 0 0 auto; }
 .ai-hist-row {
+  flex: 0 0 auto;
   display: flex;
   align-items: stretch;
-  gap: 6px;
+  gap: 0;
+  min-height: 54px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  margin-bottom: 6px;
+  margin-bottom: 0;
   background: var(--bg-1);
   overflow: hidden;
+  transition: border-color .14s ease, background .14s ease;
 }
-.ai-hist-row:hover { border-color: var(--accent-dim); }
+.ai-hist-row:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--bg-2) 78%, var(--bg-1));
+}
 .ai-hist-main {
   appearance: none;
   border: 0;
   background: transparent;
+  color: var(--tx-1);
   text-align: left;
   flex: 1 1 auto;
-  padding: 7px 9px;
+  padding: 9px 11px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  align-items: stretch;
+  justify-content: center;
+  gap: 4px;
   min-width: 0;
+  overflow: hidden;
 }
 .ai-hist-q {
-  color: var(--tx);
-  font-size: 12.5px;
+  flex: 0 0 auto;
+  display: block;
+  width: 100%;
+  min-height: 18px;
+  color: var(--tx-1);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.38;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ai-hist-meta { color: var(--tx-3); font-size: 11px; }
+.ai-hist-meta {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  color: var(--tx-3);
+  font-size: 11px;
+  line-height: 1.3;
+}
+.ai-hist-time { color: var(--tx-2); font-size: 10.5px; }
+.ai-hist-info { color: var(--tx-3); }
+.ai-hist-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-2));
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+}
 .ai-hist-del {
   appearance: none;
+  flex: 0 0 30px;
   border: 0;
   border-left: 1px solid var(--line);
   background: transparent;
   color: var(--tx-3);
-  width: 26px;
+  width: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
-  font-size: 13px;
+  font-size: 14px;
 }
 .ai-hist-del:hover { color: var(--danger, #ff6b6b); background: var(--bg-2); }
 

@@ -425,5 +425,14 @@ export const EN_STUDIO_B = {
   '连接失败': 'Connection Failed',
   '测试中…': 'Testing…',
   '测试失败': 'Test Failed',
-  '不可用': 'Unavailable'
+  '不可用': 'Unavailable',
+  '看图': 'Vision',
+  '画面描述': 'Scene',
+  '（未命名的检索）': '(Untitled search)',
+  '还没有检索过。检索一次就会自动记在这里。': 'No search history yet. Searches are recorded here automatically.',
+  '还没有保存过检索。检索完点「保存」就会存到这里。': 'No saved searches yet. Click "Save" after a search to bookmark it here.',
+  '从历史里删掉这条': 'Remove from history',
+  '从「已保存」里删掉这条': 'Remove from saved',
+  '检索历史已清空': 'Search history cleared',
+  '已清空「已保存」': 'Saved searches cleared'
 };

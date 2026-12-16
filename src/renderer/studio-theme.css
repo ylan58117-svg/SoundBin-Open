@@ -5229,6 +5229,9 @@ body:has(.settings-scrim:not(.hidden)) .import-float:not(.expanded) {
   overflow-x: hidden !important;
   overflow-y: auto;
 }
+#aiResults > * {
+  flex-shrink: 0;
+}
 #aiResults .ai-row {
   border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
 }

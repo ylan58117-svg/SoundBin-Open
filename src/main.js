@@ -303,6 +303,43 @@ async function serveFile(filePath, rangeHeader) {
 // Bumped whenever the peak layout/producer changes: a mismatch silently
 // invalidates every cached file, which is cheaper than tracking a schema.
 const PEAK_MAGIC = 'SBP4';
+const PEAK_MEM_LRU = new Map();
+const PEAK_MEM_MAX_ITEMS = 36;
+const PEAK_MEM_MAX_BYTES = 32 * 1024 * 1024;
+let peakMemBytes = 0;
+
+function peakMemByteSize(p) {
+  if (!p || !p.data) return 0;
+  return (p.data.byteLength || 0) + (Array.isArray(p.zcr) ? p.zcr.length * 8 : 0) + 128;
+}
+
+function peakMemGet(key) {
+  const hit = PEAK_MEM_LRU.get(key);
+  if (!hit) return null;
+  PEAK_MEM_LRU.delete(key);
+  PEAK_MEM_LRU.set(key, hit);
+  return hit;
+}
+
+function peakMemSet(key, peaks) {
+  if (!key || !peaks || !peaks.data) return;
+  const sz = peakMemByteSize(peaks);
+  if (sz > PEAK_MEM_MAX_BYTES / 2) return;
+  const prev = PEAK_MEM_LRU.get(key);
+  if (prev) {
+    peakMemBytes = Math.max(0, peakMemBytes - peakMemByteSize(prev));
+    PEAK_MEM_LRU.delete(key);
+  }
+  PEAK_MEM_LRU.set(key, peaks);
+  peakMemBytes += sz;
+  while (PEAK_MEM_LRU.size > PEAK_MEM_MAX_ITEMS || peakMemBytes > PEAK_MEM_MAX_BYTES) {
+    const oldestKey = PEAK_MEM_LRU.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldVal = PEAK_MEM_LRU.get(oldestKey);
+    PEAK_MEM_LRU.delete(oldestKey);
+    peakMemBytes = Math.max(0, peakMemBytes - peakMemByteSize(oldVal));
+  }
+}
 
 function peakCachePath(key) {
   const bucket = String(key || '00').slice(0, 2);
@@ -314,6 +351,8 @@ function legacyPeakCachePath(key) {
 }
 
 async function loadPeakCache(key) {
+  const memHit = peakMemGet(key);
+  if (memHit) return memHit;
   let file = peakCachePath(key);
   let buf = null;
   try {
@@ -339,7 +378,9 @@ async function loadPeakCache(key) {
       const zBuf = Buffer.from(buf.subarray(zcrOff, zcrOff + zcrCount * 4));
       zcr = Array.from(new Float32Array(zBuf.buffer, zBuf.byteOffset, zcrCount));
     }
-    return { binsPerSecond, channels, bins, data, zcr };
+    const parsed = { binsPerSecond, channels, bins, data, zcr };
+    peakMemSet(key, parsed);
+    return parsed;
   } catch {
     return null;
   }
@@ -392,6 +433,14 @@ async function pruneCacheLru(maxMB = 2048) {
 
 async function savePeakCache(key, peaks) {
   try {
+    peakMemSet(key, {
+      binsPerSecond: peaks.binsPerSecond,
+      channels: peaks.channels,
+      bins: peaks.bins,
+      data: peaks.data,
+      zcr: Array.isArray(peaks.zcr) ? peaks.zcr : null,
+      layout: peaks.layout || null
+    });
     const head = Buffer.alloc(20);
     head.write(PEAK_MAGIC, 0, 'latin1');
     head.writeUInt32LE(peaks.binsPerSecond, 4);
@@ -624,10 +673,11 @@ function peaksInWorker(pcm, mode = 'peaks', priority = null) {
   const prio = priority || (mode === 'spectral' ? 'low' : 'high');
   return new Promise((resolve) => {
     if (prio === 'high') {
-      // 3.6.0 连切大文件防积压：若高优队列已有过时未启动的同类 peaks 请求，直接作废旧请求释放通道
+      // 3.6.0 连切大文件防积压：若高优队列已有过时未启动的同类 peaks 请求，作废其他路径的旧请求（绝不误杀同路径）
+      const myPath = pcm && pcm.path;
       if (mode === 'peaks' && peakHighQueue.length >= 2) {
         for (let i = peakHighQueue.length - 1; i >= 0; i--) {
-          if (peakHighQueue[i].mode === 'peaks') {
+          if (peakHighQueue[i].mode === 'peaks' && (!myPath || peakHighQueue[i].pcm?.path !== myPath)) {
             const stale = peakHighQueue.splice(i, 1)[0];
             if (stale && stale.resolve) stale.resolve({ ok: false, reason: 'superseded', error: 'superseded' });
           }
@@ -639,6 +689,51 @@ function peaksInWorker(pcm, mode = 'peaks', priority = null) {
     }
     pumpPeakQueue();
   });
+}
+
+const peakAnalyzeInflight = new Map();
+let peakWarmSeq = 0;
+
+async function warmPeakCacheBatch(paths, { maxFiles = 12, maxBytes = 96 << 20 } = {}) {
+  const list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p).slice(0, Math.min(20, Math.max(1, Number(maxFiles) || 12))) : [];
+  if (!list.length) return { ok: true, warmed: 0, cached: 0 };
+  const mySeq = ++peakWarmSeq;
+  let warmed = 0;
+  let cached = 0;
+  for (const fp of list) {
+    if (mySeq !== peakWarmSeq || scanJobs.size > 0) break;
+    while ((isUserDiskBusy() || activeHighPeaks > 0) && mySeq === peakWarmSeq && scanJobs.size === 0) {
+      await new Promise((r) => setTimeout(r, 180));
+    }
+    if (mySeq !== peakWarmSeq || scanJobs.size > 0) break;
+    if (peakAnalyzeInflight.has(fp)) continue;
+    try {
+      const stat = await withTimeout(fsp.stat(fp).catch(() => null), 3000, null);
+      if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > maxBytes) continue;
+      const key = audio.cacheKey(fp, stat.size, stat.mtimeMs);
+      const hit = await loadPeakCache(key);
+      if (hit) { cached++; continue; }
+      const info = await withTimeout(audio.inspect(fp).catch(() => null), 3500, null);
+      if (!info || !info.ok || info.kind !== 'pcm' || !info.pcm) continue;
+      if (mySeq !== peakWarmSeq || activeHighPeaks > 0) continue;
+      const pcm = info.pcm;
+      pcm.path = fp;
+      const r = await peaksInWorker(pcm, 'peaks', 'low');
+      if (r && r.ok && r.data) {
+        await savePeakCache(key, {
+          binsPerSecond: r.peaks.binsPerSecond,
+          channels: r.peaks.channels,
+          bins: r.peaks.bins,
+          zcr: r.peaks.zcr || null,
+          layout: r.peaks.layout || pcm.layout || null,
+          data: r.data
+        });
+        warmed++;
+      }
+    } catch { /* best-effort background warm */ }
+    if (isLowSpec()) await new Promise((r) => setTimeout(r, 40));
+  }
+  return { ok: true, warmed, cached };
 }
 
 async function analyze(filePath, opts = {}) {
@@ -2565,11 +2660,26 @@ ipcMain.handle('audio:probe-batch', async (_e, payload) => {
   return results;
 });
 
-// 波形峰值：命中缓存就只读缓存，没有才把负载读一遍（在工作线程里算）。
+// 波形峰值：命中内存/磁盘缓存就秒返，没有才把负载读一遍（同路径并发去重，在工作线程里算）。
 ipcMain.handle('audio:peaks', (_e, filePath) => {
   if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
   markUserDiskActivity(2500);
-  return analyze(filePath, { peaks: true });
+  const existing = peakAnalyzeInflight.get(filePath);
+  if (existing) return existing;
+  const p = analyze(filePath, { peaks: true }).finally(() => {
+    if (peakAnalyzeInflight.get(filePath) === p) peakAnalyzeInflight.delete(filePath);
+  });
+  peakAnalyzeInflight.set(filePath, p);
+  return p;
+});
+
+// 3.6.1 AI 检索结果静默低优预热波形缓存（遇用户点击/播放立刻让路，绝不抢磁盘）
+ipcMain.handle('audio:peaks-warm', (_e, payload) => {
+  const paths = Array.isArray(payload) ? payload : (Array.isArray(payload?.paths) ? payload.paths : []);
+  const maxFiles = (payload && typeof payload === 'object' && !Array.isArray(payload)) ? payload.maxFiles : 12;
+  const maxBytes = (payload && typeof payload === 'object' && !Array.isArray(payload)) ? payload.maxBytes : (96 << 20);
+  void warmPeakCacheBatch(paths, { maxFiles, maxBytes }).catch(() => {});
+  return { ok: true, queued: Math.min(paths.length, Math.min(20, Math.max(1, Number(maxFiles) || 12))) };
 });
 
 // 2.8.0 非 PCM（MP3/FLAC/OGG/M4A）首次浏览器解码后回写波形峰值到磁盘缓存

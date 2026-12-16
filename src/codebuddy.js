@@ -314,7 +314,7 @@ async function openConnection(origin) {
   if (!connId) throw new Error('ACP connect 未返回 connectionId');
   await acpRpc(origin, connId, 'initialize', {
     protocolVersion: 1,
-    clientInfo: { name: 'SoundBin', version: '3.6.0' },
+    clientInfo: { name: 'SoundBin', version: '3.6.1' },
     clientCapabilities: {}
   }, { timeoutMs: 12000 });
   return connId;

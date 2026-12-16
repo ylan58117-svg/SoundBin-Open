@@ -12,7 +12,7 @@
 > 複数のドライブに散らばった膨大な効果音をひとつの高速ワークスペースに集約——ミリ秒検索、非破壊リアルタイム加工、UCS 準拠リネーム、そのまま DAW タイムラインへドラッグ＆ドロップ。
 > **コピーなしのインデックス取り込み。元ファイルは 1 バイトも変更しません。**
 
-[![Version](https://img.shields.io/badge/version-3.6.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.6.1-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20Portable-0078d4)](#インストールとクイックスタート)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-5言語整理と安全なコピー書き出し)

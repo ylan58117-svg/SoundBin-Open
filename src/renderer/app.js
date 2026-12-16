@@ -366,8 +366,9 @@ const state = {
   infoOpen: false,
   // 3.2.0 信息栏严格跟随顶部「信息」按钮状态：关闭时不自动弹出，点亮时点击任意音频实时联动更新
   autoInfo: false,
-  // 鼠停即试听：默认开，可以在设置里关（存进 settings）
-  hoverAudition: true,
+  // 鼠停即试听：3.6.1 起默认关闭，可在设置里随时开启（存进 settings）
+  hoverAudition: false,
+  hoverAuditionExplicit: false,
   // 3.2.0 悬停可接管手动点击播放：鼠标停到另一行超过延迟即可无缝切歌，移出列表调波形仍不断播
   hoverTakeover: true,
   // 悬停多久开始播（秒）。用户可调，默认 0.3
@@ -472,7 +473,7 @@ const settings = {
       sampler: { ...state.sampler },
       dock: { enabled: state.dock.enabled, edge: state.dock.edge, width: state.dock.width },
       ai: { keepLocal: !!state.ai.keepLocal, offline: !!state.ai.offline },
-      ui: { autoInfo: !!state.autoInfo, sideW: Math.round(state.sideW), sideWNarrow: Math.round(state.sideWNarrow || 132), hoverAudition: !!state.hoverAudition, hoverTakeover: state.hoverTakeover !== false, hoverDelay: Number(state.hoverDelay) || 0.3 }
+      ui: { autoInfo: !!state.autoInfo, sideW: Math.round(state.sideW), sideWNarrow: Math.round(state.sideWNarrow || 132), hoverAudition: !!state.hoverAudition, hoverAuditionExplicit: !!state.hoverAuditionExplicit, hoverTakeover: state.hoverTakeover !== false, hoverDelay: Number(state.hoverDelay) || 0.3 }
     };
   }
 };
@@ -2982,10 +2983,13 @@ async function ensureMegaPage(pageIdx, { seq = megaQuerySeq } = {}) {
       if (oldest !== undefined) {
         const evicted = megaPageCache.get(oldest) || [];
         megaPageCache.delete(oldest);
-        // 同步裁剪 state.byPath（保留当前播放/焦点/选中/待写脏条目，保证长时间滚动百万库内存恒定）
+        // 同步裁剪 state.byPath（保留当前播放/焦点/选中/待写脏条目/当前 AI 检索结果，防止翻页淘汰造成波形/元数据分裂）
+        const aiKeep = state.ai && Array.isArray(state.ai.results) && state.ai.results.length
+          ? new Set(state.ai.results.map((r) => r && r.item && r.item.path).filter(Boolean))
+          : null;
         for (const ev of evicted) {
           if (!ev || !ev.path) continue;
-          if (ev.path === state.currentPath || ev.path === state.focusPath || state.selection.has(ev.path) || pendingDirtyPaths.has(ev.path)) continue;
+          if (ev.path === state.currentPath || ev.path === state.focusPath || state.selection.has(ev.path) || pendingDirtyPaths.has(ev.path) || (aiKeep && aiKeep.has(ev.path))) continue;
           state.byPath.delete(ev.path);
           lastSavedItemJson.delete(ev.path);
         }
@@ -7098,7 +7102,32 @@ const PEAKS_KEEP = 8;
 const peaksOrder = [];
 const peaksInflight = new Map();
 
+/** 3.6.1 规范化大库条目引用：确保任何入口（AI 检索 / 历史恢复 / 列表点击）始终与 state.byPath 指向同一份 live 实例 */
+function resolveLiveItem(it) {
+  if (!it || !it.path) return it;
+  const live = state.byPath.get(it.path);
+  if (!live) {
+    state.byPath.set(it.path, it);
+    return it;
+  }
+  if (live !== it) {
+    if (it.meta && (!live.meta || !live.meta.duration || !live.meta.container)) {
+      live.meta = { ...(it.meta || {}), ...(live.meta || {}) };
+    }
+    if (it.size && !live.size) live.size = it.size;
+    if (it.mtimeMs && !live.mtimeMs) live.mtimeMs = it.mtimeMs;
+    if (it.peaks && !live.peaks) {
+      live.peaks = it.peaks;
+      live.peaksState = 'ready';
+    }
+    if (it.analysis === 'ready' && live.analysis !== 'ready') live.analysis = 'ready';
+    if (it.playPath && it.playPath !== it.path && !live.playPath) live.playPath = it.playPath;
+  }
+  return live;
+}
+
 function requestAnalysis(it, priority = false) {
+  it = resolveLiveItem(it);
   if (!it || it.analysis === 'ready' || it.analysis === 'failed') return;
   if (priority) {
     // 3.6.0 用户点击试听：即使该条目已被慢速滚屏批次标为 loading，也立即走直通高优通道秒出元数据！
@@ -7169,31 +7198,37 @@ async function runAnalysis(it, priority = false) {
     return;
   }
 
-  it.meta = { ...(it.meta || {}), ...(res.meta || {}) };
-  // 3.6.0 同步回写文件大小、mtime 与音频载荷指纹，彻底修复大库极速导入后「大小」列永久显示 —
-  if (res.meta) {
-    if (Number(res.meta.size) > 0) it.size = Number(res.meta.size);
-    if (Number(res.meta.mtimeMs) > 0) it.mtimeMs = Number(res.meta.mtimeMs);
-    if (res.meta.audioSig) it.audioSig = res.meta.audioSig;
+  const live = state.byPath.get(it.path) || it;
+  const targets = live !== it ? [it, live] : [it];
+  for (const t of targets) {
+    t.meta = { ...(t.meta || {}), ...(res.meta || {}) };
+    // 3.6.0 同步回写文件大小、mtime 与音频载荷指纹，彻底修复大库极速导入后「大小」列永久显示 —
+    if (res.meta) {
+      if (Number(res.meta.size) > 0) t.size = Number(res.meta.size);
+      if (Number(res.meta.mtimeMs) > 0) t.mtimeMs = Number(res.meta.mtimeMs);
+      if (res.meta.audioSig) t.audioSig = res.meta.audioSig;
+    }
+    if (res.playPath && res.playPath !== t.path) {
+      t.transcodePath = res.playPath;
+      if (!isUserRenderedPath(t, t.playPath)) t.playPath = res.playPath;
+    }
+    t.needsTranscode = !!res.needsTranscode || /\.(aif|aiff|aifc)$/i.test(t.path || '');
+    t.analysis = 'ready';
+    t._probeRetries = 0;
+    rebuildHaystack(t);
   }
-  if (res.playPath && res.playPath !== it.path) {
-    it.transcodePath = res.playPath;
-    if (!isUserRenderedPath(it, it.playPath)) it.playPath = res.playPath;
-  }
-  it.needsTranscode = !!res.needsTranscode || /\.(aif|aiff|aifc)$/i.test(it.path || '');
-  it.analysis = 'ready';
-  it._probeRetries = 0;
-  rebuildHaystack(it);
-  pendingDirtyPaths.add(it.path);
-  pendingDirtyItems.set(it.path, it);
+  if (state.currentPath === live.path && state.byPath.get(live.path) !== live) state.byPath.set(live.path, live);
+  pendingDirtyPaths.add(live.path);
+  pendingDirtyItems.set(live.path, live);
   if (state.megaMode) scheduleSave();
+  if (typeof patchAiRowMeta === 'function') patchAiRowMeta(live.path);
 
   scheduleRender();
   scheduleStats();
   // 正在看的这条：顺手把波形也取过来（进视口时已经排过队，这里不重复）
-  if (state.currentPath === it.path) {
-    ensurePeaks(it);
-    refreshWaveIfCurrent(it);
+  if (state.currentPath === live.path) {
+    ensurePeaks(live);
+    refreshWaveIfCurrent(live);
   }
 }
 
@@ -7202,6 +7237,7 @@ async function runAnalysis(it, priority = false) {
  * 「当前选中 / 要播 / 要算相似度」的素材调用。
  */
 function ensurePeaks(it) {
+  it = resolveLiveItem(it);
   if (!it || it.missing) return Promise.resolve(null);
   const needPlayWav = needsNativePlayTranscode(it) && (!it.playPath || it.playPath === it.path);
   if (it.peaks && it.peaks.data && !needPlayWav) {
@@ -7216,85 +7252,112 @@ function ensurePeaks(it) {
   // 于是无限递归（RangeError: Maximum call stack size exceeded），整个界面卡死。
   it.peaksState = 'loading';
 
-  const job = (async () => {
+  let job = null;
+  job = (async () => {
     let res;
     try {
       res = await sb.invoke('audio:peaks', it.path);
     } catch (err) {
       res = { ok: false, reason: String(err) };
     }
+    const live = state.byPath.get(it.path) || it;
+    const targets = live !== it ? [it, live] : [it];
     if (!res || res.ok === false) {
+      if (peaksInflight.get(it.path) === job) peaksInflight.delete(it.path);
       if (res && res.reason === 'superseded') {
-        // 3.6.0 被更新的切歌请求抢占：退回 idle，切回来时无感重试
-        it.peaksState = 'idle';
-        refreshWaveIfCurrent(it);
+        // 3.6.1 先移除 inflight 再决定是否自动补拉，根治 superseded 后波形永久卡在「正在解析波形…」
+        for (const t of targets) t.peaksState = 'idle';
+        if (state.currentPath === it.path && !live.peaks) {
+          setTimeout(() => {
+            const cur = state.byPath.get(it.path) || live;
+            if (state.currentPath === it.path && cur && !cur.peaks && !peaksInflight.has(it.path)) {
+              ensurePeaks(cur);
+            }
+          }, 40);
+        }
+        refreshWaveIfCurrent(live);
         return null;
       }
-      if (state.currentPath === it.path && !it._peakRetried && res?.reason !== 'missing' && res?.reason !== 'unsupported') {
-        it._peakRetried = true;
-        it.peaksState = 'idle';
+      if (state.currentPath === it.path && !live._peakRetried && res?.reason !== 'missing' && res?.reason !== 'unsupported') {
+        live._peakRetried = true;
+        for (const t of targets) t.peaksState = 'idle';
         setTimeout(() => {
-          if (state.currentPath === it.path && !it.peaks && !peaksInflight.has(it.path)) ensurePeaks(it);
+          const cur = state.byPath.get(it.path) || live;
+          if (state.currentPath === it.path && cur && !cur.peaks && !peaksInflight.has(it.path)) ensurePeaks(cur);
         }, 260);
-        refreshWaveIfCurrent(it);
+        refreshWaveIfCurrent(live);
         return null;
       }
-      it.peaksState = 'failed';
-      refreshWaveIfCurrent(it);
+      for (const t of targets) t.peaksState = 'failed';
+      refreshWaveIfCurrent(live);
       return null;
     }
-    it._peakRetried = false;
+    live._peakRetried = false;
     if (res.meta) {
-      const prev = it.meta || {};
-      it.meta = {
-        ...prev,
-        duration: prev.duration || res.meta.duration || 0,
-        channels: prev.channels || res.meta.channels || 0,
-        sampleRate: prev.sampleRate || res.meta.sampleRate || 0,
-        bitDepth: prev.bitDepth || res.meta.bitDepth || 0,
-        size: prev.size || res.meta.size || 0,
-        mtimeMs: prev.mtimeMs || res.meta.mtimeMs || 0
-      };
-      if (!it.size && Number(res.meta.size) > 0) it.size = Number(res.meta.size);
-      if (!it.mtimeMs && Number(res.meta.mtimeMs) > 0) it.mtimeMs = Number(res.meta.mtimeMs);
+      for (const t of targets) {
+        const prev = t.meta || {};
+        t.meta = {
+          ...res.meta,
+          ...prev,
+          container: prev.container || res.meta.container || '',
+          codec: prev.codec || res.meta.codec || '',
+          isBWF: prev.isBWF || res.meta.isBWF || false,
+          channelLayout: prev.channelLayout || res.meta.channelLayout || null,
+          duration: prev.duration || res.meta.duration || 0,
+          channels: prev.channels || res.meta.channels || 0,
+          sampleRate: prev.sampleRate || res.meta.sampleRate || 0,
+          bitDepth: prev.bitDepth || res.meta.bitDepth || 0,
+          size: prev.size || res.meta.size || 0,
+          mtimeMs: prev.mtimeMs || res.meta.mtimeMs || 0
+        };
+        if (!t.size && Number(res.meta.size) > 0) t.size = Number(res.meta.size);
+        if (!t.mtimeMs && Number(res.meta.mtimeMs) > 0) t.mtimeMs = Number(res.meta.mtimeMs);
+      }
+      if (typeof patchAiRowMeta === 'function') patchAiRowMeta(live.path);
     }
     if (res.playPath && res.playPath !== it.path) {
-      it.transcodePath = res.playPath;
-      if (!isUserRenderedPath(it, it.playPath)) it.playPath = res.playPath;
+      for (const t of targets) {
+        t.transcodePath = res.playPath;
+        if (!isUserRenderedPath(t, t.playPath)) t.playPath = res.playPath;
+      }
     }
     if (res.kind === 'browser' && !(res.peaks && res.peaks.data)) {
-      it.peaksState = 'pending';
-      refreshWaveIfCurrent(it);
+      for (const t of targets) t.peaksState = 'pending';
+      refreshWaveIfCurrent(live);
       try {
-        await computeBrowserPeaks(it);
+        await computeBrowserPeaks(live);
+        if (live !== it && live.peaks) { it.peaks = live.peaks; it.peaksState = 'ready'; }
       } catch {
-        it.peaksState = 'failed';
+        for (const t of targets) t.peaksState = 'failed';
       }
-      refreshWaveIfCurrent(it);
-      return it.peaks || null;
+      refreshWaveIfCurrent(live);
+      return live.peaks || null;
     }
     if (res.peaks && res.peaks.data) {
-      it.peaks = res.peaks;
-      it.peaksState = 'ready';
-      ensureFingerprint(it);
-      touchPeaks(it);
+      for (const t of targets) {
+        t.peaks = res.peaks;
+        t.peaksState = 'ready';
+      }
+      if (state.currentPath === live.path && state.byPath.get(live.path) !== live) state.byPath.set(live.path, live);
+      ensureFingerprint(live);
+      touchPeaks(live);
       scheduleRender();
       scheduleStats();
-      refreshWaveIfCurrent(it);
-      if (state.currentPath === it.path && state.skipSilence && !trimmableClip(it)) {
-        const sk = getLeadingSilenceOffset(it);
+      refreshWaveIfCurrent(live);
+      if (state.currentPath === live.path && state.skipSilence && !trimmableClip(live)) {
+        const sk = getLeadingSilenceOffset(live);
         player.setSilenceOffset(sk);
         if (sk > 0.025 && state.playing && !player.paused && (player.currentTime || 0) < sk - 0.015) {
           player.seek(sk);
         }
       }
-      return it.peaks;
+      return live.peaks;
     }
-    it.peaksState = 'failed';
-    refreshWaveIfCurrent(it);
+    for (const t of targets) t.peaksState = 'failed';
+    refreshWaveIfCurrent(live);
     return null;
   })().finally(() => {
-    peaksInflight.delete(it.path);
+    if (peaksInflight.get(it.path) === job) peaksInflight.delete(it.path);
   });
 
   peaksInflight.set(it.path, job);
@@ -7913,6 +7976,7 @@ function refreshWaveIfCurrent(it) {
 }
 
 async function selectItem(it, { play = true } = {}) {
+  it = resolveLiveItem(it);
   if (!it) return;
   state.focusPath = it.path;
   if (!state.selection.has(it.path)) {
@@ -8319,6 +8383,7 @@ async function exportAllSplitChannels(it) {
 }
 
 async function playItem(it) {
+  it = resolveLiveItem(it);
   if (!it) return;
   if (studioAbCtl && studioAbCtl.isActive() && !hoverPlayIntent) {
     if (it.missing) { toast('文件已不在原位置: ' + it.name); return; }
@@ -8338,6 +8403,8 @@ async function playItem(it) {
     return;
   }
   const playSeq = (window.__sbPlaySeq = (window.__sbPlaySeq || 0) + 1);
+  if (state.byPath.get(it.path) !== it) state.byPath.set(it.path, it);
+  const wasSamePath = state.currentPath === it.path;
   if (it.analysis !== 'ready') {
     // Ensure metadata before we touch the player.
     requestAnalysis(it, true);
@@ -8355,6 +8422,8 @@ async function playItem(it) {
     if (playSeq !== window.__sbPlaySeq) return;
     if (hoverPlayIntent && dragOutActive) return;
   } else if (!it.peaks) {
+    // 3.6.1 先设定 currentPath 再触发 ensurePeaks，确保内存/磁盘峰值秒命中时立刻刷新波形画布
+    state.currentPath = it.path;
     ensurePeaks(it);
   }
 
@@ -8411,7 +8480,7 @@ async function playItem(it) {
   }
 
   // Already loaded? just resume.
-  if (state.currentPath === it.path && player.url === url) {
+  if (wasSamePath && player.url === url) {
     if (!player.paused) return;
     if (player.clipActive && playheadOutsideClip()) player.seek(player.clipStart);
     else if (!player.clipActive && skipStart > 0.025 && ((player.currentTime || 0) < skipStart - 0.015 || (player.duration > 0 && (player.currentTime || 0) >= player.duration - 0.02))) {
@@ -8621,12 +8690,19 @@ function updateTransport() {
 // Waveform panel
 // ---------------------------------------------------------------------------
 let wavePanelBusy = false;
+let wavePanelPending = false;
 function updateWavePanel() {
-  // 防重入：ensurePeaks 的进度回调会再进这里，不挡会递归（栈溢出 → 界面卡死/黑屏）
-  if (wavePanelBusy) return;
+  // 防重入：ensurePeaks 的进度回调会再进这里，若重入则记脏并在本轮结束后立刻补刷一次（不丢更新）
+  if (wavePanelBusy) {
+    wavePanelPending = true;
+    return;
+  }
   wavePanelBusy = true;
   try {
-    updateWavePanelInner();
+    do {
+      wavePanelPending = false;
+      updateWavePanelInner();
+    } while (wavePanelPending);
   } finally {
     wavePanelBusy = false;
   }
@@ -8699,8 +8775,8 @@ function updateWavePanelInner() {
         (it.peaksState === 'failed' ? '波形解析失败（点击重试）' : '正在解析波形…'));
     dom.waveHint.classList.toggle('retryable', it.peaksState === 'failed' && !it.missing && it.analysis !== 'failed');
     wave.setData(null, m.duration || 0);
-    // 波形是按需算的：选中一条就顺手取（缓存命中时是毫秒级的）；失败态不再死循环重试，允许点击重试
-    if (!it.missing && it.analysis !== 'failed' && it.peaksState !== 'loading' && it.peaksState !== 'failed' && !peaksInflight.has(it.path)) {
+    // 波形是按需算的：选中一条就顺手取（缓存命中时是毫秒级的）；仅当确有 inflight 请求时视为 loading，杜绝僵尸 loading 态
+    if (!it.missing && it.analysis !== 'failed' && it.peaksState !== 'failed' && !(it.peaksState === 'loading' && peaksInflight.has(it.path)) && !peaksInflight.has(it.path)) {
       ensurePeaks(it);
     }
   }
@@ -13968,6 +14044,128 @@ async function aiAnalyzeImage(query) {
   return { ok: true, ...parsed, ms: r.ms };
 }
 
+function formatAiWhyText(r) {
+  const bits = [];
+  if (r.reason) bits.push(r.reason);
+  else if (Array.isArray(r.reasons) && r.reasons.length) bits.push(r.reasons.join(' · '));
+  if (r.local) bits.push(tr('本地命中'));
+  const live = (r.item && state.byPath.get(r.item.path)) || r.item;
+  const meta = (live && live.meta) || {};
+  if (Number.isFinite(meta.duration) && meta.duration > 0) bits.push(fmtDur(meta.duration));
+  if (meta.sampleRate) bits.push((meta.sampleRate / 1000).toFixed(1) + 'k');
+  if (meta.channels) bits.push(meta.channels === 1 ? tr('单声道') : meta.channels + ' ch');
+  return bits.join(' · ');
+}
+
+function patchAiRowMeta(filePath) {
+  if (!filePath || state.ai.histView !== 'none') return;
+  const box = $('aiResults');
+  if (!box) return;
+  const rec = (state.ai.results || []).find((r) => r && r.item && r.item.path === filePath);
+  if (!rec) return;
+  const live = state.byPath.get(filePath);
+  if (live) rec.item = live;
+  for (const row of box.querySelectorAll('.ai-row')) {
+    if (row.dataset.path !== filePath) continue;
+    const why = row.querySelector('.ai-why');
+    if (why) {
+      const txt = formatAiWhyText(rec);
+      why.textContent = txt;
+      why.classList.toggle('hidden', !txt);
+    }
+    break;
+  }
+}
+
+let aiWarmSeq = 0;
+let aiWarmStreamTimer = 0;
+/**
+ * 3.6.1 AI 检索结果自动元数据补齐 + 波形缓存低优预热：
+ * - 首批未探测条目走 fast 批量探测（6 条/批），原地补齐时长/采样率/声道，并写入待落盘脏队列；
+ * - 同步把前 12 条可见结果的波形峰值静默预热进主进程内存 LRU + 磁盘 .bin 缓存（遇用户点击立刻让路），
+ *   点击任意检索结果直接 <3ms 命中缓存秒出波形。
+ */
+function warmAiResults(rows, { maxProbe = 36, maxPeaks = 12 } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return;
+  const mySeq = ++aiWarmSeq;
+  const seen = new Set();
+  const items = [];
+  for (const r of list) {
+    if (!r || !r.item || !r.item.path || r.item.missing) continue;
+    const live = resolveLiveItem(r.item);
+    r.item = live;
+    if (seen.has(live.path)) continue;
+    seen.add(live.path);
+    items.push(live);
+  }
+  if (!items.length) return;
+
+  const peakPaths = items.slice(0, maxPeaks).filter((it) => !it.peaks).map((it) => it.path);
+  if (peakPaths.length) {
+    void sb.invoke('audio:peaks-warm', { paths: peakPaths, maxFiles: maxPeaks }).catch(() => {});
+  }
+
+  const todo = [];
+  for (const it of items.slice(0, maxProbe)) {
+    const hasMeta = !!(it.meta && Number(it.meta.duration) > 0 && Number(it.meta.sampleRate) > 0);
+    if (hasMeta || it.analysis === 'failed' || it.analysis === 'loading') continue;
+    todo.push(it);
+  }
+  if (!todo.length) return;
+
+  const CHUNK = (state.perf && state.perf.lowSpec) ? 4 : 6;
+  void (async () => {
+    let dirty = 0;
+    for (let off = 0; off < todo.length; off += CHUNK) {
+      if (mySeq !== aiWarmSeq) return;
+      const slice = todo.slice(off, off + CHUNK);
+      const paths = slice.map((x) => x.path);
+      let results = null;
+      try {
+        results = await sb.invoke('audio:probe-batch', { paths, fast: true });
+      } catch {
+        continue;
+      }
+      if (mySeq !== aiWarmSeq) return;
+      for (let i = 0; i < slice.length; i++) {
+        const orig = slice[i];
+        const live = state.byPath.get(orig.path) || orig;
+        const targets = live !== orig ? [orig, live] : [orig];
+        const res = Array.isArray(results) ? results[i] : null;
+        if (!res || res.ok === false) {
+          if (res && res.reason === 'missing') {
+            for (const t of targets) t.missing = true;
+          }
+          continue;
+        }
+        for (const t of targets) {
+          t.meta = { ...(t.meta || {}), ...(res.meta || {}) };
+          if (res.meta) {
+            if (Number(res.meta.size) > 0) t.size = Number(res.meta.size);
+            if (Number(res.meta.mtimeMs) > 0) t.mtimeMs = Number(res.meta.mtimeMs);
+            if (res.meta.audioSig) t.audioSig = res.meta.audioSig;
+          }
+          if (res.playPath && res.playPath !== t.path) {
+            t.transcodePath = res.playPath;
+            if (!isUserRenderedPath(t, t.playPath)) t.playPath = res.playPath;
+          }
+          t.needsTranscode = !!res.needsTranscode || /\.(aif|aiff|aifc)$/i.test(t.path || '');
+          t.analysis = 'ready';
+          t._probeRetries = 0;
+          rebuildHaystack(t);
+        }
+        pendingDirtyPaths.add(live.path);
+        pendingDirtyItems.set(live.path, live);
+        dirty++;
+        patchAiRowMeta(live.path);
+        if (state.currentPath === live.path) refreshWaveIfCurrent(live);
+      }
+    }
+    if (dirty > 0 && state.megaMode) scheduleSave();
+  })();
+}
+
 function renderAiResults() {
   const box = $('aiResults');
   if (!box) return;
@@ -14005,12 +14203,14 @@ function renderAiResults() {
   }
 
   list.forEach((r, i) => {
+    const liveItem = resolveLiveItem(r.item);
+    r.item = liveItem;
     const row = document.createElement('div');
     row.className = 'ai-row';
-    row.dataset.path = r.item.path;
+    row.dataset.path = liveItem.path;
     row.draggable = true;
-    if (r.item.path === state.currentPath) row.classList.add('active');
-    row.title = r.item.path + '\n点一下试听 / 修剪，直接拖到 DAW 就是这条素材';
+    if (liveItem.path === state.currentPath) row.classList.add('active');
+    row.title = liveItem.path + '\n点一下试听 / 修剪，直接拖到 DAW 就是这条素材';
 
     const rank = document.createElement('div');
     rank.className = 'ai-rank';
@@ -14019,8 +14219,9 @@ function renderAiResults() {
     const main = document.createElement('div');
     const name = document.createElement('div');
     name.className = 'ai-name';
-    name.textContent = r.item.name;
-    const aiEditInfo = getItemEditInfo(r.item);
+    name.setAttribute('data-i18n-skip', '1');
+    name.textContent = liveItem.name;
+    const aiEditInfo = getItemEditInfo(liveItem);
     if (aiEditInfo.modified) {
       const eb = document.createElement('span');
       eb.className = 'badge-trim badge-side-edited';
@@ -14030,17 +14231,11 @@ function renderAiResults() {
     }
     const why = document.createElement('div');
     why.className = 'ai-why';
-    const bits = [];
-    if (r.reason) bits.push(r.reason);
-    else if (Array.isArray(r.reasons) && r.reasons.length) bits.push(r.reasons.join(' · '));
-    if (r.local) bits.push('本地命中');
-    const meta = r.item.meta || {};
-    if (Number.isFinite(meta.duration) && meta.duration > 0) bits.push(fmtDur(meta.duration));
-    if (meta.sampleRate) bits.push((meta.sampleRate / 1000).toFixed(1) + 'k');
-    if (meta.channels) bits.push(meta.channels === 1 ? '单声道' : meta.channels + ' ch');
-    why.textContent = bits.join(' · ');
+    const whyTxt = formatAiWhyText(r);
+    why.textContent = whyTxt;
+    if (!whyTxt) why.classList.add('hidden');
     main.appendChild(name);
-    if (bits.length) main.appendChild(why);
+    main.appendChild(why);
 
     const score = document.createElement('div');
     score.className = 'ai-score';
@@ -14053,7 +14248,7 @@ function renderAiResults() {
     addBtn.title = '加入 Sound Basket 收集篮';
     addBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (studioWorkflowCtl) studioWorkflowCtl.addItems([r.item]);
+      if (studioWorkflowCtl) studioWorkflowCtl.addItems([resolveLiveItem(r.item)]);
     });
 
     const tail = document.createElement('div');
@@ -14066,7 +14261,9 @@ function renderAiResults() {
     row.addEventListener('click', () => {
       for (const el of box.querySelectorAll('.ai-row.active')) el.classList.remove('active');
       row.classList.add('active');
-      selectItem(r.item, { play: true });
+      const cur = resolveLiveItem(r.item);
+      r.item = cur;
+      selectItem(cur, { play: true });
     });
     box.appendChild(row);
   });
@@ -14167,11 +14364,14 @@ function clearAiList(kind) {
   toast(kind === 'saved' ? '已清空「已保存」' : '检索历史已清空');
 }
 
-function restoreAiEntry(h) {
+async function restoreAiEntry(h) {
   if (!h) return;
+  if (state.megaMode && Array.isArray(h.results) && h.results.length) {
+    await hydratePathsFromDb(h.results.map((r) => r && r.path).filter(Boolean)).catch(() => {});
+  }
   const rows = [];
   let lost = 0;
-  for (const r of h.results) {
+  for (const r of (h.results || [])) {
     const it = state.byPath.get(r.path);
     if (!it) {
       lost++;
@@ -14186,6 +14386,7 @@ function restoreAiEntry(h) {
   state.ai.histView = 'none';
   renderAiChips();
   renderAiResults();
+  if (rows.length) warmAiResults(rows);
   const tail = lost ? `，${lost} 条已不在库里` : '';
   if (rows.length) {
     aiStatus(`回到 ${fmtHistoryWhen(h.at)} 的检索：${h.q} · ${rows.length} 条${tail}`, 'ok');
@@ -14203,14 +14404,19 @@ function renderAiList() {
     renderAiResults();
     return;
   }
+  const handoff = $('aiHandoffBar');
+  if (handoff) handoff.classList.add('hidden');
   box.textContent = '';
   const list = aiListOf(kind);
   const head = document.createElement('div');
   head.className = 'ai-hist-head';
   const n = list.length;
-  head.textContent = kind === 'saved'
+  const headTxt = document.createElement('span');
+  headTxt.className = 'ai-hist-title';
+  headTxt.textContent = kind === 'saved'
     ? (n ? `已保存（${n} 条，点一条就回到那次的搜索结果）` : '还没有保存过检索。检索完点「保存」就会存到这里。')
     : (n ? `检索历史（${n} 条，每次检索自动记，点一条回到那次的结果）` : '还没有检索过。检索一次就会自动记在这里。');
+  head.appendChild(headTxt);
   box.appendChild(head);
   if (n) {
     const clearBtn = document.createElement('button');
@@ -14231,16 +14437,32 @@ function renderAiList() {
     const main = document.createElement('button');
     main.type = 'button';
     main.className = 'ai-hist-main';
+    const qText = String(h.q || '').trim() || (h.scene ? `[${tr('看图')}] ${h.scene}` : tr('（未命名的检索）'));
+    main.title = qText + (h.scene && h.q ? `\n${tr('画面描述')}：${h.scene}` : '');
     const q = document.createElement('span');
     q.className = 'ai-hist-q';
-    q.textContent = h.q;
+    q.setAttribute('data-i18n-skip', '1');
+    q.textContent = qText;
     const meta = document.createElement('span');
     meta.className = 'ai-hist-meta';
-    meta.textContent =
-      `${fmtHistoryWhen(h.at)} · ${h.mode === 'agent' ? 'Agent' : '本地'} · ${h.count} 条` + (h.scene ? ' · 看图' : '');
+    const timeEl = document.createElement('span');
+    timeEl.className = 'ai-hist-time mono';
+    timeEl.setAttribute('data-i18n-skip', '1');
+    timeEl.textContent = fmtHistoryWhen(h.at);
+    const infoEl = document.createElement('span');
+    infoEl.className = 'ai-hist-info';
+    infoEl.textContent = `· ${h.mode === 'agent' ? 'Agent' : tr('本地')} · ${h.count} ${tr('条')}`;
+    meta.appendChild(timeEl);
+    meta.appendChild(infoEl);
+    if (h.scene) {
+      const badge = document.createElement('span');
+      badge.className = 'ai-hist-badge';
+      badge.textContent = tr('看图');
+      meta.appendChild(badge);
+    }
     main.appendChild(q);
     main.appendChild(meta);
-    main.addEventListener('click', () => restoreAiEntry(h));
+    main.addEventListener('click', () => { void restoreAiEntry(h); });
     row.appendChild(main);
 
     const del = document.createElement('button');
@@ -15262,6 +15484,13 @@ async function runAiSearch() {
         onPick: (liveList) => {
           state.ai.results = liveList;
           renderAiResults();
+          if (liveList.length <= 8) {
+            if (aiWarmStreamTimer) clearTimeout(aiWarmStreamTimer);
+            aiWarmStreamTimer = setTimeout(() => {
+              aiWarmStreamTimer = 0;
+              if (state.ai.results.length) warmAiResults(state.ai.results.slice(0, 6), { maxProbe: 6, maxPeaks: 4 });
+            }, 180);
+          }
         }
       });
       if (better) {
@@ -15291,8 +15520,12 @@ async function runAiSearch() {
       renderAiResults();
     }
   } finally {
+    if (aiWarmStreamTimer) { clearTimeout(aiWarmStreamTimer); aiWarmStreamTimer = 0; }
     state.ai.busy = false;
     if (btn) btn.disabled = false;
+    if (state.ai.results && state.ai.results.length) {
+      warmAiResults(state.ai.results, { maxProbe: 36, maxPeaks: 12 });
+    }
     renderAiTelemetry();
     if (state.agentCli && state.agentCli.mode === 'api' && state.aiUsage.balance && state.aiUsage.balance.supportsBalance) {
       void refreshAiBalance({ silent: true });
@@ -21624,8 +21857,15 @@ async function init() {
     if (typeof savedSettings.ui.sideWNarrow === 'number' && isFinite(savedSettings.ui.sideWNarrow)) {
       state.sideWNarrow = Math.max(96, Math.min(200, Math.round(savedSettings.ui.sideWNarrow)));
     }
-    if (typeof savedSettings.ui.hoverAudition === 'boolean') {
-      state.hoverAudition = savedSettings.ui.hoverAudition;
+    // 3.6.1 悬停试听改为默认关闭：仅当用户明确切换过（hoverAuditionExplicit）或显式保存为 false 时沿用，旧版默认 true 自动迁移为关闭
+    if (savedSettings.ui.hoverAuditionExplicit === true) {
+      state.hoverAuditionExplicit = true;
+      if (typeof savedSettings.ui.hoverAudition === 'boolean') {
+        state.hoverAudition = savedSettings.ui.hoverAudition;
+      }
+    } else {
+      state.hoverAuditionExplicit = false;
+      state.hoverAudition = false;
     }
     if (typeof savedSettings.ui.hoverTakeover === 'boolean') {
       state.hoverTakeover = savedSettings.ui.hoverTakeover;
@@ -23096,6 +23336,7 @@ async function init() {
   if (dom.chkHoverAudition) {
     dom.chkHoverAudition.addEventListener('change', () => {
       state.hoverAudition = !!dom.chkHoverAudition.checked;
+      state.hoverAuditionExplicit = true;
       applyHoverAudition();
       scheduleSave();
       toast(state.hoverAudition ? '悬停即试听：开' : '悬停即试听：关');
@@ -23148,6 +23389,7 @@ async function init() {
     if (it.analysis === 'idle') requestAnalysis(it);
   });
   syncPerfUi();
+  applyHoverAudition();
   syncSkipSilenceChip();
   syncPitchChip();
 
@@ -25599,6 +25841,9 @@ async function updatePerfSetting(patch) {
       renderAiModelBar();
       renderAiEffortUi();
       renderAiTelemetry();
+      applyHoverAudition();
+      if (state.ai.histView !== 'none') renderAiList();
+      else if (state.ai.results.length) renderAiResults();
       syncAllBoundedSelects();
     } catch { /* ignore */ }
     requestAnimationFrame(() => {

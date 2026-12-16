@@ -1907,7 +1907,7 @@ function createLibraryDb(getUserDataDir) {
     return {
       format: 'soundbin-portable-catalog',
       schemaVersion: 1,
-      appVersion: String(opts.appVersion || '3.6.0'),
+      appVersion: String(opts.appVersion || '3.6.1'),
       createdAt: Date.now(),
       deviceName: String(opts.deviceName || ''),
       sourcePrefix: normPrefix,

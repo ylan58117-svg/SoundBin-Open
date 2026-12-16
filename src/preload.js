@@ -73,6 +73,7 @@ const INVOKE = new Set([
   'audio:probe',
   'audio:probe-batch',
   'audio:peaks',
+  'audio:peaks-warm',
   'audio:peaks-put',
   'audio:window',
   'audio:tags',
