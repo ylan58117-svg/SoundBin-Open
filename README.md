@@ -19,6 +19,10 @@
 [![i18n](https://img.shields.io/badge/i18n-EN%20%7C%20简中%20%7C%20繁中%20%7C%20日本語%20%7C%20한국어-6366f1)](#6-pro-studio-themes-5-language-i18n--in-app-hot-updates)
 [![Dependencies](https://img.shields.io/badge/npm%20deps-0-10b981)](#running-from-source--project-structure)
 
+<p align="center">
+  <img src="docs/screenshots/01-workbench-hero.png" alt="SoundBin Studio Workstation — Library, Waveform Trim & Bendable Fades" width="100%" />
+</p>
+
 ---
 
 ## Why SoundBin? (At a Glance)
@@ -68,6 +72,10 @@ Switch freely between **Local Agent CLI**, **Cloud API**, and **Offline Semantic
   - Built-in CN/EN/JA/KO acoustic dictionary + UCS v8.2.1 synonym expansion + `-exclude` negation + `"exact phrase"` search finds English SFX libraries from Chinese/Japanese/Korean queries in milliseconds.
 
 ### Multi-Agent Collaboration, Inline Controls & Instant Waveforms
+
+<p align="center">
+  <img src="docs/screenshots/02-ai-cli-multi-agent.png" alt="SoundBin AI Semantic Search — Local CodeBuddy CLI, Brand Icons & Multi-Agent Role Collaboration" width="100%" />
+</p>
 - **Multi-Agent Role Splitting**: Assign different models independently to **Vision (Image-to-SFX)**, **Query Expansion & Folder Routing**, and **Final Streaming Ranking** (includes a 1-click 3-model preset). In Vision workflows, the vision model extracts scene + target sound tags and relays structured briefs downstream so text-only rankers never misreport missing images.
 - **Inline Controls & Brand Icons**: Switch models, adjust **Reasoning Effort** (`Default / Low / Medium / High / Max / Off`), and edit multi-agent roles right inside the AI Search modal—complete with crisp official brand SVG icons (`DeepSeek`, `Hunyuan`, `GLM`, `MiniMax`, `Kimi`, `Claude`, `OpenAI`, `Gemini`, `Qwen`, `Ollama`).
 - **Live Streaming Picks & Bilingual Directory Routing**: Results stream into the list one-by-one via NDJSON (configurable limit: `20 / 36 / 60 / 100`), prioritizing both Chinese and English subdirectories across massive libraries—plus optional targeted library sampling and full-library **Deep Scan**.
@@ -85,6 +93,11 @@ Switch freely between **Local Agent CLI**, **Cloud API**, and **Offline Semantic
 ## 2. Pro-Q 3 Dynamic EQ, Live VST3/AU Host, 4-Panel XY & Waveform Workbench
 
 ### Unified Studio FX Rack (`Ctrl+Shift+E`)
+
+<p align="center">
+  <img src="docs/screenshots/03-fx-proq3-eq.png" alt="SoundBin Audio FX Rack — Pro-Q 3 Style 12-Band Dynamic Parametric EQ & Compressor" width="100%" />
+</p>
+
 - **Pro-Q 3 Style 12-Band Dynamic Parametric EQ**:
   - Up to **12 draggable color-coded nodes** with real-time RBJ biquad curve and per-band highlight fill.
   - **7 Filter Shapes**: `Bell`, `Low Shelf`, `Low Cut`, `High Shelf`, `High Cut`, `Notch`, and `Bandpass`.
@@ -94,7 +107,16 @@ Switch freely between **Local Agent CLI**, **Cloud API**, and **Offline Semantic
   - **Zero-Setup Embedded Engine**: Official Windows portable releases bundle **embedded Python 3.12 + `pedalboard 0.9.26`**—no separate Python install required.
   - **Real-Time Live Monitoring**: Open any scanned 64-bit VST3/AU effect's **native manufacturer GUI**, tweak parameters while pressing `Space` to hear changes live, switch audio tracks without closing the plugin window, and switch plugins automatically without extra clicks.
   - **Categorized Plugin Browser**: Organizes plugins into `All / EQ / Dynamics / Reverb & Delay / Saturation / Modulation / Spatial / Utility / Favorites`, supports **Waves WaveShell** sub-plugin caching & search, and filters out non-effect instruments (e.g., Kontakt) cleanly.
+
+<p align="center">
+  <img src="docs/screenshots/04-vst3-live-host.png" alt="SoundBin Native VST3/AU Live-Audition Plugin Host & Categorized Browser" width="100%" />
+</p>
+
 - **Symmetric Multi-Panel XY Control Rack (1–4 Simultaneous Panels)**: Launch up to **4 independent XY pads side by side** simultaneously (controlling Filter, Reverb, Delay, Texture, Pan/Gain, Compressor, Distance, Mod, Lo-Fi, RingMod, and EQ at once) with custom dark preset pickers and 4-corner live readouts.
+
+<p align="center">
+  <img src="docs/screenshots/05-multi-xy-rack.png" alt="SoundBin Symmetric 4-Panel Simultaneous XY Control Rack" width="100%" />
+</p>
 
 ### Waveform Audition, Ear Safety & Multi-Channel Processing
 - **Waveform Clip Detection & Ear-Safe Monitor Limiter (`防爆` / Limiter)**:
@@ -131,6 +153,10 @@ Switch freely between **Local Agent CLI**, **Cloud API**, and **Offline Semantic
 ---
 
 ## 4. 6-Track Multi-Compare, 3-State Window & DAW Handoff
+
+<p align="center">
+  <img src="docs/screenshots/06-multitrack-compare.png" alt="SoundBin 6-Track Real-Time Multi-Compare (A–F) with Color-Coded Envelopes" width="100%" />
+</p>
 
 - **6-Track Real-Time Multi-Compare (A–F)**: Split-lane or 6-color overlaid waveforms, per-track `Solo` / `Mute` / Gain / `-2s..+2s` transient offset, **`Tab`** to cycle Solo, Play All Stacked, 1-click Peak Loudness Match, and 6-color live FFT overlay.
 - **Three-State Window Workflow**:

@@ -19,6 +19,10 @@
 [![i18n](https://img.shields.io/badge/i18n-EN%20%7C%20简中%20%7C%20繁中%20%7C%20日本語%20%7C%20한국어-6366f1)](#6-テーマ5-言語リアルタイム切替--アプリ内ホットアップデート)
 [![Dependencies](https://img.shields.io/badge/npm%20deps-0-10b981)](#ソースからの実行と構成)
 
+<p align="center">
+  <img src="screenshots/01-workbench-hero.png" alt="SoundBin メインワークステーション" width="100%" />
+</p>
+
 ---
 
 ## 主な強み一覧
@@ -35,6 +39,10 @@
 
 ## 1. AI 意味検索・ローカル Agent CLI・マルチモデル分担（`Ctrl+K`）
 
+<p align="center">
+  <img src="screenshots/02-ai-cli-multi-agent.png" alt="SoundBin ローカル Agent CLI & マルチモデル分担" width="100%" />
+</p>
+
 - **⚡ ローカル Agent CLI（キー不要・自動検出）**：マシンに導入済みの **CodeBuddy / WorkBuddy CLI**、**Claude Code CLI**、**Codex CLI**、**Gemini CLI**、**Ollama** をワンクリックで検出。CodeBuddy はローカル HTTP ブリッジ（`src/codebuddy.js`）経由で利用可能モデル一覧・倍率・**リアルタイム消費クレジット / トークン**を表示。モード切替時もクラウド API 設定やキーは消去されません。
 - **✦ クラウド API（OpenAI 互換）**：DeepSeek / OpenAI / OpenRouter / Moonshot / SiliconFlow 等のマルチプロファイル管理、DPAPI/Keychain 暗号化保存、システムプロキシ自動フォールバック、**リアルタイム残高照会**に対応。
 - **⚡ 完全オフライン多言語検索（API 不要）**：日中韓英の音響シソーラス・UCS v8.2.1 同義語展開・`-除外語`・`"完全一致"` により、オフラインでミリ秒検索。
@@ -45,6 +53,16 @@
 ---
 
 ## 2. Pro-Q 3 風ダイナミック EQ・ネイティブ VST3/AU ライブホスト・4 パネル XY
+
+<p align="center">
+  <img src="screenshots/03-fx-proq3-eq.png" alt="Pro-Q 3 風 12 バンド EQ" width="100%" />
+</p>
+<p align="center">
+  <img src="screenshots/04-vst3-live-host.png" alt="ネイティブ VST3/AU ライブホスト" width="100%" />
+</p>
+<p align="center">
+  <img src="screenshots/05-multi-xy-rack.png" alt="4 パネル同時 XY コントロール" width="100%" />
+</p>
 
 - **Pro-Q 3 風 12 バンド EQ**：最大 12 個のカラーノードと **7 形状**（`ベル / ローシェルフ / ローカット / ハイシェルフ / ハイカット / ノッチ / バンドパス`）。カーブクリックでノード追加、右クリックで形状変更・バイパス・削除。
 - **11 モジュール内蔵 DSP & 11 プリセット**：EQ、コンプレッサー、M/S 幅、畳み込みリバーブ、ディレイ、サチュレーション、コーラス、リングモジュレーター、ビットクラッシャーをトラック毎に独立記憶し、~12ms で単一パス事前ベイク。
@@ -64,6 +82,10 @@
 ---
 
 ## 4. 6 トラック比較・3 状態ウィンドウ・DAW 連携
+
+<p align="center">
+  <img src="screenshots/06-multitrack-compare.png" alt="6 トラックリアルタイム比較" width="100%" />
+</p>
 
 - **6 トラック同時比較（A–F）**：分割/6 色重ね波形、`Tab` ソロ切替、`-2s..+2s` オフセット、ピーク音量揃え、6 色 FFT。
 - **3 状態ウィンドウ**：通常ワークベンチ / **4 辺マグネットカーテンバー（`Ctrl+Alt+C`）** / **自動非表示サイドドック（`Ctrl+Alt+S`）**。

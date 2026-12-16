@@ -19,6 +19,10 @@
 [![i18n](https://img.shields.io/badge/i18n-EN%20%7C%20简中%20%7C%20繁中%20%7C%20日本語%20%7C%20한국어-6366f1)](#6-스튜디오-테마-5개국어-실시간-전환-및-인앱-핫-업데이트)
 [![Dependencies](https://img.shields.io/badge/npm%20deps-0-10b981)](#소스-실행-및-프로젝트-구조)
 
+<p align="center">
+  <img src="screenshots/01-workbench-hero.png" alt="SoundBin 메인 스튜디오 워크스테이션" width="100%" />
+</p>
+
 ---
 
 ## 핵심 강점 한눈에 보기
@@ -35,6 +39,10 @@
 
 ## 1. AI 의미 검색 · 로컬 Agent CLI · 멀티 모델 협업 (`Ctrl+K`)
 
+<p align="center">
+  <img src="screenshots/02-ai-cli-multi-agent.png" alt="SoundBin 로컬 Agent CLI 및 멀티 모델 협업" width="100%" />
+</p>
+
 - **⚡ 로컬 Agent CLI (API 키 불필요 · 자동 탐색)**: PC에 설치된 **CodeBuddy / WorkBuddy CLI**, **Claude Code CLI**, **Codex CLI**, **Gemini CLI**, **Ollama**를 원클릭 스캔으로 바로 연동합니다. CodeBuddy는 로컬 HTTP 브리지(`src/codebuddy.js`)로 실시간 모델 목록·배율·**크레딧/토큰 사용량**을 표시하며, CLI 전환 시 기존 클라우드 API 키는 삭제되지 않습니다.
 - **✦ 클라우드 API (OpenAI 호환)**: DeepSeek, OpenAI, OpenRouter, Moonshot, SiliconFlow 등 다중 프로필, OS DPAPI/Keychain 암호화 저장, 시스템 프록시 자동 폴백 및 **실시간 잔액 조회** 지원.
 - **⚡ 100% 오프라인 다국어 검색**: 한/중/일/영 음향 사전 + UCS v8.2.1 동의어 + `-제외어` + `"정확한 구문"`으로 네트워크 없이 밀리초 검색.
@@ -45,6 +53,16 @@
 ---
 
 ## 2. Pro-Q 3 다이내믹 EQ · 네이티브 VST3/AU 라이브 호스트 · 4패널 XY
+
+<p align="center">
+  <img src="screenshots/03-fx-proq3-eq.png" alt="Pro-Q 3 스타일 12밴드 다이내믹 EQ" width="100%" />
+</p>
+<p align="center">
+  <img src="screenshots/04-vst3-live-host.png" alt="네이티브 VST3/AU 라이브 호스트" width="100%" />
+</p>
+<p align="center">
+  <img src="screenshots/05-multi-xy-rack.png" alt="4패널 동시 XY 컨트롤" width="100%" />
+</p>
 
 - **Pro-Q 3 스타일 12밴드 다이내믹 EQ**: 최대 12개 컬러 노드, **7가지 필터 형태**(`Bell / Low Shelf / Low Cut / High Shelf / High Cut / Notch / Bandpass`), 커브 클릭으로 노드 추가 및 우클릭 형태 전환·바이패스·삭제.
 - **11모듈 내장 실시간 DSP + 11개 프리셋**: 다이내믹 EQ, 컴프레서, M/S 폭, 컨볼루션 리버브, 딜레이, 새추레이션, 코러스, 링모드, 비트크러셔를 항목별 독립 저장 및 ~12ms 단일 패스 사전 베이크.
@@ -64,6 +82,10 @@
 ---
 
 ## 4. 6트랙 멀티 비교 · 3상태 창 · DAW 연동
+
+<p align="center">
+  <img src="screenshots/06-multitrack-compare.png" alt="6트랙 실시간 멀티 비교" width="100%" />
+</p>
 
 - **6트랙 실시간 비교 (A–F)**: 분할/6색 오버레이 파형, `Tab` 솔로 순환, `-2s..+2s` 오프셋, 피크 음량 맞춤, 6색 실시간 FFT.
 - **3상태 창 워크플로**: 일반 워크벤치 / **4면 자석 커튼 바 (`Ctrl+Alt+C`)** / **자동 숨김 사이드 도크 (`Ctrl+Alt+S`)**.

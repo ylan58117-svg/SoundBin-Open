@@ -24254,7 +24254,7 @@ function renderVstBrowser() {
     const cls = `fx-vst-cat-pill${vst.activeCat === c.id ? ' active' : ''}${c.id !== 'all' && n === 0 ? ' empty' : ''}`;
     return `<button type="button" class="${cls}" data-vst-cat="${c.id}" style="--cat-col:${c.color}" role="tab" aria-selected="${vst.activeCat === c.id}">
       <span class="fx-vst-cat-dot"></span>
-      <span>${escapeHtml(c.label)}</span>
+      <span>${escapeHtml(tr(c.label))}</span>
       <span class="fx-vst-cat-cnt">${n}</span>
     </button>`;
   }).join('');
@@ -24269,10 +24269,10 @@ function renderVstBrowser() {
   const list = getFilteredVstPlugins();
   if (cntEl) {
     const activeMeta = VST_CAT_MAP[vst.activeCat] || VST_CATEGORIES[0];
-    cntEl.textContent = `${activeMeta.short} · ${list.length}/${vst.plugins.length}`;
+    cntEl.textContent = `${tr(activeMeta.short)} · ${list.length}/${vst.plugins.length}`;
   }
   if (!list.length) {
-    grid.innerHTML = `<p class="setting-desc small" style="grid-column:1/-1;padding:8px 2px">${vst.plugins.length ? '当前分类或搜索词下没有匹配的插件。' : '尚未扫描到 64 位 VST3 / AU 插件，请点击左侧「扫描」。'}</p>`;
+    grid.innerHTML = `<p class="setting-desc small" style="grid-column:1/-1;padding:8px 2px">${escapeHtml(tr(vst.plugins.length ? '当前分类或搜索词下没有匹配的插件。' : '尚未扫描到 64 位 VST3 / AU 插件，请点击左侧「扫描」。'))}</p>`;
     return;
   }
 
@@ -24282,10 +24282,10 @@ function renderVstBrowser() {
     const tagsHtml = (p.cats || ['other']).map((cid) => {
       const m = VST_CAT_MAP[cid];
       if (!m) return '';
-      return `<span class="fx-vst-mini-tag" style="--tag-col:${m.color}">${escapeHtml(m.short)}</span>`;
+      return `<span class="fx-vst-mini-tag" style="--tag-col:${m.color}">${escapeHtml(tr(m.short))}</span>`;
     }).join('');
-    return `<button type="button" class="fx-vst-card${active ? ' active' : ''}" data-vst-idx="${idx}" title="${escapeHtml(p.name)} — 单击选中/无缝切换，双击直接打开原厂界面">
-      <span class="fx-vst-card-name">${escapeHtml(p.name)}</span>
+    return `<button type="button" class="fx-vst-card${active ? ' active' : ''}" data-vst-idx="${idx}" title="${escapeHtml(p.name)} — ${escapeHtml(tr('单击选中/无缝切换，双击直接打开原厂界面'))}">
+      <span class="fx-vst-card-name" data-i18n-skip="1">${escapeHtml(p.name)}</span>
       <span class="fx-vst-card-tags">${tagsHtml}</span>
     </button>`;
   }).join('');
@@ -25844,6 +25844,7 @@ async function updatePerfSetting(patch) {
       applyHoverAudition();
       if (state.ai.histView !== 'none') renderAiList();
       else if (state.ai.results.length) renderAiResults();
+      if (vst && vst.plugins && vst.plugins.length) renderVstBrowser();
       syncAllBoundedSelects();
     } catch { /* ignore */ }
     requestAnimationFrame(() => {

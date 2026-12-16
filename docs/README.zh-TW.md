@@ -19,6 +19,10 @@
 [![i18n](https://img.shields.io/badge/i18n-EN%20%7C%20简中%20%7C%20繁中%20%7C%20日本語%20%7C%20한국어-6366f1)](#6-介面美學五語系即時切換與應用內熱更新)
 [![Dependencies](https://img.shields.io/badge/npm%20deps-0-10b981)](#從原始碼執行與專案結構)
 
+<p align="center">
+  <img src="screenshots/01-workbench-hero.png" alt="SoundBin 主工作台" width="100%" />
+</p>
+
 ---
 
 ## 核心優勢一覽
@@ -35,6 +39,10 @@
 
 ## 1. AI 語意檢索、本機 Agent CLI 免金鑰直連與多模型協作
 
+<p align="center">
+  <img src="screenshots/02-ai-cli-multi-agent.png" alt="SoundBin AI 語意檢索與多模型協作" width="100%" />
+</p>
+
 按頂欄 **「AI 工具」** 或 `Ctrl+K` 開啟（亦可在主搜尋欄按 `Shift+Enter` 進入 AI 檢索）：
 
 - **⚡ 本機 Agent CLI（免金鑰直連）**：一鍵自動偵測本機已安裝的 **CodeBuddy / WorkBuddy CLI**、**Claude Code CLI**、**Codex CLI**、**Gemini CLI** 與 **Ollama**。CodeBuddy 透過本機 HTTP 橋接（`src/codebuddy.js`）即時讀取可用模型、倍率並顯示**單次與累計積分 / Token 消耗**；切換至本機 CLI 時完整保留你的雲端 API 金鑰與設定檔。
@@ -47,6 +55,16 @@
 ---
 
 ## 2. Pro-Q 3 動態 EQ、原廠 VST3/AU 即時宿主、多面板 XY 與波形工作台
+
+<p align="center">
+  <img src="screenshots/03-fx-proq3-eq.png" alt="Pro-Q 3 12 節點動態 EQ" width="100%" />
+</p>
+<p align="center">
+  <img src="screenshots/04-vst3-live-host.png" alt="原廠 VST3/AU 即時宿主" width="100%" />
+</p>
+<p align="center">
+  <img src="screenshots/05-multi-xy-rack.png" alt="4 面板同步 XY Control" width="100%" />
+</p>
 
 - **Pro-Q 3 風格 12 節點動態 EQ**：支援 12 個彩色可拖曳節點與 **7 種濾波形態**（`鐘形 / 低頻擱架 / 低切 / 高頻擱架 / 高切 / 陷波 / 帶通`），點擊曲線新增節點、右鍵切換形態/旁通/刪除。
 - **11 模組內建即時 DSP + 11 套預設**：動態 EQ、壓縮器、M/S 寬度、卷積殘響、回饋延遲、飽和、合唱、環形調變、Lo-Fi，逐筆獨立記憶與 ~12ms 單通道離線預烘焙。
@@ -66,6 +84,10 @@
 ---
 
 ## 4. 6 軌多軌對比、三態視窗與 DAW 交接
+
+<p align="center">
+  <img src="screenshots/06-multitrack-compare.png" alt="6 軌即時疊聽對比" width="100%" />
+</p>
 
 - **6 軌即時疊聽對比（A–F）**：分軌/六色疊畫波形、`Tab` 輪切獨聽、`-2s..+2s` 偏移、一鍵峰值響度拉平與六色即時 FFT。
 - **三態視窗**：標準三欄工作台 / **四邊磁吸拉簾小窗（`Ctrl+Alt+C`）** / **自動隱藏貼邊欄（`Ctrl+Alt+S`）**。

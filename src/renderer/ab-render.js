@@ -42,17 +42,48 @@ export function drawWaveLane(g, d, x0, y0, w, h, totalDur, audible, deckDur) {
     return;
   }
   const bins = peaks.data;
-  const nBins = bins.length >> 1;
-  const scale = db2g(d.gainDb);
+  const ch = Math.max(1, Number(peaks.channels) || 1);
+  const stride = ch * 2;
+  const nBins = Math.max(1, Math.min(Number(peaks.bins) || Math.floor(bins.length / stride), Math.floor(bins.length / stride)));
+  // Compute gentle visual auto-gain for quiet field recordings + proper min/max window across bins per pixel
+  let fileMax = 0;
+  const scanStep = Math.max(1, Math.floor(nBins / 1200));
+  for (let b = 0; b < nBins; b += scanStep) {
+    const base = b * stride;
+    for (let c = 0; c < ch; c++) {
+      const a0 = Math.abs(bins[base + c * 2]);
+      const a1 = Math.abs(bins[base + c * 2 + 1]);
+      if (a0 > fileMax) fileMax = a0;
+      if (a1 > fileMax) fileMax = a1;
+    }
+  }
+  const peakNorm = fileMax / 32768;
+  const autoVis = peakNorm > 0.002 && peakNorm < 0.78 ? Math.min(10, 0.86 / peakNorm) : 1;
+  const scale = db2g(d.gainDb) * autoVis;
   const ampH = Math.max(8, h * 0.44);
   g.fillStyle = col;
-  g.globalAlpha = audible ? 0.86 : 0.22;
+  g.globalAlpha = audible ? 0.88 : 0.22;
   for (let px = 0; px < w; px++) {
-    const t = (px / w) * totalDur - d.offsetSec;
-    if (t < 0 || t > dur) continue;
-    const bi = Math.min(nBins - 1, Math.max(0, Math.floor((t / dur) * nBins)));
-    const lo = (bins[bi * 2] / 32768) * scale;
-    const hi = (bins[bi * 2 + 1] / 32768) * scale;
+    const t0 = (px / w) * totalDur - d.offsetSec;
+    const t1 = ((px + 1) / w) * totalDur - d.offsetSec;
+    if (t1 < 0 || t0 > dur) continue;
+    const b0 = Math.min(nBins - 1, Math.max(0, Math.floor((Math.max(0, t0) / dur) * nBins)));
+    const b1 = Math.min(nBins - 1, Math.max(b0, Math.ceil((Math.min(dur, t1) / dur) * nBins) - 1));
+    let loRaw = 32767;
+    let hiRaw = -32768;
+    const innerStep = Math.max(1, Math.floor((b1 - b0 + 1) / 16));
+    for (let b = b0; b <= b1; b += innerStep) {
+      const base = b * stride;
+      for (let c = 0; c < ch; c++) {
+        const v0 = bins[base + c * 2];
+        const v1 = bins[base + c * 2 + 1];
+        if (v0 < loRaw) loRaw = v0;
+        if (v1 > hiRaw) hiRaw = v1;
+      }
+    }
+    if (loRaw > hiRaw) { loRaw = 0; hiRaw = 0; }
+    const lo = (loRaw / 32768) * scale;
+    const hi = (hiRaw / 32768) * scale;
     const yTop = mid - Math.min(1, Math.max(-1, hi)) * ampH;
     const yBot = mid - Math.min(1, Math.max(-1, lo)) * ampH;
     g.fillRect(x0 + px, yTop, 1, Math.max(1.2, yBot - yTop));
