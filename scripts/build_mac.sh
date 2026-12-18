@@ -66,6 +66,7 @@ mv "$APP_BUNDLE/Contents/MacOS/Electron" "$APP_BUNDLE/Contents/MacOS/SoundBin"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.soundbin.app" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VER}" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VER}" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :ElectronAsarIntegrity" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true
 
 # Convert PNG icon to .icns if sips/iconutil available
 ICON_SRC="$ROOT_DIR/src/assets/icons/tech-blue--standard.png"
@@ -81,16 +82,104 @@ if [ -f "$ICON_SRC" ] && command -v sips >/dev/null && command -v iconutil >/dev
   rm -rf "$ICONSET"
 fi
 
-# Ad-hoc sign (zero cost, preserves Apple Silicon execution)
-codesign --force --deep --sign - "$APP_BUNDLE"
+# Strip extended attributes & stray Finder metadata before signing
+xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+find "$APP_BUNDLE" -name ".DS_Store" -delete 2>/dev/null || true
+
+# Bottom-up Ad-Hoc code signing (avoids deprecated --deep and signs every nested Mach-O binary)
+echo "==> Signing nested Mach-O binaries (bottom-up)..."
+SIGNED_PY=0
+if [ -d "$APP_BUNDLE/Contents/Resources/py" ]; then
+  while IFS= read -r -d '' bin; do
+    case "$(file -b "$bin")" in
+      *Mach-O*)
+        codesign --force --sign - "$bin"
+        SIGNED_PY=$((SIGNED_PY + 1))
+        ;;
+    esac
+  done < <(find "$APP_BUNDLE/Contents/Resources/py" -type f -print0)
+fi
+echo "    Signed ${SIGNED_PY} Mach-O binaries in Contents/Resources/py"
+
+SIGNED_FW_BINS=0
+while IFS= read -r -d '' bin; do
+  case "$(file -b "$bin")" in
+    *Mach-O*)
+      codesign --force --sign - "$bin"
+      SIGNED_FW_BINS=$((SIGNED_FW_BINS + 1))
+      ;;
+  esac
+done < <(find "$APP_BUNDLE/Contents/Frameworks" -type f \( -name "*.dylib" -o -name "*.so" -o -path "*/Helpers/*" -o -name "ShipIt" \) -print0)
+echo "    Signed ${SIGNED_FW_BINS} nested libraries/helpers in Contents/Frameworks"
+
+for fw in "$APP_BUNDLE/Contents/Frameworks/"*.framework; do
+  if [ -d "$fw" ]; then
+    codesign --force --sign - "$fw"
+  fi
+done
+
+for helper in "$APP_BUNDLE/Contents/Frameworks/"*.app; do
+  if [ -d "$helper" ]; then
+    codesign --force --sign - "$helper"
+  fi
+done
+
+# Sign outer app bundle last so CodeResources seals all freshly signed nested binaries
+codesign --force --sign - "$APP_BUNDLE"
+
+# Strict verification gate (bundle + every Mach-O binary inside Contents)
+echo "==> Verifying macOS code signature (strict + deep + all nested Mach-O)..."
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+VERIFIED_MACHO=0
+while IFS= read -r -d '' bin; do
+  case "$(file -b "$bin")" in
+    *Mach-O*)
+      codesign --verify --strict "$bin"
+      VERIFIED_MACHO=$((VERIFIED_MACHO + 1))
+      ;;
+  esac
+done < <(find "$APP_BUNDLE/Contents" -type f -print0)
+echo "    Strict codesign check passed for ${VERIFIED_MACHO} Mach-O binaries"
 
 # Create portable .zip (ditto preserves symlinks and resource forks!)
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$OUT_DIR/$ZIP_NAME"
 
-# Create drag-to-Applications .dmg
+# Create drag-to-Applications .dmg (recommended macOS distribution format)
 mkdir -p "$OUT_DIR/dmg-stage"
-cp -R "$APP_BUNDLE" "$OUT_DIR/dmg-stage/SoundBin.app"
+ditto "$APP_BUNDLE" "$OUT_DIR/dmg-stage/SoundBin.app"
 ln -s /Applications "$OUT_DIR/dmg-stage/Applications"
+cat > "$OUT_DIR/dmg-stage/首次打开必读-FirstRun.txt" <<'EOF'
+SoundBin macOS 安装与首次打开说明 / First Launch Guide
+======================================================
+
+【中文】
+1. 请先将本窗口里的 SoundBin.app 拖入旁边的 Applications（应用程序）文件夹。
+2. 打开「应用程序」双击 SoundBin。
+3. 本软件为免费开源项目（零成本自签名，未购买苹果付费公证），首次打开若提示
+   「无法验证开发者 / Apple 无法检查其是否包含恶意软件 / 已损坏」，
+   请打开「终端（Terminal）」，复制下面整行命令回车执行一次即可：
+
+   xattr -cr /Applications/SoundBin.app
+
+4. 若 macOS 15+ 仍被拦截，请运行下面整行（清隔离 + 本机重签）：
+
+   xattr -cr /Applications/SoundBin.app && codesign --force --deep --sign - /Applications/SoundBin.app
+
+【English】
+1. Drag SoundBin.app into the Applications folder in this window first.
+2. Launch SoundBin from /Applications.
+3. Because SoundBin is free open-source software (ad-hoc signed without paid
+   Apple notarization), macOS Gatekeeper may block the first launch. Open
+   Terminal and run this command once:
+
+   xattr -cr /Applications/SoundBin.app
+
+4. If still blocked on macOS 15+, run:
+
+   xattr -cr /Applications/SoundBin.app && codesign --force --deep --sign - /Applications/SoundBin.app
+EOF
+xattr -cr "$OUT_DIR/dmg-stage" 2>/dev/null || true
+codesign --verify --deep --strict "$OUT_DIR/dmg-stage/SoundBin.app"
 hdiutil create -volname "SoundBin ${APP_VER}" -srcfolder "$OUT_DIR/dmg-stage" -ov -format UDZO "$OUT_DIR/$DMG_NAME" >/dev/null
 rm -rf "$OUT_DIR/dmg-stage"
 
