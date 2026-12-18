@@ -15,7 +15,7 @@
     <div class="splash-card">
       <img class="splash-logo" id="splashLogoImg" src="../assets/icons/tech-blue--standard.png" alt="SoundBin" />
       <div class="splash-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-      <div class="splash-title">SoundBin <span class="splash-ver">3.6.1</span></div>
+      <div class="splash-title">SoundBin <span class="splash-ver">3.6.2</span></div>
       <div class="splash-sub">Your Sound. Your Workflow. Your SoundBin.</div>
       <div class="splash-status" id="splashStatus">正在初始化工作台…</div>
       <div class="splash-track"><div class="splash-fill" id="splashFill"></div></div>
@@ -48,7 +48,7 @@
         <img class="brand-ico" id="brandIconImg" src="../assets/icons/tech-blue--standard.png" alt="" />
       </div>
       <span class="brand-name">SoundBin</span>
-      <span class="brand-ver">3.6.1</span>
+      <span class="brand-ver">3.6.2</span>
       <button id="btnGithubRepo" class="brand-gh-btn" type="button" title="SoundBin 开源仓库 (GPL-3.0) · 点击访问 GitHub">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.3 9.3 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"/></svg>
       </button>
@@ -152,6 +152,7 @@
         <div class="cat-search-bar" id="catSearchBar">
           <input id="catSearchInput" type="text" placeholder="搜索分类…" spellcheck="false" autocomplete="off" />
           <button type="button" id="catSearchClear" class="cat-search-clear hidden" title="清除分类搜索">✕</button>
+          <div id="catRootDropZone" class="cat-root-drop hidden">↑ 拖到此处成为独立顶级分类</div>
         </div>
         <div id="categoryList" class="cat-list"></div>
       </div>
@@ -422,7 +423,7 @@
     <div class="settings-head">
       <div class="settings-head-title">
         <h3>设置</h3>
-        <span class="settings-head-sub">SoundBin 3.6.1</span>
+        <span class="settings-head-sub">SoundBin 3.6.2</span>
       </div>
       <button class="icon-btn" id="settingsClose" title="关闭设置 (Esc)">✕</button>
     </div>
@@ -917,7 +918,7 @@
         <div class="about-top">
           <img class="about-ico" id="aboutIconImg" src="../assets/icons/tech-blue--standard.png" alt="SoundBin" />
           <div class="about-meta">
-            <div class="about-title">SoundBin <span class="about-ver">v3.6.1</span><span class="about-lic">GPL-3.0</span></div>
+            <div class="about-title">SoundBin <span class="about-ver">v3.6.2</span><span class="about-lic">GPL-3.0</span></div>
             <div class="about-sub">面向声音设计师的本地音效资产检索、实时调制与 DAW 交接工作台</div>
           </div>
         </div>
@@ -931,6 +932,18 @@
           <button class="btn small ghost" id="btnCheckUpdate" type="button">检查新版本</button>
         </div>
         <p class="setting-desc mono" id="updateStatus">官方仓库：https://github.com/ylan58117-svg/SoundBin-Open</p>
+        <div class="about-mirror-box">
+          <div class="about-mirror-head">
+            <span class="about-mirror-label">热更新镜像源（自动多线路回退）</span>
+            <span class="about-mirror-hint">留空则自动尝试：GitHub 官方 → 内置多镜像</span>
+          </div>
+          <div class="setting-row about-mirror-row">
+            <input type="url" id="inpUpdateMirror" class="text-in" placeholder="自定义镜像前缀（可选），例：https://gh-proxy.com/" spellcheck="false" />
+            <button class="btn small accent-soft" id="btnSaveUpdateMirror" type="button">保存</button>
+            <button class="btn small ghost" id="btnResetUpdateMirror" type="button">默认</button>
+          </div>
+          <p class="setting-desc" id="updateMirrorDesc">所有镜像均强制校验 SHA-256，更新后完整保留资料库与设置。</p>
+        </div>
       </div>
 
       <div class="setting" data-group="general">
@@ -1627,6 +1640,7 @@
       <button type="button" class="pitch-pop-reset" id="audioOutPopTest" title="向当前所选设备发送短促测试音">测试发声</button>
       <button type="button" class="pitch-pop-reset" id="audioOutPopRefresh" title="重新扫描系统外接声卡与虚拟声卡">刷新</button>
     </div>
+    <div class="audio-out-warn hidden" id="audioOutPopWarn" role="alert"></div>
     <div class="audio-out-pop-list" id="audioOutPopList"></div>
     <div class="pitch-pop-hint">热切换实时生效于主播放器、多轨对比与采样器</div>
   </div>

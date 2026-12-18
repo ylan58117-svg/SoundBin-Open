@@ -12,7 +12,7 @@
 > Bring multi-terabyte audio libraries from any drive into one fast workspace—search via local Agent CLIs (keyless), cloud APIs, offline multilingual dictionaries, or 36-dim FFT spectrum; audition & shape non-destructively with live VST3 plugins and 12-band EQ; carry your catalog across machines on external drives; and drag straight onto your DAW timeline.
 > **Zero-copy import. Zero modification to original files.** SoundBin always protects your master library.
 
-[![Version](https://img.shields.io/badge/version-3.6.1-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.6.2-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#installation--quick-start)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-organizer--safe-export)
@@ -189,7 +189,7 @@ Open via top-bar **UCS Organize** or `Ctrl+U`:
 ## Installation & Quick Start
 
 ### Windows x64 Portable (Recommended)
-1. Download `SoundBin-3.6.1-Windows-x64.zip` from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
+1. Download `SoundBin-3.6.2-Windows-x64.zip` from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
 2. **Extract to a pure ASCII path** such as `D:\SoundBin` (non-ASCII characters in the executable path can trigger Electron startup error `0xc0000005`).
 3. Double-click `SoundBin.exe`. Electron 44.9.1 and embedded Python 3.12 + `pedalboard 0.9.26` are already bundled—zero external installs required.
 4. Already on v3.3.0+? Update in place via `Settings → About & Open Source → Check for Updates` (~2.7 MB patch).
@@ -202,7 +202,7 @@ Built cleanly via GitHub Actions with open-source Ad-hoc signing:
   brew install --cask ./packaging/homebrew/soundbin.rb
   ```
 - **Option B — Direct Download (`.dmg` / `.zip` from Releases)**:
-  1. Download `SoundBin-3.6.1-macOS-arm64.dmg` (M1/M2/M3/M4) or `SoundBin-3.6.1-macOS-x64.dmg` (Intel) from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
+  1. Download `SoundBin-3.6.2-macOS-arm64.dmg` (M1/M2/M3/M4) or `SoundBin-3.6.2-macOS-x64.dmg` (Intel) from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
   2. Drag `SoundBin.app` into `/Applications`.
   3. On first launch, clear the macOS Gatekeeper quarantine flag in Terminal (required once for unsigned open-source builds):
      ```bash

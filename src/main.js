@@ -7,16 +7,24 @@ if (!process.env.UV_THREADPOOL_SIZE || Number(process.env.UV_THREADPOOL_SIZE) < 
 
 const { app, BrowserWindow, ipcMain, protocol, dialog, shell, Menu, screen, globalShortcut, safeStorage, nativeImage, net, session } = require('electron');
 
-// 3.2.0 云端请求代理兼容：优先直连 Node fetch，网络失败（如系统代理/Clash 非 TUN 模式）自动回退 Electron Chromium net.fetch
+// 3.2.0 / 3.6.2 云端请求代理兼容：公网地址在 Electron 就绪后优先走 Chromium net.fetch（自动遵循系统代理/Clash/PAC），
+// 本机 loopback 直连 Node fetch，失败时以未超时信号互为兜底，彻底杜绝复用已中止 AbortSignal 导致的假超时。
 async function cloudFetch(url, init) {
+  const isLoopback = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(String(url || ''));
+  const hasNet = !!(net && typeof net.fetch === 'function' && app && app.isReady());
+  const tryNetFirst = hasNet && !isLoopback;
+  const primary = tryNetFirst ? (u, o) => net.fetch(u, o) : (u, o) => fetch(u, o);
+  const secondary = tryNetFirst ? (u, o) => fetch(u, o) : (hasNet ? (u, o) => net.fetch(u, o) : null);
   try {
-    return await fetch(url, init);
+    return await primary(url, init);
   } catch (err) {
-    if (err && err.name === 'AbortError') throw err;
-    if (net && typeof net.fetch === 'function') {
-      return await net.fetch(url, init);
+    if (!secondary) throw err;
+    if (err && err.name === 'AbortError' && init?.signal && !/timeout/i.test(String(err.message || ''))) throw err;
+    const fallbackInit = init ? { ...init } : {};
+    if (fallbackInit.signal && fallbackInit.signal.aborted) {
+      fallbackInit.signal = AbortSignal.timeout(15000);
     }
-    throw err;
+    return await secondary(url, fallbackInit);
   }
 }
 const fs = require('node:fs');
@@ -1568,11 +1576,99 @@ ipcMain.handle('library:unindexed-spectral', (_e, limit) => {
     return { ok: false, paths: [], error: String(err) };
   }
 });
-ipcMain.handle('library:missing-items', (_e, limit) => {
+ipcMain.handle('library:missing-items', (_e, limit, afterId) => {
   try {
-    return { ok: true, items: libDb.getMissingItems(limit || 10000) };
+    return { ok: true, ...libDb.getMissingItemsPage(limit || 20000, afterId || 0) };
   } catch (err) {
-    return { ok: false, items: [], error: String(err) };
+    return { ok: false, items: [], lastId: 0, hasMore: false, error: String(err) };
+  }
+});
+
+ipcMain.handle('library:missing-paths-page', (_e, afterId, limit) => {
+  try {
+    return { ok: true, ...libDb.getMissingPathsPage(afterId || 0, limit || 10000) };
+  } catch (err) {
+    return { ok: false, rows: [], lastId: 0, hasMore: false, error: String(err) };
+  }
+});
+
+// 3.6.2 毫秒级无卡顿整盘通断巡检：O(盘符数) 跳跃索引探测 + 分片让步写入，十万级大库首启彻底零「未响应」
+ipcMain.handle('library:sync-drives', async () => {
+  try {
+    const drives = libDb.listDriveRootsForSync();
+    if (!drives.length) {
+      return { ok: true, offlineDrives: [], onlineDrives: [], offlineRoots: [], restoreRoots: [], markedMissing: 0, markedFound: 0, totalMissing: 0 };
+    }
+    const offlineDrives = [];
+    const onlineDrives = [];
+    const offlineRoots = [];
+    const restoreRoots = [];
+    const offlineTodo = [];
+    const restoreTodo = [];
+
+    await Promise.all(drives.map(async (drv) => {
+      const root = drv.root;
+      const rootStat = await withTimeout(fsp.stat(root), 800, null).catch(() => null);
+      if (!rootStat) {
+        offlineDrives.push({ root, reason: 'unmounted' });
+        offlineRoots.push(root);
+        if (drv.hasOnline) offlineTodo.push(drv);
+        return;
+      }
+      // 盘符在线：分散抽样最多 12 个该盘文件路径（首/尾/在线），任意命中 1 条即确认该盘已就绪
+      const samples = Array.isArray(drv.samplePaths) ? drv.samplePaths.slice(0, 12) : [];
+      let sampleHits = 0;
+      for (const sp of samples) {
+        const st = await withTimeout(fsp.stat(sp), 500, null).catch(() => null);
+        if (st && st.isFile()) { sampleHits++; break; }
+      }
+      if (samples.length > 0 && sampleHits === 0) {
+        offlineDrives.push({ root, reason: 'files-missing' });
+        offlineRoots.push(root);
+        if (drv.hasOnline) offlineTodo.push(drv);
+      } else {
+        onlineDrives.push({ root });
+        if (drv.hasMissing) {
+          restoreRoots.push(root);
+          restoreTodo.push(drv);
+        }
+      }
+    }));
+
+    const CHUNK = 5000;
+    let markedMissing = 0;
+    let markedFound = 0;
+    for (const drv of offlineTodo) {
+      while (true) {
+        const ch = libDb.syncDriveMissingStep(drv.rawPrefixes, 1, CHUNK);
+        markedMissing += ch;
+        if (ch < CHUNK) break;
+        await new Promise((r) => setImmediate(r));
+      }
+    }
+    for (const drv of restoreTodo) {
+      while (true) {
+        const ch = libDb.syncDriveMissingStep(drv.rawPrefixes, 0, CHUNK);
+        markedFound += ch;
+        if (ch < CHUNK) break;
+        await new Promise((r) => setImmediate(r));
+      }
+    }
+    if (markedMissing > 0 || markedFound > 0) libDb.invalidateQueryCache();
+    const totalMissing = libDb.countMissing();
+
+    return {
+      ok: true,
+      offlineDrives,
+      onlineDrives,
+      offlineRoots,
+      restoreRoots,
+      markedMissing,
+      markedFound,
+      totalMissing
+    };
+  } catch (err) {
+    return { ok: false, offlineDrives: [], onlineDrives: [], offlineRoots: [], restoreRoots: [], markedMissing: 0, markedFound: 0, totalMissing: 0, error: String(err?.message || err) };
   }
 });
 ipcMain.handle('library:batch-op', (_e, op) => {
@@ -1629,37 +1725,12 @@ ipcMain.handle('app:open-repo', async (_e, target = 'repo') => {
   }
 });
 
-ipcMain.handle('app:check-update', async () => {
-  const current = app.getVersion();
-  try {
-    const resp = await cloudFetch('https://api.github.com/repos/ylan58117-svg/SoundBin-Open/releases/latest', {
-      headers: { 'User-Agent': `SoundBin/${current}`, Accept: 'application/vnd.github+json' },
-      signal: AbortSignal.timeout(6000)
-    });
-    if (resp.status === 404) {
-      return { ok: true, current, latest: current, hasUpdate: false, releaseUrl: SOUNDBIN_REPO_URLS.releases, noReleaseYet: true };
-    }
-    if (!resp.ok) return { ok: false, current, error: `HTTP ${resp.status}` };
-    const data = await resp.json();
-    const tag = String(data?.tag_name || '').replace(/^v/i, '').trim() || current;
-    return {
-      ok: true,
-      current,
-      latest: tag,
-      hasUpdate: compareSemver(tag, current) > 0,
-      releaseUrl: data?.html_url || SOUNDBIN_REPO_URLS.releases,
-      publishedAt: data?.published_at || ''
-    };
-  } catch (err) {
-    return err?.name === 'TimeoutError'
-      ? mainErr('ERR_TIMEOUT', null, { current })
-      : { ok: false, current, error: String(err?.message || err) };
-  }
-});
-
-// 3.3.0 游戏式增量热更新 IPC（GitHub Releases，仅替换 resources/app，不触碰 data/ 与 runtime/）
+// 3.3.0 / 3.6.2 游戏式增量热更新 IPC（支持多镜像自动回退 + 自定义镜像，仅替换 resources/app，不触碰 data/ 与 runtime/）
 const hotUpdater = createHotUpdater({ app, cloudFetch, getUserDataDir: () => userDataDir() });
-ipcMain.handle('update:check', async () => hotUpdater.checkUpdate());
+ipcMain.handle('app:check-update', async (_e, opts) => hotUpdater.checkUpdate(opts || {}));
+ipcMain.handle('update:check', async (_e, opts) => hotUpdater.checkUpdate(opts || {}));
+ipcMain.handle('update:get-config', () => hotUpdater.getConfig());
+ipcMain.handle('update:set-config', async (_e, cfg) => hotUpdater.setConfig(cfg || {}));
 ipcMain.handle('update:download', async (_e, opts) => {
   return hotUpdater.downloadPatch(opts || {}, (prog) => {
     try {
@@ -1668,6 +1739,182 @@ ipcMain.handle('update:download', async (_e, opts) => {
   });
 });
 ipcMain.handle('update:apply', async () => hotUpdater.applyAndRestart());
+
+// 3.6.2 Windows WASAPI 独占模式/静音自诊（专治 Voicemeeter WDM / ASIO / DAW 独占声卡导致 Chromium 静默无声）
+let audioDiagCache = { at: 0, key: '', res: null };
+const AUDIO_DIAG_PS = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class SbWasapiProbe {
+  [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator {}
+  [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDeviceEnumerator {
+    int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IMMDeviceCollection ppDevices);
+    int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+  }
+  [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDeviceCollection { int GetCount(out uint c); int Item(uint n, out IMMDevice d); }
+  [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDevice {
+    int Activate(ref Guid iid, int cls, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+    int OpenPropertyStore(int acc, out IPropertyStore ps);
+    int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    int GetState(out int st);
+  }
+  [Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IPropertyStore { int GetCount(out uint c); int GetAt(uint i, out PROPERTYKEY k); int GetValue(ref PROPERTYKEY k, out PROPVARIANT v); }
+  [StructLayout(LayoutKind.Sequential)] struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+  [StructLayout(LayoutKind.Explicit)] struct PROPVARIANT { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr ptr; }
+  [Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioClient {
+    [PreserveSig] int Initialize(int mode, int flags, long dur, long per, IntPtr fmt, IntPtr guid);
+    [PreserveSig] int GetBufferSize(out uint n);
+    [PreserveSig] int GetStreamLatency(out long l);
+    [PreserveSig] int GetCurrentPadding(out uint p);
+    [PreserveSig] int IsFormatSupported(int m, IntPtr f, out IntPtr c);
+    [PreserveSig] int GetMixFormat(out IntPtr fmt);
+  }
+  [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioEndpointVolume {
+    int R1(IntPtr p); int R2(IntPtr p); int R3(out uint c); int R4(float l, ref Guid g); int R5(float l, ref Guid g);
+    int R6(out float l); int GetMasterVolumeLevelScalar(out float l); int R8(uint n, float l, ref Guid g);
+    int R9(uint n, float l, ref Guid g); int R10(uint n, out float l); int R11(uint n, out float l);
+    int R12(bool m, ref Guid g); int GetMute(out bool m);
+  }
+  [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionManager2 { int A(IntPtr g, int f, out IntPtr c); int B(IntPtr g, int f, out IntPtr v); int GetSessionEnumerator(out IAudioSessionEnumerator se); }
+  [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionEnumerator { int GetCount(out int c); int GetSession(int i, out IAudioSessionControl2 s); }
+  [Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionControl2 {
+    int GetState(out int st); int A([MarshalAs(UnmanagedType.LPWStr)] out string n); int B(string v, ref Guid c);
+    int C([MarshalAs(UnmanagedType.LPWStr)] out string p); int D(string v, ref Guid c); int E(out Guid g);
+    int F(ref Guid g, ref Guid c); int G(IntPtr n); int H(IntPtr n);
+    int I([MarshalAs(UnmanagedType.LPWStr)] out string id); int J([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    int GetProcessId(out uint pid); int K(); int L(bool o);
+  }
+  static string GetName(IMMDevice d) {
+    try {
+      IPropertyStore ps; d.OpenPropertyStore(0, out ps);
+      var k = new PROPERTYKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
+      PROPVARIANT v; ps.GetValue(ref k, out v);
+      return v.ptr != IntPtr.Zero ? Marshal.PtrToStringUni(v.ptr) : "";
+    } catch { return ""; }
+  }
+  public static Dictionary<string, object> Probe(string targetLabel) {
+    var res = new Dictionary<string, object>();
+    res["status"] = "ok"; res["device"] = ""; res["holder"] = ""; res["disabledVirtual"] = ""; res["vol"] = 100; res["mute"] = false; res["hr"] = "";
+    var en = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+    IMMDevice chosen = null;
+    string want = (targetLabel ?? "").Trim();
+    if (want.StartsWith("Default - ", StringComparison.OrdinalIgnoreCase)) want = want.Substring(10).Trim();
+    IMMDeviceCollection colAll; en.EnumAudioEndpoints(0, 3, out colAll);
+    uint cntAll; colAll.GetCount(out cntAll);
+    for (uint i = 0; i < cntAll; i++) {
+      IMMDevice d; colAll.Item(i, out d);
+      int st; d.GetState(out st);
+      string nm = GetName(d);
+      if (st == 2 && nm.IndexOf("Voicemeeter Input", StringComparison.OrdinalIgnoreCase) >= 0) {
+        res["disabledVirtual"] = nm;
+      }
+      if (st == 1 && !string.IsNullOrEmpty(want) && chosen == null) {
+        if (nm.Equals(want, StringComparison.OrdinalIgnoreCase) || nm.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0 || want.IndexOf(nm, StringComparison.OrdinalIgnoreCase) >= 0) {
+          chosen = d;
+        }
+      }
+    }
+    if (chosen == null) en.GetDefaultAudioEndpoint(0, 0, out chosen);
+    if (chosen == null) return res;
+    res["device"] = GetName(chosen);
+    var iidVol = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+    try {
+      object ov; chosen.Activate(ref iidVol, 23, IntPtr.Zero, out ov);
+      var ev = (IAudioEndpointVolume)ov;
+      float vl; bool mt; ev.GetMasterVolumeLevelScalar(out vl); ev.GetMute(out mt);
+      res["vol"] = (int)Math.Round(vl * 100); res["mute"] = mt;
+      if (mt || vl <= 0.001f) res["status"] = "endpoint_muted";
+    } catch {}
+    var iidCli = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
+    try {
+      object oc; chosen.Activate(ref iidCli, 23, IntPtr.Zero, out oc);
+      var cli = (IAudioClient)oc;
+      IntPtr pFmt; int hrMix = cli.GetMixFormat(out pFmt);
+      if (hrMix == 0 && pFmt != IntPtr.Zero) {
+        int hrInit = cli.Initialize(0, 0, 1000000, 0, pFmt, IntPtr.Zero);
+        res["hr"] = "0x" + hrInit.ToString("X8");
+        Marshal.FreeCoTaskMem(pFmt);
+        if ((uint)hrInit == 0x8889000Au) {
+          res["status"] = "exclusive_locked";
+          var iidMgr = new Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F");
+          try {
+            object om; chosen.Activate(ref iidMgr, 23, IntPtr.Zero, out om);
+            var mgr = (IAudioSessionManager2)om;
+            IAudioSessionEnumerator se; mgr.GetSessionEnumerator(out se);
+            int sc; se.GetCount(out sc);
+            for (int j = 0; j < sc; j++) {
+              IAudioSessionControl2 s; se.GetSession(j, out s);
+              int sst; uint pid; s.GetState(out sst); s.GetProcessId(out pid);
+              if (sst == 1 && pid > 0) {
+                try { res["holder"] = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; break; } catch {}
+              }
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+    return res;
+  }
+}
+"@
+[SbWasapiProbe]::Probe($TargetLabel) | ConvertTo-Json -Compress
+`;
+
+ipcMain.handle('audio:diagnose-output', async (_e, opts = {}) => {
+  if (process.platform !== 'win32') return { ok: true, status: 'ok' };
+  const label = String(opts?.deviceLabel || '').trim();
+  const now = Date.now();
+  if (!opts?.force && audioDiagCache.res && audioDiagCache.key === label && (now - audioDiagCache.at) < 6000) {
+    return audioDiagCache.res;
+  }
+  try {
+    const { execFile } = require('node:child_process');
+    const safeLabel = label.replace(/'/g, "''");
+    const script = `$TargetLabel = '${safeLabel}'\n` + AUDIO_DIAG_PS;
+    const enc = Buffer.from(script, 'utf16le').toString('base64');
+    const out = await new Promise((resolve) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-InputFormat', 'None', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', enc],
+        { windowsHide: true, timeout: 6000, maxBuffer: 64 * 1024 },
+        (err, stdout) => {
+          if (err || !stdout) { resolve(null); return; }
+          try { resolve(JSON.parse(String(stdout).trim().split(/\r?\n/).pop())); } catch { resolve(null); }
+        }
+      );
+    });
+    const res = out && typeof out === 'object' ? { ok: true, ...out } : { ok: true, status: 'ok' };
+    audioDiagCache = { at: Date.now(), key: label, res };
+    return res;
+  } catch {
+    return { ok: true, status: 'ok' };
+  }
+});
+
+ipcMain.handle('audio:open-sound-settings', async () => {
+  if (process.platform === 'win32') {
+    try {
+      const { spawn } = require('node:child_process');
+      const child = spawn('control.exe', ['mmsys.cpl,,0'], { detached: true, stdio: 'ignore', windowsHide: true });
+      child.unref();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+  }
+  return { ok: false };
+});
 
 ipcMain.handle('db:stats', () => { try { return { ok: true, ...libDb.stats() }; } catch (e) { return { ok: false, error: String(e) }; } });
 ipcMain.handle('db:vacuum', () => { try { return { ok: true, ...libDb.vacuum() }; } catch (e) { return { ok: false, error: String(e) }; } });
@@ -1726,10 +1973,16 @@ ipcMain.handle('dedupe:check-files', async (_e, payload) => {
   try {
     const paths = Array.isArray(payload?.paths) ? payload.paths.filter((p) => typeof p === 'string' && p) : [];
     if (!paths.length) return { ok: true, sigByPath: {}, matches: [] };
+    // 3.6.2 空库/无历史指纹时，大批量首次导入直接跳过逐文件 15 次随机寻道，避免 5TB 机械硬盘卡死
+    const hasLibSigs = libDb.hasAnyAudioSig();
+    if (!hasLibSigs && payload?.skipIfEmptyLib !== false && paths.length > 200) {
+      return { ok: true, sigByPath: {}, matches: [], skippedEmptyLib: true };
+    }
     const sigByPath = Object.create(null);
     const metaByPath = Object.create(null);
     let cursor = 0;
-    const CONC = isLowSpec() ? 4 : 8;
+    // 机械外接盘 8 并发随机寻道会严重磁头抖动，限制 4 并发更顺滑
+    const CONC = isLowSpec() ? 2 : 4;
     const worker = async () => {
       while (cursor < paths.length) {
         const p = paths[cursor++];
@@ -1755,7 +2008,7 @@ ipcMain.handle('dedupe:check-files', async (_e, payload) => {
     await Promise.all(Array.from({ length: Math.min(CONC, paths.length) }, worker));
 
     const sigs = Object.values(sigByPath);
-    const existingBySig = libDb.findByAudioSigs(sigs);
+    const existingBySig = hasLibSigs ? libDb.findByAudioSigs(sigs) : Object.create(null);
     const batchFirstBySig = Object.create(null);
     const matches = [];
     for (const p of paths) {
@@ -1851,7 +2104,10 @@ async function readCatalogMetaQuick(rootDir) {
         createdAt: Number(m.createdAt) || Math.round(st.mtimeMs),
         deviceName: String(m.deviceName || ''),
         sourcePrefix: String(m.sourcePrefix || ''),
-        appVersion: String(m.appVersion || '')
+        appVersion: String(m.appVersion || ''),
+        driveUid: String(m.driveUid || ''),
+        revision: Number(m.revision) || 1,
+        lineage: Array.isArray(m.lineage) ? m.lineage : []
       };
     }
     return {
@@ -1863,7 +2119,10 @@ async function readCatalogMetaQuick(rootDir) {
       createdAt: Math.round(st.mtimeMs),
       deviceName: '',
       sourcePrefix: '',
-      appVersion: ''
+      appVersion: '',
+      driveUid: '',
+      revision: 1,
+      lineage: []
     };
   } catch {
     return null;
@@ -1903,10 +2162,18 @@ ipcMain.handle('catalog:save', async (_e, payload) => {
     if (!drivePrefix) return { ok: false, error: 'bad-drive' };
     const targetRoot = payload?.customDir ? String(payload.customDir) : drivePrefix;
     const includeHistory = payload?.includeHistory !== false;
+    // 3.6.2 延续同盘稳定 driveUid 并递增 revision，支持 A → B → C 多机无冲突同步
+    const prevMeta = await readCatalogMetaQuick(targetRoot).catch(() => null);
+    const prevUid = (prevMeta && prevMeta.driveUid) ? prevMeta.driveUid : `sbdrv_${crypto.randomUUID()}`;
+    const nextRev = prevMeta ? Math.max(1, (Number(prevMeta.revision) || 1) + 1) : 1;
+    const prevLineage = prevMeta && Array.isArray(prevMeta.lineage) ? prevMeta.lineage : [];
     const cat = libDb.exportDriveCatalog(drivePrefix, {
       includeHistory,
       deviceName: os.hostname(),
-      appVersion: app.getVersion()
+      appVersion: app.getVersion(),
+      driveUid: prevUid,
+      revision: nextRev,
+      lineage: prevLineage
     });
     if (!cat.itemCount) return { ok: false, error: 'no-items-on-drive' };
     const dir = path.join(targetRoot, CATALOG_DIR_NAME);
@@ -1919,6 +2186,9 @@ ipcMain.handle('catalog:save', async (_e, payload) => {
     const metaObj = {
       format: cat.format,
       schemaVersion: cat.schemaVersion,
+      driveUid: cat.driveUid,
+      revision: cat.revision,
+      lineage: cat.lineage,
       appVersion: cat.appVersion,
       createdAt: cat.createdAt,
       deviceName: cat.deviceName,
@@ -1935,12 +2205,28 @@ ipcMain.handle('catalog:save', async (_e, payload) => {
       itemCount: cat.itemCount,
       categoryCount: cat.categoryCount,
       createdAt: cat.createdAt,
-      deviceName: cat.deviceName
+      deviceName: cat.deviceName,
+      driveUid: cat.driveUid,
+      revision: cat.revision
     };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
   }
 });
+
+async function verifyMountPrefixHasSamples(prefix, sampleRels) {
+  if (!prefix || !sampleRels.length) return 0;
+  let hits = 0;
+  for (const rel of sampleRels) {
+    const relWin = String(rel).replace(/\//g, '\\').replace(/^\\+/, '');
+    const p = prefix + relWin;
+    try {
+      const st = await withTimeout(fsp.stat(p), 400, null);
+      if (st && st.isFile()) hits++;
+    } catch { /* ignore */ }
+  }
+  return hits;
+}
 
 ipcMain.handle('catalog:load', async (_e, payload) => {
   try {
@@ -1964,12 +2250,45 @@ ipcMain.handle('catalog:load', async (_e, payload) => {
     const isGzip = raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b;
     const text = (isGzip ? zlib.gunzipSync(raw) : raw).toString('utf8');
     const cat = JSON.parse(text);
+
+    // 3.6.2 若从桌面/其它位置手动选了 .sbcat，自动抽样 6 条反查真实挂载盘符，避免路径全漂移
+    const sampleRels = [];
+    if (Array.isArray(cat?.items) && cat.items.length) {
+      const step = Math.max(1, Math.floor(cat.items.length / 6));
+      for (let i = 0; i < cat.items.length && sampleRels.length < 6; i += step) {
+        if (cat.items[i] && cat.items[i].rel) sampleRels.push(cat.items[i].rel);
+      }
+    }
+    let verifiedSamples = await verifyMountPrefixHasSamples(mountPrefix, sampleRels);
+    let autoDetectedMount = false;
+    if (verifiedSamples === 0 && sampleRels.length > 0 && process.platform === 'win32') {
+      const letters = 'DEFGHIJKLMNOPQRSTUVWXYZC'.split('').map((l) => `${l}:\\`);
+      for (const drv of letters) {
+        if (drv.toLowerCase() === mountPrefix.toLowerCase()) continue;
+        const h = await verifyMountPrefixHasSamples(drv, sampleRels.slice(0, 3));
+        if (h > 0) {
+          mountPrefix = drv;
+          verifiedSamples = h;
+          autoDetectedMount = true;
+          break;
+        }
+      }
+    }
+
     const res = libDb.importDriveCatalog(cat, mountPrefix, {
       mode: payload?.mode || 'merge',
       includeHistory: !!payload?.includeHistory
     });
     if (res && res.ok) libraryLoadedCount = res.total;
-    return { ...res, mountPrefix, sourceDevice: cat.deviceName || '', sourcePrefix: cat.sourcePrefix || '' };
+    return {
+      ...res,
+      mountPrefix,
+      verifiedSamples,
+      sampleTotal: sampleRels.length,
+      autoDetectedMount,
+      sourceDevice: cat.deviceName || '',
+      sourcePrefix: cat.sourcePrefix || ''
+    };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
   }

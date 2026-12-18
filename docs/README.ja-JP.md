@@ -12,7 +12,7 @@
 > 複数ドライブに散らばる数 TB 規模のサウンドライブラリを高速ワークスペースに統合——**ローカル Agent CLI（API キー不要）**・クラウド API・マルチモデル分担・完全オフライン多言語辞書・36 次元 FFT スペクトル検索に対応し、非破壊で加工してそのまま DAW タイムラインへドラッグ＆ドロップできます。
 > **ゼロコピー取り込み・元ファイル完全不変**でマスターライブラリを安全に保護します。
 
-[![Version](https://img.shields.io/badge/version-3.6.1-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.6.2-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#インストール--クイックスタート)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-5-言語整理--安全書き出し)
@@ -109,10 +109,10 @@
 
 ## インストール & クイックスタート
 
-- **Windows x64 ポータブル版**：[GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) から `SoundBin-3.6.1-Windows-x64.zip` をダウンロードし、`D:\SoundBin` 等の ASCII パスへ展開して `SoundBin.exe` を起動（Electron 44.9.1 + 組込 Python 3.12 + `pedalboard 0.9.26` 同梱）。
+- **Windows x64 ポータブル版**：[GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) から `SoundBin-3.6.2-Windows-x64.zip` をダウンロードし、`D:\SoundBin` 等の ASCII パスへ展開して `SoundBin.exe` を起動（Electron 44.9.1 + 組込 Python 3.12 + `pedalboard 0.9.26` 同梱）。
 - **macOS（`arm64` / `x64`）**：
   - Homebrew：`brew install --cask ./packaging/homebrew/soundbin.rb`
-  - 直接インストール：`SoundBin-3.6.1-macOS-arm64.dmg` または `SoundBin-3.6.1-macOS-x64.dmg` を `/Applications` へコピー後、初回のみターミナルで `xattr -cr /Applications/SoundBin.app` を実行。
+  - 直接インストール：`SoundBin-3.6.2-macOS-arm64.dmg` または `SoundBin-3.6.2-macOS-x64.dmg` を `/Applications` へコピー後、初回のみターミナルで `xattr -cr /Applications/SoundBin.app` を実行。
 
 ---
 

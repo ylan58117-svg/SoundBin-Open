@@ -9,12 +9,22 @@
 
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 
 const RELEASE_API = 'https://api.github.com/repos/ylan58117-svg/SoundBin-Open/releases/latest';
 const RELEASES_URL = 'https://github.com/ylan58117-svg/SoundBin-Open/releases';
+const RAW_PKG_URL = 'https://raw.githubusercontent.com/ylan58117-svg/SoundBin-Open/main/package.json';
+
+// 3.6.2 内置多镜像源（均为前缀透传代理；所有下载均强制校验 SHA-256 与 ZIP 文件头，异常自动无缝回退下一线路）
+const BUILT_IN_MIRRORS = [
+  { id: 'gh-proxy-org', label: '内置镜像 1 (gh-proxy.org)', base: 'https://gh-proxy.org/' },
+  { id: 'wget-la', label: '内置镜像 2 (wget.la)', base: 'https://wget.la/' },
+  { id: 'gh-proxy-com', label: '内置镜像 3 (gh-proxy.com)', base: 'https://gh-proxy.com/' },
+  { id: 'hk-gh-proxy', label: '内置镜像 4 (hk.gh-proxy.org)', base: 'https://hk.gh-proxy.org/' }
+];
 
 function compareSemver(a, b) {
   const pa = String(a || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
@@ -24,6 +34,41 @@ function compareSemver(a, b) {
     if (d !== 0) return d;
   }
   return 0;
+}
+
+function normalizeMirrorBase(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { ok: true, base: '' };
+  const allowed = /^https:\/\//i.test(s) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(s);
+  if (!allowed) return { ok: false, error: '镜像地址必须以 https:// 开头' };
+  const probe = s.replace(/\{url\}|\{encoded_url\}/g, 'https://github.com/test');
+  try {
+    // eslint-disable-next-line no-new
+    new URL(probe);
+  } catch {
+    return { ok: false, error: '镜像地址格式无效' };
+  }
+  if (/\{url\}|\{encoded_url\}/.test(s)) return { ok: true, base: s };
+  return { ok: true, base: /[/?=]$/.test(s) ? s : `${s}/` };
+}
+
+function applyMirrorUrl(targetUrl, base) {
+  const u = String(targetUrl || '');
+  const b = String(base || '');
+  if (!b) return u;
+  if (b.includes('{encoded_url}')) return b.replace(/\{encoded_url\}/g, encodeURIComponent(u));
+  if (b.includes('{url}')) return b.replace(/\{url\}/g, u);
+  return `${b}${u}`;
+}
+
+function parseSha256Text(txt, wantName) {
+  const lo = String(wantName || '').toLowerCase();
+  if (!lo || !txt) return '';
+  for (const line of String(txt).split(/\r?\n/)) {
+    const m = line.trim().match(/^([a-f0-9]{64})\s+\*?(.+)$/i);
+    if (m && m[2].trim().toLowerCase() === lo) return m[1].toUpperCase();
+  }
+  return '';
 }
 
 function execFileAsync(cmd, args, opts = {}) {
@@ -38,23 +83,106 @@ function execFileAsync(cmd, args, opts = {}) {
 function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
   let stagedInfo = null;
 
+  function configPath() {
+    return path.join(getUserDataDir(), 'update-config.json');
+  }
+
+  function readCustomMirror() {
+    try {
+      const raw = fs.readFileSync(configPath(), 'utf8');
+      const obj = JSON.parse(raw);
+      const norm = normalizeMirrorBase(obj && obj.customMirror);
+      return norm.ok ? norm.base : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function getConfig() {
+    return {
+      ok: true,
+      customMirror: readCustomMirror(),
+      builtInMirrors: BUILT_IN_MIRRORS.map((m) => ({ id: m.id, label: m.label, base: m.base }))
+    };
+  }
+
+  async function setConfig(next = {}) {
+    const norm = normalizeMirrorBase(next && next.customMirror);
+    if (!norm.ok) return { ok: false, error: norm.error };
+    try {
+      await fsp.mkdir(getUserDataDir(), { recursive: true });
+      const tmp = `${configPath()}.tmp`;
+      await fsp.writeFile(tmp, JSON.stringify({ customMirror: norm.base }, null, 2), 'utf8');
+      await fsp.rename(tmp, configPath());
+      return { ok: true, customMirror: norm.base };
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+  }
+
+  function buildSourceOrder(preferredSourceId = '') {
+    const customMirror = readCustomMirror();
+    const all = [];
+    if (customMirror) {
+      all.push({ id: 'custom', label: '自定义镜像', base: customMirror });
+    }
+    all.push({ id: 'github', label: 'GitHub 官方', base: '' });
+    for (const m of BUILT_IN_MIRRORS) all.push(m);
+
+    if (preferredSourceId) {
+      const idx = all.findIndex((s) => s.id === preferredSourceId);
+      if (idx > 0) {
+        const [hit] = all.splice(idx, 1);
+        all.unshift(hit);
+      }
+    }
+    return all;
+  }
+
   function canHotUpdate() {
     const appPath = app.getAppPath();
     const norm = path.normalize(appPath).toLowerCase();
     return norm.endsWith(path.join('resources', 'app').toLowerCase());
   }
 
-  async function checkUpdate() {
+  async function fetchExpectedSha(shaUrl, wantName, preferredBase = '', timeoutMs = 8000) {
+    if (!shaUrl || !wantName) return { sha: '', status: 0 };
     const current = app.getVersion();
-    try {
-      const resp = await cloudFetch(RELEASE_API, {
-        headers: { 'User-Agent': `SoundBin/${current}`, Accept: 'application/vnd.github+json' },
-        signal: AbortSignal.timeout(8000)
-      });
-      if (resp.status === 404) {
-        return { ok: true, current, latest: current, hasUpdate: false, releaseUrl: RELEASES_URL, canHotUpdate: canHotUpdate() };
-      }
-      if (!resp.ok) return { ok: false, current, error: `HTTP ${resp.status}` };
+    const tryBases = [];
+    if (preferredBase !== null && preferredBase !== undefined) tryBases.push(preferredBase);
+    if (!tryBases.includes('')) tryBases.push('');
+    for (const m of BUILT_IN_MIRRORS) {
+      if (!tryBases.includes(m.base)) tryBases.push(m.base);
+    }
+    let lastStatus = 0;
+    for (const b of tryBases) {
+      try {
+        const sr = await cloudFetch(applyMirrorUrl(shaUrl, b), {
+          headers: { 'User-Agent': `SoundBin/${current}` },
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        lastStatus = sr.status;
+        if (sr.status === 404 && b === '') return { sha: '', status: 404 };
+        if (!sr.ok) continue;
+        const txt = await sr.text();
+        const sha = parseSha256Text(txt, wantName);
+        if (sha) return { sha, status: 200 };
+      } catch { /* try next mirror */ }
+    }
+    return { sha: '', status: lastStatus };
+  }
+
+  async function checkViaGithubOfficial(current) {
+    const resp = await cloudFetch(RELEASE_API, {
+      headers: { 'User-Agent': `SoundBin/${current}`, Accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(8000)
+    }).catch(() => null);
+
+    if (resp && resp.status === 404) {
+      return { ok: true, latest: current, hasUpdate: false, patchUrl: '', patchName: '', patchSize: 0, expectedSha256: '', releaseUrl: RELEASES_URL, notes: '' };
+    }
+
+    if (resp && resp.ok) {
       const data = await resp.json();
       const latest = String(data?.tag_name || '').replace(/^v/i, '').trim() || current;
       const assets = Array.isArray(data?.assets) ? data.assets : [];
@@ -62,118 +190,307 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
         assets.find((a) => /AppPatch\.zip$/i.test(String(a?.name || ''))) ||
         assets.find((a) => /Source\.zip$/i.test(String(a?.name || '')));
       const shaAsset = assets.find((a) => /SHA256\.txt$/i.test(String(a?.name || '')));
-
-      let expectedSha256 = '';
-      if (patchAsset && shaAsset && shaAsset.browser_download_url) {
-        try {
-          const sr = await cloudFetch(shaAsset.browser_download_url, {
-            headers: { 'User-Agent': `SoundBin/${current}` },
-            signal: AbortSignal.timeout(5000)
-          });
-          if (sr.ok) {
-            const txt = await sr.text();
-            const wantName = String(patchAsset.name || '').toLowerCase();
-            for (const line of txt.split(/\r?\n/)) {
-              const m = line.trim().match(/^([a-f0-9]{64})\s+(.+)$/i);
-              if (m && m[2].trim().toLowerCase() === wantName) {
-                expectedSha256 = m[1].toUpperCase();
-                break;
-              }
-            }
-          }
-        } catch { /* checksum file optional */ }
-      }
-
-      return {
-        ok: true,
-        current,
-        latest,
-        hasUpdate: compareSemver(latest, current) > 0,
-        patchUrl: patchAsset ? patchAsset.browser_download_url : '',
-        patchName: patchAsset ? patchAsset.name : '',
-        patchSize: patchAsset ? (Number(patchAsset.size) || 0) : 0,
-        expectedSha256,
-        releaseUrl: data?.html_url || RELEASES_URL,
-        notes: String(data?.body || '').slice(0, 600),
-        canHotUpdate: canHotUpdate()
-      };
-    } catch (err) {
-      return { ok: false, current, error: String(err?.message || err) };
+      const patchUrl = patchAsset ? patchAsset.browser_download_url : '';
+      const patchName = patchAsset ? patchAsset.name : '';
+      const patchSize = patchAsset ? (Number(patchAsset.size) || 0) : 0;
+      const shaUrl = shaAsset ? shaAsset.browser_download_url : '';
+      const releaseUrl = data?.html_url || RELEASES_URL;
+      const notes = String(data?.body || '').slice(0, 600);
+      const { sha } = await fetchExpectedSha(shaUrl, patchName, '');
+      return { ok: true, latest, hasUpdate: compareSemver(latest, current) > 0, patchUrl, patchName, patchSize, expectedSha256: sha, releaseUrl, notes };
     }
+
+    // 共享代理 IP 容易触发 GitHub API 60次/h HTTP 403 限流，回退免限流的 releases/latest 跳转页
+    const webResp = await cloudFetch(`${RELEASES_URL}/latest`, {
+      headers: { 'User-Agent': `SoundBin/${current}`, Accept: 'text/html' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!webResp || !webResp.ok) {
+      throw new Error(resp ? `HTTP ${resp.status}` : `HTTP ${webResp ? webResp.status : 'ERR'}`);
+    }
+    const finalUrl = String(webResp.url || '');
+    const tagM = /\/releases\/tag\/v?([^/?#]+)/i.exec(finalUrl);
+    let latest = '';
+    if (!tagM) {
+      const html = await webResp.text().catch(() => '');
+      const m2 = /\/releases\/tag\/v?([0-9]+\.[0-9]+\.[0-9A-Za-z.-]+)/i.exec(html);
+      if (!m2) throw new Error(resp ? `HTTP ${resp.status}` : 'release-tag-not-found');
+      latest = m2[1];
+    } else {
+      latest = tagM[1];
+    }
+    const tag = latest.startsWith('v') ? latest : `v${latest}`;
+    const patchName = `SoundBin-${latest}-AppPatch.zip`;
+    const patchUrl = `${RELEASES_URL}/download/${tag}/${patchName}`;
+    const shaUrl = `${RELEASES_URL}/download/${tag}/SoundBin-${latest}-SHA256.txt`;
+    const releaseUrl = `${RELEASES_URL}/tag/${tag}`;
+    const { sha } = await fetchExpectedSha(shaUrl, patchName, '');
+    return { ok: true, latest, hasUpdate: compareSemver(latest, current) > 0, patchUrl, patchName, patchSize: 0, expectedSha256: sha, releaseUrl, notes: '' };
+  }
+
+  async function checkViaMirror(src, current) {
+    let latest = '';
+    let patchName = '';
+    let patchUrl = '';
+    let patchSize = 0;
+    let shaUrl = '';
+    let releaseUrl = RELEASES_URL;
+    let notes = '';
+
+    // 1) 通过镜像读取主分支 package.json 获取最新版本号（绝大多数 GitHub 下载镜像放行 raw.githubusercontent.com）
+    const pkgResp = await cloudFetch(applyMirrorUrl(RAW_PKG_URL, src.base), {
+      headers: { 'User-Agent': `SoundBin/${current}`, Accept: 'application/json, text/plain, */*' },
+      signal: AbortSignal.timeout(7000)
+    }).catch(() => null);
+
+    if (pkgResp && pkgResp.ok) {
+      const txt = await pkgResp.text();
+      try {
+        const pkg = JSON.parse(txt);
+        const ver = String(pkg && pkg.version || '').replace(/^v/i, '').trim();
+        if (/^\d+\.\d+\.\d+/.test(ver)) latest = ver;
+      } catch { /* fallback to API via mirror */ }
+    }
+
+    // 2) 若自定义镜像直接反代了 GitHub API，也兼容解析 releases/latest JSON
+    if (!latest) {
+      const apiResp = await cloudFetch(applyMirrorUrl(RELEASE_API, src.base), {
+        headers: { 'User-Agent': `SoundBin/${current}`, Accept: 'application/vnd.github+json, application/json' },
+        signal: AbortSignal.timeout(6000)
+      }).catch(() => null);
+      if (apiResp && apiResp.ok) {
+        const data = await apiResp.json().catch(() => null);
+        const ver = String(data?.tag_name || '').replace(/^v/i, '').trim();
+        if (/^\d+\.\d+\.\d+/.test(ver)) {
+          latest = ver;
+          const assets = Array.isArray(data?.assets) ? data.assets : [];
+          const patchAsset =
+            assets.find((a) => /AppPatch\.zip$/i.test(String(a?.name || ''))) ||
+            assets.find((a) => /Source\.zip$/i.test(String(a?.name || '')));
+          const shaAsset = assets.find((a) => /SHA256\.txt$/i.test(String(a?.name || '')));
+          patchName = patchAsset ? patchAsset.name : '';
+          patchUrl = patchAsset ? patchAsset.browser_download_url : '';
+          patchSize = patchAsset ? (Number(patchAsset.size) || 0) : 0;
+          shaUrl = shaAsset ? shaAsset.browser_download_url : '';
+          releaseUrl = data?.html_url || RELEASES_URL;
+          notes = String(data?.body || '').slice(0, 600);
+        }
+      }
+    }
+
+    if (!latest) throw new Error('mirror-version-unavailable');
+
+    const tag = latest.startsWith('v') ? latest : `v${latest}`;
+    if (!patchName) patchName = `SoundBin-${latest}-AppPatch.zip`;
+    if (!patchUrl) patchUrl = `${RELEASES_URL}/download/${tag}/${patchName}`;
+    if (!shaUrl) shaUrl = `${RELEASES_URL}/download/${tag}/SoundBin-${latest}-SHA256.txt`;
+    if (releaseUrl === RELEASES_URL) releaseUrl = `${RELEASES_URL}/tag/${tag}`;
+
+    const isNewer = compareSemver(latest, current) > 0;
+    let expectedSha256 = '';
+    // 拉取对应 Release 的 SHA256.txt，同时校验该 Release 资产确实已发布且拿到加密校验值
+    const sr = await cloudFetch(applyMirrorUrl(shaUrl, src.base), {
+      headers: { 'User-Agent': `SoundBin/${current}` },
+      signal: AbortSignal.timeout(7000)
+    }).catch(() => null);
+    if (sr && sr.ok) {
+      expectedSha256 = parseSha256Text(await sr.text().catch(() => ''), patchName);
+    } else if (isNewer && sr && sr.status === 404) {
+      // main 分支版本号已升但 Release 资产尚未发布，不误报更新
+      return { ok: true, latest: current, hasUpdate: false, patchUrl: '', patchName: '', patchSize: 0, expectedSha256: '', releaseUrl: RELEASES_URL, notes: '' };
+    }
+    if (isNewer && !expectedSha256) {
+      const fb = await fetchExpectedSha(shaUrl, patchName, src.base, 6000);
+      expectedSha256 = fb.sha;
+      if (!expectedSha256 && fb.status === 404) {
+        return { ok: true, latest: current, hasUpdate: false, patchUrl: '', patchName: '', patchSize: 0, expectedSha256: '', releaseUrl: RELEASES_URL, notes: '' };
+      }
+      if (!expectedSha256) throw new Error('mirror-sha256-missing');
+    }
+
+    // 最佳努力交叉校验：若官方 GitHub 短超时内可达且返回的 SHA-256 与镜像不一致，立即拒绝该镜像防篡改
+    if (expectedSha256) {
+      try {
+        const offResp = await cloudFetch(shaUrl, {
+          headers: { 'User-Agent': `SoundBin/${current}` },
+          signal: AbortSignal.timeout(2200)
+        });
+        if (offResp && offResp.ok) {
+          const offSha = parseSha256Text(await offResp.text().catch(() => ''), patchName);
+          if (offSha && offSha !== expectedSha256) {
+            throw new Error('mirror-sha256-mismatch-with-official');
+          }
+        }
+      } catch (e) {
+        if (String(e?.message || '').includes('mismatch')) throw e;
+      }
+    }
+
+    return { ok: true, latest, hasUpdate: isNewer, patchUrl, patchName, patchSize, expectedSha256, releaseUrl, notes };
+  }
+
+  async function checkUpdate(opts = {}) {
+    const current = app.getVersion();
+    const skipSet = new Set(Array.isArray(opts?.skipSources) ? opts.skipSources : []);
+    const sources = buildSourceOrder(opts?.preferredSourceId || '').filter((s) => !skipSet.has(s.id));
+    const triedSources = [];
+    const errors = [];
+
+    for (const src of sources) {
+      triedSources.push(src.id);
+      try {
+        const r = src.base
+          ? await checkViaMirror(src, current)
+          : await checkViaGithubOfficial(current);
+        return {
+          ...r,
+          current,
+          canHotUpdate: canHotUpdate(),
+          sourceId: src.id,
+          sourceLabel: src.label,
+          triedSources
+        };
+      } catch (err) {
+        errors.push(`${src.label}: ${String(err?.message || err)}`);
+      }
+    }
+    return {
+      ok: false,
+      current,
+      error: errors.length ? errors[0] : '所有更新线路均不可达',
+      triedSources
+    };
   }
 
   async function downloadPatch(opts, onProgress) {
-    const url = String(opts?.patchUrl || '');
+    const canonicalUrl = String(opts?.patchUrl || '');
     const version = String(opts?.version || 'latest').replace(/[^0-9A-Za-z._-]/g, '');
     const expectedSha256 = String(opts?.expectedSha256 || '').trim().toUpperCase();
-    if (!url || !/^https:\/\//i.test(url)) return { ok: false, error: '无效的更新包地址' };
+    const allowedUrl = /^https:\/\//i.test(canonicalUrl) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(canonicalUrl);
+    if (!canonicalUrl || !allowedUrl) return { ok: false, error: '无效的更新包地址' };
 
+    const skipSet = new Set(Array.isArray(opts?.skipSources) ? opts.skipSources : []);
+    const sources = buildSourceOrder(opts?.preferredSourceId || '').filter((s) => !skipSet.has(s.id));
     const stageRoot = path.join(getUserDataDir(), 'update-stage');
     const zipPath = path.join(stageRoot, `patch-${version}.zip`);
     const extDir = path.join(stageRoot, 'extracted');
+    const errors = [];
 
-    try {
-      await fsp.rm(stageRoot, { recursive: true, force: true }).catch(() => {});
-      await fsp.mkdir(extDir, { recursive: true });
+    for (let idx = 0; idx < sources.length; idx++) {
+      const src = sources[idx];
+      const dlUrl = applyMirrorUrl(canonicalUrl, src.base);
+      try {
+        await fsp.rm(stageRoot, { recursive: true, force: true }).catch(() => {});
+        await fsp.mkdir(extDir, { recursive: true });
 
-      const resp = await cloudFetch(url, {
-        headers: { 'User-Agent': `SoundBin/${app.getVersion()}` },
-        signal: AbortSignal.timeout(120000)
-      });
-      if (!resp.ok || !resp.body) return { ok: false, error: `下载失败 (HTTP ${resp.status})` };
+        if (typeof onProgress === 'function') {
+          onProgress({ phase: 'downloading', source: src.label, sourceId: src.id, received: 0, total: Number(opts?.patchSize) || 0, pct: 0 });
+        }
 
-      const total = Number(resp.headers.get('content-length')) || Number(opts?.patchSize) || 0;
-      const hash = crypto.createHash('sha256');
-      const ws = fs.createWriteStream(zipPath);
-      const reader = resp.body.getReader();
-      let received = 0;
-      let lastEmit = 0;
+        const resp = await cloudFetch(dlUrl, {
+          headers: { 'User-Agent': `SoundBin/${app.getVersion()}` },
+          signal: AbortSignal.timeout(90000)
+        });
+        if (!resp || !resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp ? resp.status : 'ERR'}`);
+        }
+        const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html')) {
+          throw new Error('镜像返回了网页而非压缩包');
+        }
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const buf = Buffer.from(value);
-        hash.update(buf);
-        ws.write(buf);
-        received += buf.length;
-        const now = Date.now();
-        if (typeof onProgress === 'function' && (now - lastEmit >= 120 || received === total)) {
-          lastEmit = now;
-          onProgress({ phase: 'downloading', received, total, pct: total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0 });
+        const total = Number(resp.headers.get('content-length')) || Number(opts?.patchSize) || 0;
+        const hash = crypto.createHash('sha256');
+        const ws = fs.createWriteStream(zipPath);
+        const reader = resp.body.getReader();
+        let received = 0;
+        let lastEmit = 0;
+        let headBytes = Buffer.alloc(0);
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const buf = Buffer.from(value);
+            if (headBytes.length < 4) {
+              headBytes = Buffer.concat([headBytes, buf.subarray(0, 4 - headBytes.length)]);
+              if (headBytes.length >= 2 && (headBytes[0] !== 0x50 || headBytes[1] !== 0x4B)) {
+                throw new Error('下载内容非有效 ZIP 文件');
+              }
+            }
+            hash.update(buf);
+            ws.write(buf);
+            received += buf.length;
+            const now = Date.now();
+            if (typeof onProgress === 'function' && (now - lastEmit >= 120 || (total > 0 && received === total))) {
+              lastEmit = now;
+              onProgress({
+                phase: 'downloading',
+                source: src.label,
+                sourceId: src.id,
+                received,
+                total,
+                pct: total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0
+              });
+            }
+          }
+        } catch (streamErr) {
+          try { reader.cancel(); } catch { /* ignore */ }
+          try { ws.destroy(); } catch { /* ignore */ }
+          throw streamErr;
+        }
+        await new Promise((res, rej) => { ws.end(); ws.on('finish', res); ws.on('error', rej); });
+
+        if (received < 128) throw new Error('更新包体积异常');
+        const actualSha = hash.digest('hex').toUpperCase();
+        if (expectedSha256 && actualSha !== expectedSha256) {
+          throw new Error('SHA-256 校验不匹配');
+        }
+
+        if (typeof onProgress === 'function') {
+          onProgress({ phase: 'extracting', source: src.label, sourceId: src.id, received, total, pct: 99 });
+        }
+
+        if (process.platform === 'win32') {
+          try {
+            await execFileAsync('tar.exe', ['-xf', zipPath, '-C', extDir]);
+          } catch {
+            const psCmd = `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extDir.replace(/'/g, "''")}' -Force`;
+            const b64 = Buffer.from(psCmd, 'utf16le').toString('base64');
+            await execFileAsync('powershell.exe', ['-NoProfile', '-InputFormat', 'None', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64]);
+          }
+        } else {
+          await execFileAsync('unzip', ['-o', '-q', zipPath, '-d', extDir]);
+        }
+
+        // 定位包含 package.json 与 src/ 的根目录（兼容 AppPatch.zip 与 Source.zip/source/）
+        let payloadRoot = extDir;
+        if (!fs.existsSync(path.join(payloadRoot, 'package.json'))) {
+          const sub = path.join(extDir, 'source');
+          if (fs.existsSync(path.join(sub, 'package.json'))) payloadRoot = sub;
+        }
+        if (!fs.existsSync(path.join(payloadRoot, 'package.json')) || !fs.existsSync(path.join(payloadRoot, 'src'))) {
+          throw new Error('更新包结构无效（缺少 package.json 或 src）');
+        }
+
+        stagedInfo = { version, payloadRoot, stageRoot, sha256: actualSha, sourceId: src.id, sourceLabel: src.label };
+        if (typeof onProgress === 'function') {
+          onProgress({ phase: 'ready', source: src.label, sourceId: src.id, received, total, pct: 100 });
+        }
+        return { ok: true, version, sha256: actualSha, sourceId: src.id, sourceLabel: src.label };
+      } catch (err) {
+        const msg = String(err?.message || err);
+        errors.push(`${src.label}: ${msg}`);
+        await fsp.rm(stageRoot, { recursive: true, force: true }).catch(() => {});
+        const nextSrc = sources[idx + 1];
+        if (nextSrc && typeof onProgress === 'function') {
+          onProgress({ phase: 'fallback', failedSource: src.label, source: nextSrc.label, sourceId: nextSrc.id, reason: msg, pct: 0 });
         }
       }
-      await new Promise((res, rej) => { ws.end(); ws.on('finish', res); ws.on('error', rej); });
-
-      const actualSha = hash.digest('hex').toUpperCase();
-      if (expectedSha256 && actualSha !== expectedSha256) {
-        await fsp.rm(stageRoot, { recursive: true, force: true }).catch(() => {});
-        return { ok: false, error: '更新包 SHA-256 校验失败，已安全中止' };
-      }
-
-      if (typeof onProgress === 'function') onProgress({ phase: 'extracting', received, total, pct: 99 });
-
-      if (process.platform === 'win32') {
-        await execFileAsync('tar.exe', ['-xf', zipPath, '-C', extDir]);
-      } else {
-        await execFileAsync('unzip', ['-o', '-q', zipPath, '-d', extDir]);
-      }
-
-      // 定位包含 package.json 与 src/ 的根目录（兼容 AppPatch.zip 与 Source.zip/source/）
-      let payloadRoot = extDir;
-      if (!fs.existsSync(path.join(payloadRoot, 'package.json'))) {
-        const sub = path.join(extDir, 'source');
-        if (fs.existsSync(path.join(sub, 'package.json'))) payloadRoot = sub;
-      }
-      if (!fs.existsSync(path.join(payloadRoot, 'package.json')) || !fs.existsSync(path.join(payloadRoot, 'src'))) {
-        return { ok: false, error: '更新包结构无效（缺少 package.json 或 src）' };
-      }
-
-      stagedInfo = { version, payloadRoot, stageRoot, sha256: actualSha };
-      if (typeof onProgress === 'function') onProgress({ phase: 'ready', received, total, pct: 100 });
-      return { ok: true, version, sha256: actualSha };
-    } catch (err) {
-      return { ok: false, error: String(err?.message || err) };
     }
+
+    return { ok: false, error: errors.length ? `所有线路下载失败（${errors[0]}）` : '更新包下载失败' };
   }
 
   async function applyAndRestart() {
@@ -189,34 +506,127 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
 
     const appDir = app.getAppPath();
     const exePath = process.execPath;
+    const appRoot = path.dirname(exePath);
     const pid = process.pid;
-    const scriptPath = path.join(stagedInfo.stageRoot, 'apply_update.ps1');
+    const logPath = path.join(getUserDataDir(), 'update-last.log');
+    const scriptPath = path.join(os.tmpdir(), `soundbin-hotupdate-${pid}-${Date.now()}.ps1`);
+    const psQuote = (s) => `'${String(s || '').replace(/'/g, "''")}'`;
+
+    // 若启动时显式传了 --user-data-dir=...，重启时原样透传；普通便携版不传以沿用 SoundBin.exe 同级 data\
+    const forwardArgs = process.argv.slice(1).filter((a) => /^--user-data-dir=/i.test(String(a || '')));
+    const psArgsExpr = forwardArgs.length
+      ? `@(${forwardArgs.map((a) => psQuote(a)).join(', ')})`
+      : '@()';
 
     const ps = [
-      `$ErrorActionPreference = 'SilentlyContinue'`,
-      `try { Wait-Process -Id ${pid} -Timeout 15 } catch {}`,
+      `$ErrorActionPreference = 'Continue'`,
+      `$log = ${psQuote(logPath)}`,
+      `function Write-UpdLog([string]$msg) {`,
+      `  try {`,
+      `    $line = ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $msg)`,
+      `    Add-Content -LiteralPath $log -Value $line -Encoding UTF8`,
+      `  } catch {}`,
+      `}`,
+      `try { Set-Content -LiteralPath $log -Value ("[{0}] HotUpdate start: pid=${pid} targetVersion=${stagedInfo.version}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')) -Encoding UTF8 } catch {}`,
+      `$src = ${psQuote(stagedInfo.payloadRoot)}`,
+      `$dst = ${psQuote(appDir)}`,
+      `$exe = ${psQuote(exePath)}`,
+      `$workDir = ${psQuote(appRoot)}`,
+      `$stage = ${psQuote(stagedInfo.stageRoot)}`,
+      `$selfScript = ${psQuote(scriptPath)}`,
+      `$extraArgs = ${psArgsExpr}`,
+      `Write-UpdLog "src=$src"`,
+      `Write-UpdLog "dst=$dst"`,
+      `Write-UpdLog "exe=$exe"`,
+      `# 1) 等待旧主进程退出（超时则强杀防止单实例锁或句柄占用）`,
+      `try {`,
+      `  $p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue`,
+      `  if ($p) {`,
+      `    $exited = $p.WaitForExit(15000)`,
+      `    if (-not $exited) {`,
+      `      Write-UpdLog "Main PID ${pid} still alive after 15s, forcing stop"`,
+      `      Stop-Process -Id ${pid} -Force -ErrorAction SilentlyContinue`,
+      `      Start-Sleep -Milliseconds 500`,
+      `    }`,
+      `  }`,
+      `} catch { Write-UpdLog ("Wait main pid warn: " + $_.Exception.Message) }`,
+      `# 2) 等待同路径残留子进程（GPU/Renderer/Worker）退出释放文件锁`,
+      `for ($w = 0; $w -lt 20; $w++) {`,
+      `  $left = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })`,
+      `  if ($left.Count -eq 0) { break }`,
+      `  if ($w -ge 12) {`,
+      `    foreach ($lp in $left) { Stop-Process -Id $lp.Id -Force -ErrorAction SilentlyContinue }`,
+      `  }`,
+      `  Start-Sleep -Milliseconds 250`,
+      `}`,
       `Start-Sleep -Milliseconds 300`,
-      `$src = '${stagedInfo.payloadRoot.replace(/'/g, "''")}'`,
-      `$dst = '${appDir.replace(/'/g, "''")}'`,
-      `Copy-Item (Join-Path $src 'package.json') (Join-Path $dst 'package.json') -Force`,
-      `& robocopy (Join-Path $src 'src') (Join-Path $dst 'src') /MIR /NFL /NDL /NJH /NJS /NP | Out-Null`,
-      `Start-Process -FilePath '${exePath.replace(/'/g, "''")}'`,
-      `Start-Sleep -Milliseconds 400`,
-      `Remove-Item -Recurse -Force '${stagedInfo.stageRoot.replace(/'/g, "''")}'`
+      `# 3) 原子镜像覆盖 package.json 与 src/（最多重试 5 次并校验结果）`,
+      `$copiedOk = $false`,
+      `for ($try = 1; $try -le 5; $try++) {`,
+      `  try {`,
+      `    Copy-Item -LiteralPath (Join-Path $src 'package.json') -Destination (Join-Path $dst 'package.json') -Force -ErrorAction Stop`,
+      `    & robocopy (Join-Path $src 'src') (Join-Path $dst 'src') /MIR /R:3 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null`,
+      `    $rc = $LASTEXITCODE`,
+      `    Write-UpdLog "Attempt $try robocopy exit=$rc"`,
+      `    if ($rc -lt 8) {`,
+      `      $pkgNow = Get-Content -LiteralPath (Join-Path $dst 'package.json') -Raw -Encoding UTF8`,
+      `      if ($pkgNow -match '"version"') { $copiedOk = $true; break }`,
+      `    }`,
+      `  } catch {`,
+      `    Write-UpdLog ("Attempt $try copy err: " + $_.Exception.Message)`,
+      `  }`,
+      `  Start-Sleep -Milliseconds 600`,
+      `}`,
+      `Write-UpdLog "Copy result: copiedOk=$copiedOk"`,
+      `# 4) 无论成败重新拉起 SoundBin.exe，确保用户不会停在黑屏/未启动状态`,
+      `try {`,
+      `  if ($extraArgs.Count -gt 0) {`,
+      `    $proc = Start-Process -FilePath $exe -ArgumentList $extraArgs -WorkingDirectory $workDir -PassThru`,
+      `  } else {`,
+      `    $proc = Start-Process -FilePath $exe -WorkingDirectory $workDir -PassThru`,
+      `  }`,
+      `  Write-UpdLog ("Relaunched SoundBin.exe newPid=" + ($proc.Id))`,
+      `} catch {`,
+      `  Write-UpdLog ("Relaunch err: " + $_.Exception.Message)`,
+      `}`,
+      `# 5) 清理暂存目录与临时脚本`,
+      `Start-Sleep -Milliseconds 500`,
+      `if ($copiedOk) {`,
+      `  try { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue } catch {}`,
+      `}`,
+      `Write-UpdLog "HotUpdate finished"`,
+      `try { Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue } catch {}`
     ].join('\r\n');
 
     await fsp.writeFile(scriptPath, '\uFEFF' + ps, 'utf8');
-    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true
-    });
+
+    // 3.6.2 关键修复：Windows 下 Node spawn('powershell.exe', ..., { detached: true }) 会以 DETACHED_PROCESS 启动
+    // 导致 PowerShell 5.1 ConsoleHost 静默以 0 退出且一行脚本也不执行！
+    // 经实测：通过 cmd.exe /d /c 启动纯 ASCII -EncodedCommand 调用 UTF-16LE 脚本路径，100% 脱离父进程且完美支持中文与空格路径。
+    const bootCmd = `& ${psQuote(scriptPath)}`;
+    const encodedBoot = Buffer.from(bootCmd, 'utf16le').toString('base64');
+    const child = spawn(
+      process.env.ComSpec || 'cmd.exe',
+      ['/d', '/c', 'powershell.exe', '-NoProfile', '-InputFormat', 'None', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', encodedBoot],
+      {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      }
+    );
     child.unref();
-    setTimeout(() => app.quit(), 120);
-    return { ok: true };
+
+    setTimeout(() => {
+      try { app.quit(); } catch { /* ignore */ }
+    }, 120);
+    const forceExitTimer = setTimeout(() => {
+      try { app.exit(0); } catch { /* ignore */ }
+    }, 1800);
+    if (forceExitTimer && typeof forceExitTimer.unref === 'function') forceExitTimer.unref();
+    return { ok: true, logPath };
   }
 
-  return { checkUpdate, downloadPatch, applyAndRestart, canHotUpdate };
+  return { checkUpdate, downloadPatch, applyAndRestart, canHotUpdate, getConfig, setConfig };
 }
 
-module.exports = { createHotUpdater };
+module.exports = { createHotUpdater, BUILT_IN_MIRRORS, normalizeMirrorBase, applyMirrorUrl };

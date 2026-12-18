@@ -126,6 +126,11 @@ export function createV36Tools({
   let pendingCreatedCatIds = null;
   let pendingAutoSaveDrives = new Set();
   let lastAutoSavePromise = Promise.resolve();
+  let importSessionCandidates = 0;
+  let importBulkDedupeSkipped = false;
+  let importEmptyLibBypassed = false;
+  const BULK_SYNC_DEDUPE_LIMIT = 400;
+  const DEDUPE_SUBCHUNK = 64;
 
   function esc(s) {
     return String(s == null ? '' : s)
@@ -186,6 +191,9 @@ export function createV36Tools({
     pendingImportOpts = opts ? { ...opts } : null;
     pendingCreatedCatIds = null;
     pendingAutoSaveDrives = new Set();
+    importSessionCandidates = 0;
+    importBulkDedupeSkipped = false;
+    importEmptyLibBypassed = false;
     if (Array.isArray(targets)) {
       for (const t of targets) {
         const root = extractDriveRoot(t);
@@ -210,18 +218,34 @@ export function createV36Tools({
     const candidates = files.filter((f) => f && f.path && !state.byPath.has(f.path));
     if (!candidates.length) return { pass: files, heldCount: 0, autoSkipped: 0 };
 
-    let res = null;
-    try {
-      res = await sb.invoke('dedupe:check-files', { paths: candidates.map((f) => f.path) });
-    } catch {
+    // 3.6.2 大批量导入（> 400 条，如整盘 5TB / 几万条音效库）切入极速直通模式，
+    // 绝不在扫描热路径做每文件 15 次随机寻道卡死机械硬盘；导入完成后可一键后台查重
+    importSessionCandidates += candidates.length;
+    if (importEmptyLibBypassed || importBulkDedupeSkipped || importSessionCandidates > BULK_SYNC_DEDUPE_LIMIT) {
+      if (!importEmptyLibBypassed) importBulkDedupeSkipped = true;
       return { pass: files, heldCount: 0, autoSkipped: 0 };
     }
-    if (!res || !res.ok) return { pass: files, heldCount: 0, autoSkipped: 0 };
 
-    const sigByPath = res.sigByPath || {};
+    // 中小批量（<= 400 条）：拆成 64 条微批实时查重，外接机械盘也能顺滑响应不卡进度
+    const sigByPath = Object.create(null);
     const matchByPath = new Map();
-    for (const m of (res.matches || [])) {
-      if (m && m.newPath) matchByPath.set(m.newPath, m);
+    for (let i = 0; i < candidates.length; i += DEDUPE_SUBCHUNK) {
+      const sub = candidates.slice(i, i + DEDUPE_SUBCHUNK);
+      let res = null;
+      try {
+        res = await sb.invoke('dedupe:check-files', { paths: sub.map((f) => f.path), skipIfEmptyLib: true });
+      } catch {
+        continue;
+      }
+      if (!res || !res.ok) continue;
+      if (res.skippedEmptyLib) {
+        importEmptyLibBypassed = true;
+        return { pass: files, heldCount: 0, autoSkipped: 0 };
+      }
+      if (res.sigByPath) Object.assign(sigByPath, res.sigByPath);
+      for (const m of (res.matches || [])) {
+        if (m && m.newPath) matchByPath.set(m.newPath, m);
+      }
     }
 
     // 同步附加算好的 audioSig 和基础 size/mtime，非重复文件直接带着指纹落盘
@@ -256,14 +280,28 @@ export function createV36Tools({
     const dupes = pendingImportDupes.slice();
     const createdCatIds = pendingCreatedCatIds;
     const drivesToSave = [...pendingAutoSaveDrives];
+    const bulkBypassed = importBulkDedupeSkipped;
     pendingImportDupes = [];
     pendingCreatedCatIds = null;
     pendingAutoSaveDrives = new Set();
+    importSessionCandidates = 0;
+    importBulkDedupeSkipped = false;
+    importEmptyLibBypassed = false;
 
     if (dupes.length > 0) {
       openImportDedupeModal(dupes, createdCatIds, drivesToSave);
-    } else if (getCatalogAutoSave() && drivesToSave.length && ((summary && (summary.added > 0 || summary.rebound > 0)))) {
-      scheduleAutoSaveDrives(drivesToSave);
+    } else {
+      if (bulkBypassed && getDedupeMode() !== 'allow' && summary && summary.added > 0) {
+        toast(isEn()
+          ? `Fast-imported ${summary.added.toLocaleString()} files (live fingerprint skipped for bulk speed)`
+          : `已极速入库 ${summary.added.toLocaleString()} 条（大批量已跳过同步算指纹，可随时查重）`, {
+          ms: 9000,
+          action: { label: tr('全库查重'), run: () => void openLibraryDedupeModal() }
+        });
+      }
+      if (getCatalogAutoSave() && drivesToSave.length && ((summary && (summary.added > 0 || summary.rebound > 0)))) {
+        scheduleAutoSaveDrives(drivesToSave);
+      }
     }
   }
 
@@ -586,6 +624,27 @@ export function createV36Tools({
   // -------------------------------------------------------------------------
   // 2) 移动硬盘便携记录（.soundbin\catalog.sbcat）：自动保存 + 跨设备自动识别载入
   // -------------------------------------------------------------------------
+  function catalogDismissKey(infoOrRoot, createdAt) {
+    if (infoOrRoot && typeof infoOrRoot === 'object') {
+      return `${infoOrRoot.driveUid || infoOrRoot.root}|${infoOrRoot.createdAt}`;
+    }
+    return `${infoOrRoot}|${createdAt}`;
+  }
+
+  function formatCatalogLoadToast(res, fallbackRoot) {
+    const root = res.mountPrefix || fallbackRoot || '';
+    const changed = (Number(res.inserted) || 0) + (Number(res.updated) || 0) + (Number(res.relinked) || 0);
+    const relinkNote = res.relinked
+      ? (isEn() ? ` (${res.relinked} relinked)` : `（含 ${res.relinked} 条换盘符重链）`)
+      : '';
+    const warnMissing = (res.sampleTotal > 0 && res.verifiedSamples === 0)
+      ? (isEn() ? ' — source drive not found; please rescan or relink folder' : '（提示：暂未找到原音频所在磁盘，可重新扫描或一键重定位目录）')
+      : '';
+    return isEn()
+      ? `Loaded ${changed.toLocaleString()} items${relinkNote} & ${res.categoriesAdded || 0} categories from ${root}${warnMissing}`
+      : `已从 ${root} 载入 ${changed.toLocaleString()} 条素材${relinkNote}、${res.categoriesAdded || 0} 个分类${warnMissing}`;
+  }
+
   function scheduleAutoSaveDrives(driveRoots) {
     const roots = [...new Set((driveRoots || []).filter(Boolean))];
     if (!roots.length) return;
@@ -595,7 +654,8 @@ export function createV36Tools({
         try {
           const r = await sb.invoke('catalog:save', { drivePrefix: root, includeHistory });
           if (r && r.ok) {
-            // 记录本机刚写的快照戳，避免本机重启把自己当成「外部新盘」提醒
+            // 记录本机刚写的快照戳（同时兼容 driveUid 与盘符键），避免本机重启把自己当成「外部新盘」提醒
+            dismissCatalogKey(`${r.driveUid || root}|${r.createdAt}`);
             dismissCatalogKey(`${root}|${r.createdAt}`);
           }
         } catch { /* ignore read-only drives */ }
@@ -616,8 +676,7 @@ export function createV36Tools({
 
       const candidates = det.found.filter((c) => {
         if (!c || !c.catalogPath) return false;
-        const key = `${c.root}|${c.createdAt}`;
-        if (dismissed[key]) return false;
+        if (dismissed[catalogDismissKey(c)] || dismissed[`${c.root}|${c.createdAt}`]) return false;
         const local = curByRoot.get(c.root.toUpperCase());
         // 如果本机该盘已有相同或更多条目，且来源就是本机，无需打扰
         if (local && local.count >= c.itemCount && c.itemCount > 0 && c.deviceName && c.deviceName === myDevice) {
@@ -644,19 +703,23 @@ export function createV36Tools({
       else host.prepend(banner);
     }
     const devNote = info.deviceName ? ` · ${info.deviceName}` : '';
-    const countTxt = info.itemCount ? `${info.itemCount.toLocaleString()} 条` : '';
-    const catTxt = info.categoryCount ? `${info.categoryCount} 分类` : '';
+    const revNote = info.revision > 1 ? ` · v${info.revision}` : '';
+    const countTxt = info.itemCount ? `${info.itemCount.toLocaleString()} ${tr('条')}` : '';
+    const catTxt = info.categoryCount ? `${info.categoryCount} ${tr('分类')}` : '';
     const metaStr = [countTxt, catTxt].filter(Boolean).join(' · ');
     banner.innerHTML = `
       <span class="catalog-banner-icon">💾</span>
-      <span class="catalog-banner-text">${esc(`检测到硬盘 ${info.root} 的 SoundBin 便携记录（${metaStr}${devNote}）`)}</span>
-      <label class="catalog-banner-chk"><input type="checkbox" id="catBannerHist" ${getCatalogIncludeHistory() ? 'checked' : ''} /> <span>含检索历史</span></label>
-      <button type="button" class="btn small primary" id="catBannerLoad">一键载入</button>
-      <button type="button" class="btn small ghost" id="catBannerIgnore">忽略</button>
+      <span class="catalog-banner-text">${esc(isEn()
+        ? `Detected portable SoundBin catalog on ${info.root} (${metaStr}${devNote}${revNote})`
+        : `检测到硬盘 ${info.root} 的 SoundBin 便携记录（${metaStr}${devNote}${revNote}）`)}</span>
+      <label class="catalog-banner-chk"><input type="checkbox" id="catBannerHist" ${getCatalogIncludeHistory() ? 'checked' : ''} /> <span>${esc(tr('含检索历史'))}</span></label>
+      <button type="button" class="btn small primary" id="catBannerLoad">${esc(tr('一键载入'))}</button>
+      <button type="button" class="btn small ghost" id="catBannerIgnore">${esc(tr('忽略'))}</button>
     `;
     banner.classList.remove('hidden');
 
     banner.querySelector('#catBannerIgnore').addEventListener('click', () => {
+      dismissCatalogKey(catalogDismissKey(info));
       dismissCatalogKey(`${info.root}|${info.createdAt}`);
       banner.classList.add('hidden');
     });
@@ -677,12 +740,11 @@ export function createV36Tools({
         toast(isEn() ? `Load failed: ${res?.error || 'unknown'}` : `载入失败：${res?.error || '未知错误'}`);
         return;
       }
+      dismissCatalogKey(catalogDismissKey(info));
       dismissCatalogKey(`${info.root}|${info.createdAt}`);
       banner.classList.add('hidden');
       if (reloadAfterCatalogImport) await reloadAfterCatalogImport(res);
-      toast(isEn()
-        ? `Loaded ${res.inserted + res.updated} items & ${res.categoriesAdded} categories from ${info.root}`
-        : `已从 ${info.root} 载入 ${res.inserted + res.updated} 条素材、${res.categoriesAdded} 个分类（免扫盘）`, 4200);
+      toast(formatCatalogLoadToast(res, info.root), 4800);
     });
   }
 
@@ -748,10 +810,12 @@ export function createV36Tools({
               includeHistory: getCatalogIncludeHistory()
             }).catch((e) => ({ ok: false, error: String(e) }));
             if (r && r.ok) {
+              dismissCatalogKey(`${r.driveUid || d.root}|${r.createdAt}`);
               dismissCatalogKey(`${d.root}|${r.createdAt}`);
+              const revTag = r.revision ? ` · v${r.revision}` : '';
               toast(isEn()
-                ? `Saved portable record to ${d.root}.soundbin\\catalog.sbcat (${fmtBytesShort(r.fileBytes)})`
-                : `已写入 ${d.root}.soundbin\\catalog.sbcat（${r.itemCount.toLocaleString()} 条，${fmtBytesShort(r.fileBytes)}）`, 3600);
+                ? `Saved portable record to ${d.root}.soundbin\\catalog.sbcat (${fmtBytesShort(r.fileBytes)}${revTag})`
+                : `已写入 ${d.root}.soundbin\\catalog.sbcat（${r.itemCount.toLocaleString()} 条，${fmtBytesShort(r.fileBytes)}${revTag}）`, 3600);
               await render();
             } else {
               btn.disabled = false;
@@ -774,10 +838,11 @@ export function createV36Tools({
         for (const c of detected) {
           const row = document.createElement('div');
           row.className = 'v36-cat-row';
+          const revTxt = c.revision > 1 ? ` · v${c.revision}` : '';
           row.innerHTML = `
             <div class="v36-cat-info">
               <div class="v36-cat-name"><strong>${esc(c.root)}</strong> · ${c.itemCount.toLocaleString()} ${esc(tr('条'))} · ${c.categoryCount} ${esc(tr('分类'))}</div>
-              <div class="v36-cat-sub muted">${esc(c.deviceName || 'Unknown')} · ${esc(fmtDateShort(c.createdAt))} · ${esc(fmtBytesShort(c.fileBytes))}</div>
+              <div class="v36-cat-sub muted">${esc(c.deviceName || 'Unknown')}${esc(revTxt)} · ${esc(fmtDateShort(c.createdAt))} · ${esc(fmtBytesShort(c.fileBytes))}</div>
             </div>
             <button type="button" class="btn small accent-soft v36-load-drv">${esc(tr('一键载入'))}</button>
           `;
@@ -792,12 +857,11 @@ export function createV36Tools({
               includeHistory: getCatalogIncludeHistory()
             }).catch((e) => ({ ok: false, error: String(e) }));
             if (r && r.ok) {
+              dismissCatalogKey(catalogDismissKey(c));
               dismissCatalogKey(`${c.root}|${c.createdAt}`);
               if (reloadAfterCatalogImport) await reloadAfterCatalogImport(r);
               ui.close();
-              toast(isEn()
-                ? `Loaded ${r.inserted + r.updated} items & ${r.categoriesAdded} categories from ${c.root}`
-                : `已从 ${c.root} 载入 ${r.inserted + r.updated} 条素材、${r.categoriesAdded} 个分类`, 4000);
+              toast(formatCatalogLoadToast(r, c.root), 4800);
             } else {
               btn.disabled = false;
               btn.textContent = tr('一键载入');
@@ -823,9 +887,7 @@ export function createV36Tools({
         if (r.ok) {
           if (reloadAfterCatalogImport) await reloadAfterCatalogImport(r);
           ui.close();
-          toast(isEn()
-            ? `Loaded ${r.inserted + r.updated} items from portable catalog`
-            : `已载入 ${r.inserted + r.updated} 条素材与 ${r.categoriesAdded} 个分类`, 4000);
+          toast(formatCatalogLoadToast(r, r.mountPrefix || ''), 4800);
         } else {
           toast(isEn() ? `Load failed: ${r?.error || 'error'}` : `载入失败：${r?.error || '未知错误'}`);
         }
@@ -847,6 +909,7 @@ export function createV36Tools({
     getDedupeMode,
     setDedupeMode,
     getCatalogAutoSave,
-    setCatalogAutoSave
+    setCatalogAutoSave,
+    _reloadAfterCatalogImport: reloadAfterCatalogImport
   };
 }

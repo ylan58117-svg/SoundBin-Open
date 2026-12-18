@@ -12,9 +12,9 @@
      4) 串行队列保护，防止并发请求在同一 server 上相互覆盖会话
    ========================================================================== */
 
-const fs = require('node:fs');
 const path = require('node:path');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
+const cliDiscovery = require('./cli-discovery');
 
 const DEFAULT_PORT = 18765;
 const REQ_HEADERS = { 'X-CodeBuddy-Request': '1' };
@@ -56,64 +56,13 @@ function parseTarget(baseUrl) {
   }
 }
 
-/** 从 Windows 注册表读取最新 PATH，避免 Electron 继承旧进程环境变量找不到新装 CLI */
-function readFreshWindowsPath() {
-  if (process.platform !== 'win32') return process.env.PATH || '';
-  const parts = [];
-  const regKeys = [
-    'HKCU\\Environment',
-    'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'
-  ];
-  for (const key of regKeys) {
-    try {
-      const out = execFileSync('reg', ['query', key, '/v', 'Path'], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 2500
-      });
-      const m = out.match(/Path\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
-      if (m && m[1]) {
-        const expanded = m[1].trim().replace(/%([^%]+)%/g, (_a, name) => process.env[name] || `%${name}%`);
-        parts.push(expanded);
-      }
-    } catch { /* ignore */ }
-  }
-  if (process.env.PATH) parts.push(process.env.PATH);
-  return parts.join(';');
-}
-
 function detectCli(force = false) {
   if (!force && cachedCliPath !== null) return cachedCliPath;
   const isWin = process.platform === 'win32';
-  const names = isWin ? ['codebuddy.cmd', 'cbc.cmd', 'codebuddy.exe'] : ['codebuddy', 'cbc'];
-  const freshPath = readFreshWindowsPath();
-  const dirs = freshPath.split(isWin ? ';' : ':').map((s) => s.trim().replace(/^"|"$/g, '')).filter(Boolean);
-
-  if (isWin) {
-    const appData = process.env.APPDATA || '';
-    const localApp = process.env.LOCALAPPDATA || '';
-    const extras = [
-      'D:\\Tools\\codebuddy-cli',
-      'C:\\Tools\\codebuddy-cli',
-      appData ? path.join(appData, 'npm') : '',
-      localApp ? path.join(localApp, 'Programs', 'nodejs') : ''
-    ];
-    for (const d of extras) if (d && !dirs.includes(d)) dirs.push(d);
-  }
-
-  for (const d of dirs) {
-    for (const n of names) {
-      const full = path.join(d, n);
-      try {
-        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-          cachedCliPath = full;
-          return full;
-        }
-      } catch { /* ignore */ }
-    }
-  }
-  cachedCliPath = '';
-  return '';
+  const names = isWin ? ['codebuddy.cmd', 'codebuddy.exe', 'cbc.cmd', 'cbc.exe', 'codebuddy.bat'] : ['codebuddy', 'cbc'];
+  const found = cliDiscovery.findBinary(names, ['D:\\Tools\\codebuddy-cli', 'C:\\Tools\\codebuddy-cli'], force);
+  cachedCliPath = found || '';
+  return cachedCliPath;
 }
 
 async function pingHealth(origin, timeoutMs = 1500) {
@@ -154,12 +103,7 @@ async function ensureServer(baseUrl) {
   }
 
   if (!managedProc) {
-    const env = { ...process.env };
-    if (process.platform === 'win32') {
-      const freshPath = readFreshWindowsPath();
-      const cliDir = path.dirname(cli);
-      env.PATH = cliDir + ';' + freshPath;
-    }
+    const env = cliDiscovery.buildSpawnEnv(cli, false);
     const args = [
       '--serve',
       '--port', String(target.port),
@@ -314,7 +258,7 @@ async function openConnection(origin) {
   if (!connId) throw new Error('ACP connect 未返回 connectionId');
   await acpRpc(origin, connId, 'initialize', {
     protocolVersion: 1,
-    clientInfo: { name: 'SoundBin', version: '3.6.1' },
+    clientInfo: { name: 'SoundBin', version: '3.6.2' },
     clientCapabilities: {}
   }, { timeoutMs: 12000 });
   return connId;
@@ -482,7 +426,7 @@ async function getStatusAndModels(baseUrl, { forceRefresh = false } = {}) {
   if (!forceRefresh && cachedModels && cachedModels.length && Date.now() - cachedModelsAt < 300000) {
     return {
       ok: true,
-      installed: !!cliPath,
+      installed: true,
       cliPath,
       running: true,
       managed: !!srv.managed,
@@ -608,6 +552,7 @@ function isCodeBuddyUrl(baseUrl) {
 module.exports = {
   DEFAULT_PORT,
   detectCli,
+  pingHealth,
   parseTarget,
   isCodeBuddyUrl,
   ensureServer,

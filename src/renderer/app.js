@@ -231,18 +231,24 @@ function computeWaveGain(peaks) {
   const n = peaks.data.length;
   const stride = Math.max(1, Math.ceil(n / 24000));
   const vals = [];
+  let maxPeak = 0;
   for (let i = 0; i + 1 < n; i += stride) {
     const a = Math.abs(peaks.data[i] || 0);
     const b = Math.abs(peaks.data[i + 1] || 0);
     const m = a > b ? a : b;
+    if (m > maxPeak) maxPeak = m;
     if (m) vals.push(m);
   }
-  if (vals.length < 8) return 1;
+  if (vals.length < 8 || maxPeak < 4) return 1;
   vals.sort((a, b) => a - b);
-  const p = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.998))];
-  if (!p || p < 4) return 1;
-  const g = (0.94 * 32767) / p;
-  return Math.min(64, Math.max(1, Math.pow(2, Math.round(Math.log2(g)))));
+  // 3.6.2 用 99.2% 分位结合最大峰值下限（0.42×max）计算平滑 0.1 精度增益，
+  // 彻底解决旧版 2 的幂取整导致 -3.5~0 dBFS 素材全部退化为 ×1、与「波形 实际」毫无区别的问题。
+  const p992 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.992))];
+  const ref = Math.max(4, p992, maxPeak * 0.42);
+  const rawG = (0.94 * 32767) / ref;
+  if (rawG < 1.08) return 1;
+  const smooth = Math.round(rawG * 10) / 10;
+  return Math.min(64, Math.max(1.1, smooth));
 }
 
 function escapeHtml(s) {
@@ -617,7 +623,8 @@ function buildLibraryKv() {
       name: c.name,
       parentId: c.parentId || null,
       auto: c.auto || null,
-      pinned: c.pinned || null
+      pinned: c.pinned || null,
+      ...(Number.isFinite(c.order) ? { order: c.order } : {})
     })),
     collapsedCategories: state.collapsedCats.slice(),
     hiddenCategoryAutos: state.hiddenCategoryAutos.slice(),
@@ -1266,6 +1273,9 @@ class Player {
     }
     try {
       await this.el.play();
+      if (studioAudioOutCtl && typeof studioAudioOutCtl.checkOnPlay === 'function') {
+        studioAudioOutCtl.checkOnPlay();
+      }
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       this.onError && this.onError('无法播放：' + (err && err.message ? err.message : err));
@@ -1915,6 +1925,7 @@ class WaveView {
     this.drawBody();
     this.drawHead();
     if (typeof syncZoomChip === 'function') syncZoomChip();
+    if (typeof syncWaveGainChip === 'function') syncWaveGainChip();
   }
 
   setTime(t) {
@@ -3734,6 +3745,7 @@ function reattachItems(snap) {
     }
     state.byPath.set(it.path, it);
     pendingDeletedPaths.delete(it.path);
+    lastSavedItemJson.delete(it.path);
     pendingDirtyPaths.add(it.path);
     n++;
   }
@@ -4429,10 +4441,20 @@ function clearAllCategories(opts = {}) {
   }
 
   const snap = detachItems(state.items.filter((it) => it.categoryId && idSet.has(it.categoryId)));
+  const keepCatIds = state.categories.filter((c) => c.pinned).map((c) => c.id);
   state.categories = state.categories.filter((c) => c.pinned);
   state.collapsedCats = [];
   state.filter = { type: 'all', value: null };
   if (state.sideSelection && state.sideSelection.type === 'category') state.sideSelection.ids.clear();
+  if (!state.items.length) emptyByUser = true;
+  // 3.6.2 同步清理 SQLite 中任何历史/同步残留的孤儿分类条目，防止重新导入时误触发重复校验卡死
+  let dbCleanedOrphans = 0;
+  sb.invoke('library:batch-op', { type: 'clearAllUserCategories', keepCatIds }).then((r) => {
+    if (r && r.ok) dbCleanedOrphans = Number(r.affected) || 0;
+    scheduleSave();
+  }).catch(() => {
+    scheduleSave();
+  });
   renderSidebar();
   computeView();
   scheduleRender();
@@ -4588,54 +4610,108 @@ function clipCacheKeysDrop(oldPath) {
 async function getMissingItemsForRelink(scopeItems = null) {
   if (Array.isArray(scopeItems)) return scopeItems.filter((it) => it && it.missing);
   if (state.megaMode) {
-    const r = await sb.invoke('library:missing-items', 10000).catch(() => null);
-    if (r && r.ok && Array.isArray(r.items)) return hydrateJsonRowsIntoCache(r.items).filter((it) => it && it.missing);
-    return [];
+    // 3.6.2 游标分页全量拉取缺失素材，彻底取消 10,000 条截断上限
+    const all = [];
+    let afterId = 0;
+    const PAGE = 20000;
+    for (let guard = 0; guard < 15; guard++) {
+      const r = await sb.invoke('library:missing-items', PAGE, afterId).catch(() => null);
+      if (!r || !r.ok || !Array.isArray(r.items) || !r.items.length) break;
+      const hydrated = hydrateJsonRowsIntoCache(r.items).filter((it) => it && it.missing);
+      for (const it of hydrated) all.push(it);
+      if (!r.hasMore || !r.lastId || r.lastId <= afterId) break;
+      afterId = r.lastId;
+    }
+    return all;
   }
   return missingItems();
 }
 
-/** 重新 stat 一遍丢失的素材；还存在的就地恢复（2.8.0 分块全量扫完，插盘一次恢复全部；3.2.1 适配大库）。 */
+/** 重新 stat 一遍丢失的素材；优先整盘极速恢复再全量游标分页扫剩余项（彻底取消 10,000 条上限）。 */
 async function relinkMissing({ silent = false, limit = 0 } = {}) {
   if (relinkBusy) return 0;
-  const miss = await getMissingItemsForRelink();
-  if (!miss.length) {
-    if (!silent) toast('没有丢失的素材');
-    return 0;
-  }
   relinkBusy = true;
   try {
-    const todo = limit > 0 ? miss.slice(0, limit) : miss;
-    let found = 0;
-    const foundPaths = [];
-    const CHUNK = 1000;
-    for (let off = 0; off < todo.length; off += CHUNK) {
-      const slice = todo.slice(off, off + CHUNK);
-      const flags = await sb.invoke('fs:exists', slice.map((it) => it.path));
-      for (let i = 0; i < slice.length; i++) {
-        if (flags && flags[i]) {
-          slice[i].missing = false;
-          foundPaths.push(slice[i].path);
-          found++;
+    // 1) 先跑整盘通断恢复：重插移动硬盘时 0.5 秒一次性恢复全部 10 万+ 条，避免逐条 stat 卡顿或只扫前 1 万条
+    let driveRestored = 0;
+    const drvRes = await syncDrivePresence({ silent: true });
+    if (drvRes && drvRes.ok && Number(drvRes.markedFound) > 0) {
+      driveRestored = Number(drvRes.markedFound) || 0;
+    }
+
+    let found = driveRestored;
+    let checked = 0;
+
+    if (state.megaMode) {
+      if (missingItemCount() > 0 && (!state.offlineDrives || !state.offlineDrives.length)) {
+        let afterId = 0;
+        const PAGE = 10000;
+        const CHUNK = 1000;
+        while (true) {
+          const page = await sb.invoke('library:missing-paths-page', afterId, PAGE).catch(() => null);
+          if (!page || !page.ok || !Array.isArray(page.rows) || !page.rows.length) break;
+          let sliceRows = page.rows;
+          if (limit > 0 && checked + sliceRows.length > limit) {
+            sliceRows = sliceRows.slice(0, Math.max(0, limit - checked));
+          }
+          const pageFoundPaths = [];
+          for (let off = 0; off < sliceRows.length; off += CHUNK) {
+            const sub = sliceRows.slice(off, off + CHUNK);
+            const flags = await sb.invoke('fs:exists', sub.map((x) => x.path));
+            for (let i = 0; i < sub.length; i++) {
+              if (flags && flags[i]) {
+                pageFoundPaths.push(sub[i].path);
+                const cached = state.byPath.get(sub[i].path);
+                if (cached) cached.missing = false;
+                found++;
+              }
+            }
+            checked += sub.length;
+            if (off + CHUNK < sliceRows.length) await new Promise((r) => setTimeout(r, 4));
+          }
+          if (pageFoundPaths.length) {
+            await sb.invoke('library:batch-op', { type: 'markFound', paths: pageFoundPaths }).catch(() => {});
+          }
+          if (!page.hasMore || (limit > 0 && checked >= limit)) break;
+          afterId = page.lastId;
+        }
+        if (found > driveRestored) {
+          clearMegaPageCache();
+          await refreshMegaStats({ force: true });
         }
       }
-      if (off + CHUNK < todo.length) await new Promise((r) => setTimeout(r, 4));
-    }
-    if (found) {
-      if (state.megaMode) {
-        await sb.invoke('library:batch-op', { type: 'markFound', paths: foundPaths }).catch(() => {});
-        await refreshMegaStats();
+    } else {
+      const miss = missingItems();
+      const todo = limit > 0 ? miss.slice(0, limit) : miss;
+      checked = todo.length;
+      const CHUNK = 1000;
+      for (let off = 0; off < todo.length; off += CHUNK) {
+        const slice = todo.slice(off, off + CHUNK);
+        const flags = await sb.invoke('fs:exists', slice.map((it) => it.path));
+        for (let i = 0; i < slice.length; i++) {
+          if (flags && flags[i]) {
+            slice[i].missing = false;
+            found++;
+          }
+        }
+        if (off + CHUNK < todo.length) await new Promise((r) => setTimeout(r, 4));
       }
+    }
+
+    if (found > 0) {
       computeView();
       renderSidebar();
       scheduleRender();
       scheduleSave();
+      updateMissingBanner();
       if (!silent) {
         const left = missingItemCount();
-        toast(`找回了 ${found} 条${left ? `，还剩 ${left} 条没找到` : '，全部齐了'}`);
+        toast(`找回了 ${found.toLocaleString()} 条${left ? `，还剩 ${left.toLocaleString()} 条没找到` : '，全部齐了'}`);
       }
     } else if (!silent) {
-      toast(`这 ${todo.length} 条还是找不到文件（盘没插上？）`);
+      const left = missingItemCount();
+      if (!left) toast('没有丢失的素材');
+      else toast(`这 ${(checked || left).toLocaleString()} 条还是找不到文件（盘没插上？）`);
     }
     return found;
   } finally {
@@ -4752,21 +4828,109 @@ async function relinkOne(it) {
   }
 }
 
-// 后台自动找回：插上盘以后不用点，30 秒内自己恢复。
+// 3.6.2 毫秒级整盘通断巡检：大库与普通库均在启动/切回窗口/每 30 秒极速检测存储盘状态（不绑死具体盘符名，跨设备通用）
+let driveSyncBusy = false;
+let lastDriveSyncAt = 0;
+function driveRootOfPath(p) {
+  const s = String(p || '');
+  const m = /^([A-Za-z]:\\)/.exec(s);
+  if (m) return m[1].toUpperCase();
+  const vm = /^(\/Volumes\/[^/]+\/)/.exec(s);
+  return vm ? vm[1] : '';
+}
+
+function formatMissingPlayToast(it) {
+  const drv = driveRootOfPath(it && it.path);
+  const offSet = new Set((state.offlineDrives || []).map((d) => String(d.root || '').toUpperCase()));
+  if (drv && offSet.has(drv.toUpperCase())) {
+    return `未找到素材所在磁盘，暂不可播放（请重新扫描或重定位目录）：${it.name}`;
+  }
+  return `文件已不在原位置（请重新扫描或重定位目录）：${it.name}`;
+}
+
+async function syncDrivePresence({ silent = true } = {}) {
+  if (driveSyncBusy || !libraryReady) return null;
+  driveSyncBusy = true;
+  lastDriveSyncAt = Date.now();
+  try {
+    const res = await sb.invoke('library:sync-drives').catch(() => null);
+    if (!res || !res.ok) return null;
+    const prevOffKey = (state.offlineDrives || []).map((d) => d.root).sort().join('|');
+    state.offlineDrives = Array.isArray(res.offlineDrives) ? res.offlineDrives : [];
+    const nextOffKey = state.offlineDrives.map((d) => d.root).sort().join('|');
+    const changed = (Number(res.markedMissing) || 0) > 0 || (Number(res.markedFound) || 0) > 0;
+
+    if (changed) {
+      if (state.megaMode) {
+        clearMegaPageCache();
+        for (const it of state.byPath.values()) {
+          if (!it || !it.path) continue;
+          const drv = driveRootOfPath(it.path).toUpperCase();
+          if ((res.offlineRoots || []).some((r) => String(r).toUpperCase() === drv)) it.missing = true;
+          else if ((res.restoreRoots || []).some((r) => String(r).toUpperCase() === drv)) it.missing = false;
+        }
+        await refreshMegaStats({ force: true });
+      } else {
+        const offSet = new Set((res.offlineRoots || []).map((r) => String(r).toUpperCase()));
+        const onSet = new Set((res.restoreRoots || []).map((r) => String(r).toUpperCase()));
+        for (const it of state.items) {
+          if (!it || !it.path) continue;
+          const drv = driveRootOfPath(it.path).toUpperCase();
+          if (offSet.has(drv) && !it.missing) {
+            it.missing = true;
+            lastSavedItemJson.set(it.path, itemSaveSig(it));
+          } else if (onSet.has(drv) && it.missing) {
+            it.missing = false;
+            lastSavedItemJson.set(it.path, itemSaveSig(it));
+          }
+        }
+      }
+      computeView();
+      renderSidebar();
+      scheduleRender();
+      scheduleStats();
+    } else if (prevOffKey !== nextOffKey) {
+      updateMissingBanner();
+    } else {
+      updateMissingBanner();
+    }
+
+    if (res.markedFound > 0) {
+      toast(`已重新找到素材磁盘，自动恢复 ${res.markedFound.toLocaleString()} 条素材`, 4200);
+    } else if (!silent) {
+      if (state.offlineDrives.length) {
+        toast(`未找到素材所在磁盘（共 ${res.totalMissing.toLocaleString()} 条素材暂不可用），请重新扫描或重定位目录`, 4200);
+      } else if (res.totalMissing === 0) {
+        toast('全部素材磁盘均在线正常');
+      }
+    }
+    return res;
+  } finally {
+    driveSyncBusy = false;
+  }
+}
+
+// 后台自动巡检：拔盘立即标缺失，插上盘以后不用点，切回窗口或 30 秒内自动恢复。
 let relinkTimer = 0;
 function startMissingWatch() {
-  const tick = () => {
+  const tick = async () => {
     if (document.hidden) return;
+    await syncDrivePresence({ silent: true });
     if (relinkBusy) return;
-    if (!missingItems().length) return;
-    // 2.8.0 插盘后分块自动找回全部缺失项，不再卡死在 400 条
-    relinkMissing({ silent: true, limit: 0 });
+    if (!missingItemCount()) return;
+    // 若还有同盘在线但单条缺失的文件，再做细粒度找回
+    if (!state.offlineDrives || !state.offlineDrives.length) {
+      await relinkMissing({ silent: true, limit: 0 });
+    }
   };
   if (relinkTimer) clearInterval(relinkTimer);
-  relinkTimer = setInterval(tick, 30000);
-  window.addEventListener('focus', tick);
-  // 启动 5 秒后先扫一遍（用户插了盘再打开软件的情况）
-  setTimeout(tick, 5000);
+  relinkTimer = setInterval(() => { void tick(); }, 30000);
+  window.addEventListener('focus', () => {
+    if (Date.now() - lastDriveSyncAt < 4000) return;
+    void tick();
+  });
+  // 启动后短延迟（800ms）做一次无卡顿分片巡检，未找到磁盘立刻标缺失并显示顶部提示条
+  setTimeout(() => { void tick(); }, 800);
 }
 
 // ---------------------------------------------------------------------------
@@ -5341,11 +5505,48 @@ function setupCategorySearchAndDrag() {
   if (!host || host._catDragBound) return;
   host._catDragBound = true;
 
+  const rootZone = $('catRootDropZone');
+  const catTitleEl = $('catTitle');
+  const catSecEl = $('sideSecCat');
+
   let draggingCatId = null;
   let activeRow = null;
-  let activeMode = null; // 'before' | 'after' | 'into'
+  let activeMode = null; // 'before' | 'after' | 'into' | 'root'
   let intoTimer = 0;
   let pendingIntoRow = null;
+  let autoScrollRaf = 0;
+  let autoScrollVel = 0;
+
+  const stopAutoScroll = () => {
+    autoScrollVel = 0;
+    if (autoScrollRaf) { cancelAnimationFrame(autoScrollRaf); autoScrollRaf = 0; }
+  };
+
+  const pumpAutoScroll = () => {
+    if (!draggingCatId || !autoScrollVel) { autoScrollRaf = 0; return; }
+    host.scrollTop += autoScrollVel;
+    autoScrollRaf = requestAnimationFrame(pumpAutoScroll);
+  };
+
+  const updateAutoScroll = (clientY) => {
+    const r = host.getBoundingClientRect();
+    const edge = 36;
+    if (clientY >= r.top && clientY < r.top + edge) {
+      autoScrollVel = -Math.max(3, Math.round(((r.top + edge - clientY) / edge) * 12));
+      if (!autoScrollRaf) autoScrollRaf = requestAnimationFrame(pumpAutoScroll);
+    } else if (clientY <= r.bottom && clientY > r.bottom - edge) {
+      autoScrollVel = Math.max(3, Math.round(((clientY - (r.bottom - edge)) / edge) * 12));
+      if (!autoScrollRaf) autoScrollRaf = requestAnimationFrame(pumpAutoScroll);
+    } else {
+      stopAutoScroll();
+    }
+  };
+
+  const clearRootHighlights = () => {
+    if (rootZone) rootZone.classList.remove('active');
+    if (catTitleEl) catTitleEl.classList.remove('cat-drop-root');
+    host.classList.remove('cat-drop-root');
+  };
 
   const clearDropVisual = () => {
     if (intoTimer) { clearTimeout(intoTimer); intoTimer = 0; }
@@ -5354,8 +5555,43 @@ function setupCategorySearchAndDrag() {
       activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
       activeRow = null;
     }
+    clearRootHighlights();
     activeMode = null;
   };
+
+  const hideRootZone = () => {
+    if (rootZone) {
+      rootZone.classList.add('hidden');
+      rootZone.classList.remove('active');
+    }
+  };
+
+  const commitReparentToRoot = (dragId, { atStart = false } = {}) => {
+    const dragCat = categoryById(dragId);
+    if (!dragCat || dragCat.pinned) return;
+    const oldParent = catParentId(dragCat);
+    dragCat.parentId = null;
+    const ix = categoryTreeIndex();
+    const roots = sortCatSiblings(
+      state.categories.filter((c) => c.id !== dragId && !catParentId(c)),
+      ix.total
+    );
+    const firstNonPinned = roots.findIndex((c) => !c.pinned);
+    const insertAt = atStart ? (firstNonPinned < 0 ? roots.length : firstNonPinned) : roots.length;
+    roots.splice(insertAt, 0, dragCat);
+    roots.forEach((c, i) => { c.order = (i + 1) * 10; });
+    if (catSortMode !== 'custom') {
+      catSortMode = 'custom';
+      try { localStorage.setItem('sbCatSortV1', 'custom'); } catch { /* ignore */ }
+      syncSortBtn();
+    }
+    if (oldParent) toast(`已将「${dragCat.name}」移出为顶级分类`);
+    else toast(`已调整「${dragCat.name}」排序`);
+    scheduleSave();
+    renderCategories();
+  };
+
+  window.__sbPromoteCatToRoot = (id) => commitReparentToRoot(id, { atStart: false });
 
   host.addEventListener('dragstart', (e) => {
     const row = e.target.closest ? e.target.closest('.side-item.category[data-value]') : null;
@@ -5363,23 +5599,100 @@ function setupCategorySearchAndDrag() {
     const id = row.dataset.value;
     if (!id || id === UNCAT_SENTINEL || id === AI_ROOT_ID || id === PROCESSED_ID) return;
     draggingCatId = id;
-    row.classList.add('dragging');
+    const dragCat = categoryById(id);
+    const isNested = !!(dragCat && catParentId(dragCat));
     try {
       e.dataTransfer.effectAllowed = 'move';
       e.dataTransfer.setData('application/x-sb-cat-id', id);
+      // Chromium 原生拖拽某些元素（尤其是 <button>）必须写入 text/plain 才稳定开启拖拽会话
+      e.dataTransfer.setData('text/plain', id);
     } catch { /* ignore */ }
+    // 3.6.2 关键修复：绝不在 dragstart 同步触发布局/样式变更！
+    // 之前同步把 rootZone 去掉 hidden 把列表往下顶了 32px，Chromium 会立刻中止子分类的原生拖拽。
+    // 现在 rootZone 绝对定位覆在搜索框上（零布局位移），并且延后到下一帧显示。
+    requestAnimationFrame(() => {
+      if (draggingCatId !== id) return;
+      row.classList.add('dragging');
+      if (rootZone && isNested) {
+        rootZone.textContent = tr('↑ 拖到此处成为独立顶级分类');
+        rootZone.classList.remove('hidden');
+      }
+    });
   });
 
   host.addEventListener('dragend', () => {
     draggingCatId = null;
+    stopAutoScroll();
     clearDropVisual();
+    hideRootZone();
     for (const r of host.querySelectorAll('.side-item.dragging')) r.classList.remove('dragging');
   });
 
+  // 3.6.2 支持把子分类拖到「独立顶级分类区」或「分类标题栏」直接脱离父文件夹成为顶级分类
+  const bindRootDropTarget = (el, atStart) => {
+    if (!el || el._catRootDropBound) return;
+    el._catRootDropBound = true;
+    el.addEventListener('dragover', (e) => {
+      if (!draggingCatId) return;
+      const dragCat = categoryById(draggingCatId);
+      if (!dragCat || dragCat.pinned) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try { e.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+      stopAutoScroll();
+      if (activeRow) {
+        activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
+        activeRow = null;
+      }
+      if (intoTimer) { clearTimeout(intoTimer); intoTimer = 0; pendingIntoRow = null; }
+      clearRootHighlights();
+      activeMode = 'root';
+      if (el === rootZone) el.classList.add('active');
+      else el.classList.add('cat-drop-root');
+    });
+    el.addEventListener('dragleave', (e) => {
+      if (!draggingCatId) return;
+      if (!el.contains(e.relatedTarget)) {
+        el.classList.remove('active', 'cat-drop-root');
+        if (activeMode === 'root') activeMode = null;
+      }
+    });
+    el.addEventListener('drop', (e) => {
+      if (!draggingCatId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const dragId = draggingCatId;
+      draggingCatId = null;
+      stopAutoScroll();
+      clearDropVisual();
+      hideRootZone();
+      commitReparentToRoot(dragId, { atStart });
+    });
+  };
+  bindRootDropTarget(rootZone, true);
+  bindRootDropTarget(catTitleEl, true);
+
   host.addEventListener('dragover', (e) => {
     if (!draggingCatId) return;
+    updateAutoScroll(e.clientY);
     const row = e.target.closest ? e.target.closest('.side-item.category[data-value]') : null;
-    if (!row) { clearDropVisual(); return; }
+    if (!row) {
+      // 3.6.2 拖到分类列表下方空白处：直接成为顶级分类并排在末尾
+      const dragCat = categoryById(draggingCatId);
+      if (!dragCat || dragCat.pinned) { clearDropVisual(); return; }
+      e.preventDefault();
+      e.stopPropagation();
+      try { e.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+      if (activeRow) {
+        activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
+        activeRow = null;
+      }
+      if (intoTimer) { clearTimeout(intoTimer); intoTimer = 0; pendingIntoRow = null; }
+      clearRootHighlights();
+      activeMode = 'root';
+      host.classList.add('cat-drop-root');
+      return;
+    }
     const targetId = row.dataset.value;
     if (!targetId || targetId === draggingCatId || targetId === UNCAT_SENTINEL || isCatDescendant(draggingCatId, targetId)) {
       clearDropVisual();
@@ -5388,17 +5701,20 @@ function setupCategorySearchAndDrag() {
     e.preventDefault();
     e.stopPropagation();
     try { e.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+    clearRootHighlights();
 
+    const targetCat = categoryById(targetId);
+    const canNestInto = !!(targetCat && !targetCat.pinned && targetId !== AI_ROOT_ID && targetId !== PROCESSED_ID);
     const rect = row.getBoundingClientRect();
     const ratio = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5;
-    if (ratio < 0.35) {
+    if (ratio < 0.28 || (!canNestInto && ratio < 0.5)) {
       if (intoTimer) { clearTimeout(intoTimer); intoTimer = 0; pendingIntoRow = null; }
       if (activeRow && activeRow !== row) activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
       activeRow = row;
       activeMode = 'before';
       row.classList.remove('cat-drop-after', 'cat-drop-into');
       row.classList.add('cat-drop-before');
-    } else if (ratio > 0.65) {
+    } else if (ratio > 0.72 || !canNestInto) {
       if (intoTimer) { clearTimeout(intoTimer); intoTimer = 0; pendingIntoRow = null; }
       if (activeRow && activeRow !== row) activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
       activeRow = row;
@@ -5406,7 +5722,7 @@ function setupCategorySearchAndDrag() {
       row.classList.remove('cat-drop-before', 'cat-drop-into');
       row.classList.add('cat-drop-after');
     } else {
-      // 中间 30% 区域必须悬停满 250ms 才切为“移入成为子分类”，防止排序时误触拖进文件夹
+      // 中间 44% 区域：120ms 轻防抖切为「移入成为子分类」（松手时若指针已在中间带也按移入生效）
       if (activeRow === row && activeMode === 'into') return;
       if (pendingIntoRow !== row) {
         if (intoTimer) clearTimeout(intoTimer);
@@ -5419,14 +5735,25 @@ function setupCategorySearchAndDrag() {
           activeMode = 'into';
           row.classList.remove('cat-drop-before', 'cat-drop-after');
           row.classList.add('cat-drop-into');
-        }, 250);
+        }, 120);
       }
     }
   });
 
   host.addEventListener('dragleave', (e) => {
     if (!draggingCatId) return;
-    if (!host.contains(e.relatedTarget)) clearDropVisual();
+    if (!host.contains(e.relatedTarget)) {
+      stopAutoScroll();
+      if (catSecEl && catSecEl.contains(e.relatedTarget)) {
+        if (activeRow) {
+          activeRow.classList.remove('cat-drop-before', 'cat-drop-after', 'cat-drop-into');
+          activeRow = null;
+        }
+        host.classList.remove('cat-drop-root');
+      } else {
+        clearDropVisual();
+      }
+    }
   });
 
   host.addEventListener('drop', (e) => {
@@ -5434,18 +5761,33 @@ function setupCategorySearchAndDrag() {
     e.preventDefault();
     e.stopPropagation();
     const dragId = draggingCatId;
-    const row = activeRow || (e.target.closest ? e.target.closest('.side-item.category[data-value]') : null);
-    const mode = activeMode || 'after';
+    const hitRow = e.target.closest ? e.target.closest('.side-item.category[data-value]') : null;
+    const row = hitRow || activeRow;
+    let mode = activeMode;
+    // 若用户直接拖到某行中间 44% 迅速松手（不足 120ms），仍按预期移入该分类
+    if (hitRow && pendingIntoRow === hitRow && mode !== 'into') {
+      const r = hitRow.getBoundingClientRect();
+      const ratio = r.height > 0 ? (e.clientY - r.top) / r.height : 0.5;
+      if (ratio >= 0.28 && ratio <= 0.72) mode = 'into';
+    }
+    stopAutoScroll();
     clearDropVisual();
+    hideRootZone();
     draggingCatId = null;
+
+    if (!hitRow && mode === 'root') {
+      commitReparentToRoot(dragId, { atStart: false });
+      return;
+    }
     if (!row) return;
     const targetId = row.dataset.value;
     if (!targetId || targetId === dragId || targetId === UNCAT_SENTINEL || isCatDescendant(dragId, targetId)) return;
     const dragCat = categoryById(dragId);
     const targetCat = categoryById(targetId);
     if (!dragCat || !targetCat) return;
+    const oldParent = catParentId(dragCat);
 
-    if (mode === 'into') {
+    if (mode === 'into' && !targetCat.pinned && targetId !== AI_ROOT_ID && targetId !== PROCESSED_ID) {
       dragCat.parentId = targetCat.id;
       const sibs = state.categories.filter((c) => c.id !== dragId && (c.parentId || null) === targetCat.id);
       dragCat.order = (sibs.length + 1) * 10;
@@ -5453,15 +5795,16 @@ function setupCategorySearchAndDrag() {
       state.collapsedCats = (state.collapsedCats || []).filter((id) => id !== targetCat.id);
       toast(`已将「${dragCat.name}」移入「${targetCat.name}」下`);
     } else {
-      const newParent = targetCat.parentId || null;
+      const dropMode = mode === 'before' ? 'before' : 'after';
+      const newParent = catParentId(targetCat);
       dragCat.parentId = newParent;
       const ix = categoryTreeIndex();
       const sibs = sortCatSiblings(
-        state.categories.filter((c) => c.id !== dragId && (c.parentId || null) === newParent),
+        state.categories.filter((c) => c.id !== dragId && catParentId(c) === newParent),
         ix.total
       );
       const tIdx = sibs.findIndex((c) => c.id === targetId);
-      const insertAt = tIdx < 0 ? sibs.length : (mode === 'before' ? tIdx : tIdx + 1);
+      const insertAt = tIdx < 0 ? sibs.length : (dropMode === 'before' ? tIdx : tIdx + 1);
       sibs.splice(insertAt, 0, dragCat);
       sibs.forEach((c, i) => { c.order = (i + 1) * 10; });
       if (catSortMode !== 'custom') {
@@ -5469,7 +5812,14 @@ function setupCategorySearchAndDrag() {
         try { localStorage.setItem('sbCatSortV1', 'custom'); } catch { /* ignore */ }
         syncSortBtn();
       }
-      toast(`已调整「${dragCat.name}」排序`);
+      if (oldParent && !newParent) {
+        toast(`已将「${dragCat.name}」移出为顶级分类`);
+      } else if (newParent && newParent !== oldParent) {
+        const pCat = categoryById(newParent);
+        toast(`已将「${dragCat.name}」移入「${pCat ? pCat.name : ''}」下`);
+      } else {
+        toast(`已调整「${dragCat.name}」排序`);
+      }
     }
     scheduleSave();
     renderCategories();
@@ -8386,7 +8736,7 @@ async function playItem(it) {
   it = resolveLiveItem(it);
   if (!it) return;
   if (studioAbCtl && studioAbCtl.isActive() && !hoverPlayIntent) {
-    if (it.missing) { toast('文件已不在原位置: ' + it.name); return; }
+    if (it.missing) { toast(formatMissingPlayToast(it)); return; }
     const st = studioAbCtl.getState();
     const emptyIdx = (st.tracks || []).findIndex((x) => !x);
     const slot = emptyIdx >= 0 ? st.activeIds[emptyIdx] : (st.selectedSlot || 'B');
@@ -8399,7 +8749,7 @@ async function playItem(it) {
   // 不是悬停发起的播放 → 这条归用户管，之后鼠标移开也不许停它
   if (!hoverPlayIntent) releaseHoverPlayback();
   if (it.missing) {
-    toast('文件已不在原位置: ' + it.name);
+    toast(formatMissingPlayToast(it));
     return;
   }
   const playSeq = (window.__sbPlaySeq = (window.__sbPlaySeq || 0) + 1);
@@ -11275,9 +11625,10 @@ function syncWaveGainChip() {
   if (!dom.chipWaveGain) return;
   const g = wave.autoGain || 1;
   dom.chipWaveGain.classList.toggle('on', state.waveAutoGain);
+  const multStr = g >= 1.1 ? ` ×${Number.isInteger(g) ? g : g.toFixed(1)}` : '';
   dom.chipWaveGain.textContent = state.waveAutoGain
-    ? `波形 适应${g > 1.2 ? ` ×${g}` : ''}`
-    : '波形 实际';
+    ? tr(`波形 适应${multStr}`)
+    : tr('波形 实际');
 }
 
 function toggleWaveGain() {
@@ -11286,6 +11637,9 @@ function toggleWaveGain() {
   wave.drawBody();
   syncWaveGainChip();
   scheduleSave();
+  if (wave.peaks && (wave.autoGain || 1) <= 1.05) {
+    toast('当前音频峰值已接近 0 dBFS，波形适应与实际幅度一致', 2600);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -21894,7 +22248,8 @@ async function init() {
       name: String(c.name),
       parentId: c.parentId ? String(c.parentId) : null,
       auto: c.auto ? String(c.auto) : null,
-      pinned: c.pinned ? true : null
+      pinned: c.pinned ? true : null,
+      ...(Number.isFinite(Number(c.order)) ? { order: Number(c.order) } : {})
     }));
   // 老清单没有 parentId；顺手把悬空父级和环改回顶层，免得侧栏画不出来
   repairCategoryTree();
@@ -22134,8 +22489,44 @@ async function init() {
       }
     },
     reloadAfterCatalogImport: async (res) => {
-      if (Array.isArray(res?.categories)) state.categories = res.categories;
-      if (Array.isArray(res?.collections)) state.collections = res.collections;
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+      saveDeferredAt = 0;
+      if (Array.isArray(res?.categories)) {
+        state.categories = res.categories
+          .filter((c) => c && c.id && c.name)
+          .map((c) => ({
+            id: String(c.id),
+            name: String(c.name),
+            parentId: c.parentId ? String(c.parentId) : null,
+            auto: c.auto ? String(c.auto) : null,
+            pinned: c.pinned ? true : null,
+            ...(Number.isFinite(Number(c.order)) ? { order: Number(c.order) } : {})
+          }));
+      }
+      if (Array.isArray(res?.collections)) {
+        state.collections = res.collections
+          .filter((c) => c && c.id && c.name)
+          .map((c) => ({ id: String(c.id), name: String(c.name), createdAt: c.createdAt || Date.now() }));
+      }
+      if (Array.isArray(res?.aiHistory)) {
+        state.ai.history = res.aiHistory
+          .filter((h) => h && typeof h.q === 'string' && Array.isArray(h.results))
+          .slice(0, AI_HISTORY_MAX);
+      }
+      if (Array.isArray(res?.aiSaved)) {
+        state.ai.saved = res.aiSaved
+          .filter((h) => h && typeof h.q === 'string' && Array.isArray(h.results))
+          .slice(0, AI_SAVED_MAX);
+      }
+      repairCategoryTree();
+      ensureProcessedCategory();
+
+      pendingDirtyPaths.clear();
+      pendingDirtyItems.clear();
+      pendingDeletedPaths.clear();
+      lastSavedItemJson.clear();
+      kvCategoriesDirty = false;
+
       const total = Number(res?.total) || 0;
       if (total >= MEGA_THRESHOLD || state.megaMode) {
         state.megaMode = true;
@@ -22144,21 +22535,56 @@ async function init() {
         state.byPath.clear();
         clearMegaPageCache();
         await refreshMegaStats({ force: true });
+        dbBaselineSynced = true;
       } else {
-        const loaded = await sb.invoke('library:load').catch(() => null);
-        if (loaded && Array.isArray(loaded.items)) {
-          state.items = [];
-          state.byPath.clear();
-          for (const raw of loaded.items) {
+        // 3.6.2 修复：library:load 返回的是 { rawJson } 而非 { items }，改用分片流式 load-chunk（兼容 rawJson 兜底），彻底解决换机载入后全是空分类
+        state.items = [];
+        state.byPath.clear();
+        const CHUNK = 5000;
+        let loadedCount = 0;
+        for (let offset = 0; offset < Math.max(total, CHUNK); offset += CHUNK) {
+          const chunkRes = await sb.invoke('library:load-chunk', { offset, limit: CHUNK }).catch(() => null);
+          const arr = (chunkRes && chunkRes.ok && Array.isArray(chunkRes.items)) ? chunkRes.items : [];
+          if (!arr.length) break;
+          for (let i = 0; i < arr.length; i++) {
+            let raw = null;
+            try { raw = typeof arr[i] === 'string' ? JSON.parse(arr[i]) : arr[i]; } catch { continue; }
             const it = hydrateRawItem(raw);
-            if (it) {
+            if (!it) continue;
+            state.items.push(it);
+            state.byPath.set(it.path, it);
+            lastSavedItemJson.set(it.path, itemSaveSig(it));
+          }
+          loadedCount += arr.length;
+          if (!chunkRes.hasMore) break;
+        }
+        // 兜底：若分片读取异常但 total > 0，解析 library:load 的 rawJson
+        if (loadedCount === 0 && total > 0) {
+          const loaded = await sb.invoke('library:load').catch(() => null);
+          let fallbackItems = null;
+          if (loaded && Array.isArray(loaded.items)) fallbackItems = loaded.items;
+          else if (loaded && typeof loaded.rawJson === 'string') {
+            try {
+              const parsed = JSON.parse(loaded.rawJson);
+              if (parsed && Array.isArray(parsed.items)) fallbackItems = parsed.items;
+            } catch { /* ignore */ }
+          }
+          if (Array.isArray(fallbackItems)) {
+            for (const raw of fallbackItems) {
+              const it = hydrateRawItem(raw);
+              if (!it) continue;
               state.items.push(it);
               state.byPath.set(it.path, it);
+              lastSavedItemJson.set(it.path, itemSaveSig(it));
             }
           }
         }
+        ensureAllCategories();
+        dbBaselineSynced = true;
       }
       emptyByUser = false;
+      libraryReady = true;
+      state.filter = { type: 'all', value: null };
       computeView();
       renderSidebar();
       scheduleRender();
@@ -22393,7 +22819,8 @@ async function init() {
     getSamplerCtx: () => samplerUi.ctx,
     toast,
     closeOtherDrawers,
-    onLangChange
+    onLangChange,
+    sb
   });
 
   // 3.3.0 游戏式非阻塞热更新卡片控制器（GitHub Releases，启动 6 秒后静默检查）
@@ -22437,7 +22864,9 @@ async function init() {
         if (!p || !barEl || !fillEl) return;
         barEl.classList.remove('hidden');
         fillEl.style.width = `${Math.max(0, Math.min(100, Number(p.pct) || 0))}%`;
-        if (descEl && p.phase === 'downloading') descEl.textContent = `${tr('正在下载热更新包…')} ${p.pct || 0}%`;
+        const srcTag = p.source ? ` · ${tr(p.source)}` : '';
+        if (descEl && p.phase === 'downloading') descEl.textContent = `${tr('正在下载热更新包…')} ${p.pct || 0}%${srcTag}`;
+        else if (descEl && p.phase === 'fallback') descEl.textContent = tr(`当前线路不可用，自动切换至 ${p.source || ''}…`);
         else if (descEl && p.phase === 'extracting') descEl.textContent = tr('校验通过，正在解压准备…');
       });
     }
@@ -22476,7 +22905,8 @@ async function init() {
           patchUrl: info.patchUrl,
           version: info.latest,
           patchSize: info.patchSize,
-          expectedSha256: info.expectedSha256
+          expectedSha256: info.expectedSha256,
+          preferredSourceId: info.sourceId || ''
         }).catch((e) => ({ ok: false, error: String(e) }));
         if (dr && dr.ok) {
           stateMode = 'ready';
@@ -22488,7 +22918,7 @@ async function init() {
           stateMode = 'available';
           btnGo.disabled = false;
           btnGo.textContent = tr('重试热更新');
-          if (descEl) descEl.textContent = `${tr('下载失败')}：${dr?.error || ''}`;
+          if (descEl) descEl.textContent = `${tr('下载失败')}：${tr(dr?.error || '')}`;
         }
       });
     }
@@ -23153,12 +23583,19 @@ async function init() {
 
       const actions = [];
       if (row && !isUncat) {
-        const pinned = (categoryById(id) || {}).pinned;
+        const catObj = categoryById(id) || {};
+        const pinned = !!catObj.pinned;
         actions.push({ label: '重命名…', run: () => beginCategoryInput('rename', id, categoryName(id)) });
         actions.push({
           label: '新建子分类…',
           run: () => { revealCategory(id); beginCategoryInput('create', null, '', id); }
         });
+        if (!pinned && catParentId(catObj) && typeof window.__sbPromoteCatToRoot === 'function') {
+          actions.push({
+            label: '移出为顶级分类',
+            run: () => window.__sbPromoteCatToRoot(id)
+          });
+        }
         if (!pinned && typeof syncCategoryFolder === 'function') {
           const boundDir = resolveCategoryDir(id);
           const watched = isCategoryWatched(id);
@@ -23371,7 +23808,35 @@ async function init() {
 
   player.onError = (msg) => {
     state.playing = false;
+    state.loading = false;
     updateTransport();
+    const curPath = state.currentPath;
+    const cur = curPath ? state.byPath.get(curPath) : null;
+    if (cur && cur.path) {
+      // 3.6.2 播放报错时立即反查磁盘文件是否存在，若断盘或文件缺失直接标缺失并提示具体盘符，不再只报模糊的「无法播放」
+      sb.invoke('fs:exists', [cur.path]).then(async (flags) => {
+        if (flags && flags[0] === false) {
+          const wasMissing = !!cur.missing;
+          cur.missing = true;
+          if (!wasMissing) {
+            if (state.megaMode) {
+              await sb.invoke('library:batch-op', { type: 'markMissing', paths: [cur.path] }).catch(() => {});
+            } else {
+              pendingDirtyPaths.add(cur.path);
+              scheduleSave();
+            }
+          }
+          await syncDrivePresence({ silent: true });
+          renderSidebar();
+          scheduleRender();
+          updateMissingBanner();
+          toast(formatMissingPlayToast(cur), 4200);
+        } else {
+          toast(msg);
+        }
+      }).catch(() => toast(msg));
+      return;
+    }
     toast(msg);
   };
 
@@ -23451,6 +23916,8 @@ window.__sb = {
   workflow: () => studioWorkflowCtl,
   spectral: () => studioSpectralCtl,
   ucsHub: () => studioUcsHubCtl,
+  v36Tools: () => studioV36Tools,
+  reloadAfterCatalogImport: (res) => studioV36Tools && studioV36Tools._reloadAfterCatalogImport && studioV36Tools._reloadAfterCatalogImport(res),
   ucs: { searchUcs, getUcsEntry, suggestUcsForItem, getUcsMeta, aiClassifyItemsUcs, aiGatherMatchingTracks },
   runAiSearch,
   openAiWithRefTrack,
@@ -23509,6 +23976,7 @@ window.__sb = {
   // 找回丢失素材 / 批量工作流 / 响度与频谱
   missingItems,
   relinkMissing,
+  syncDrivePresence,
   relinkOne,
   relinkFromFolder,
   relinkItemPath,
@@ -25095,13 +25563,19 @@ function updateMissingBanner() {
   const txt = $('missingBannerText');
   if (!bar || !txt) return;
   const f = state.filter || { type: 'all' };
-  const viewMiss = state.view.filter((it) => it.missing).length;
   const totalMiss = missingItemCount();
-  const show = (f.type === 'missing' && totalMiss > 0) || (viewMiss > 0 && f.type !== 'all');
+  const offline = Array.isArray(state.offlineDrives) ? state.offlineDrives : [];
+  const viewMiss = state.megaMode ? totalMiss : state.view.filter((it) => it.missing).length;
+  // 3.6.2 未找到存储磁盘或存在缺失素材时，在「全部音频」与大库模式下立即显示顶部提示条（不绑定具体盘符名称，多语言即时同步）
+  const show = totalMiss > 0 && (offline.length > 0 || f.type === 'missing' || f.type === 'all' || viewMiss > 0);
   bar.classList.toggle('hidden', !show);
   if (show) {
-    const n = f.type === 'missing' ? totalMiss : viewMiss;
-    txt.textContent = `检测到 ${n} 条素材文件缺失（盘符变动或文件夹已整体迁移）`;
+    if (offline.length > 0) {
+      txt.textContent = tr(`未找到素材所在磁盘（${totalMiss.toLocaleString()} 条素材暂不可用），请检查连接后重新扫描或一键重定位目录`);
+    } else {
+      const n = (f.type === 'missing' || f.type === 'all' || state.megaMode) ? totalMiss : viewMiss;
+      txt.textContent = tr(`检测到 ${n.toLocaleString()} 条素材文件缺失，可点击重新扫描或一键重定位目录`);
+    }
   }
 }
 
@@ -25364,7 +25838,12 @@ function resetAdvFilter() {
   const btnBRelink = $('btnBannerRelink');
   if (btnBRelink) btnBRelink.addEventListener('click', () => void relinkFromFolder());
   const btnBCheck = $('btnBannerCheck');
-  if (btnBCheck) btnBCheck.addEventListener('click', () => void relinkMissing());
+  if (btnBCheck) btnBCheck.addEventListener('click', async () => {
+    const sr = await syncDrivePresence({ silent: false });
+    if (!sr || !sr.offlineDrives || !sr.offlineDrives.length) {
+      await relinkMissing();
+    }
+  });
   const btnColCfg = $('btnColConfig');
   if (btnColCfg) btnColCfg.addEventListener('click', () => {
     const rect = btnColCfg.getBoundingClientRect();
@@ -25396,18 +25875,60 @@ function resetAdvFilter() {
   const updSt = $('updateStatus');
   if (btnUpd && updSt) btnUpd.addEventListener('click', async () => {
     btnUpd.disabled = true;
-    updSt.textContent = '正在连接 GitHub Releases 检查最新版本…';
+    updSt.textContent = tr('正在检查最新版本（支持多镜像自动回退）…');
     try {
-      const r = await sb.invoke('app:check-update').catch(() => null);
+      const r = await sb.invoke('update:check').catch(() => null);
       if (r && r.ok) {
-        updSt.textContent = r.hasUpdate
-          ? `发现新版本 v${r.latest}（当前 v${r.current}）→ 点击「查看发布与版本进度」下载`
-          : `当前已是最新版本 v${r.current}`;
+        const srcText = r.sourceLabel ? tr(r.sourceLabel) : '';
+        if (r.hasUpdate) {
+          updSt.textContent = srcText
+            ? tr(`发现新版本 v${r.latest}（当前 v${r.current}）`) + ` · ${srcText}`
+            : tr(`发现新版本 v${r.latest}（当前 v${r.current}）`);
+          if (window.__sbHotUpdate && typeof window.__sbHotUpdate.show === 'function') {
+            window.__sbHotUpdate.show(r);
+          }
+        } else {
+          updSt.textContent = srcText
+            ? tr(`当前已是最新版本 v${r.current}`) + ` · ${srcText}`
+            : tr(`当前已是最新版本 v${r.current}`);
+        }
       } else {
-        updSt.textContent = `检查失败：${r?.error || '网络不可达'}`;
+        updSt.textContent = tr(`检查失败：${r?.error || '网络不可达'}`);
       }
     } finally { btnUpd.disabled = false; }
   });
+
+  // 3.6.2 热更新自定义镜像源配置（留空自动依次尝试 GitHub 官方 → 内置多镜像）
+  const inpMirror = $('inpUpdateMirror');
+  const btnSaveMirror = $('btnSaveUpdateMirror');
+  const btnResetMirror = $('btnResetUpdateMirror');
+  if (inpMirror) {
+    sb.invoke('update:get-config').then((cfg) => {
+      if (cfg && cfg.ok && typeof cfg.customMirror === 'string') {
+        inpMirror.value = cfg.customMirror;
+      }
+    }).catch(() => {});
+  }
+  if (btnSaveMirror && inpMirror) {
+    btnSaveMirror.addEventListener('click', async () => {
+      const r = await sb.invoke('update:set-config', { customMirror: inpMirror.value.trim() }).catch((e) => ({ ok: false, error: String(e) }));
+      if (r && r.ok) {
+        inpMirror.value = r.customMirror || '';
+        toast(r.customMirror ? '自定义热更新镜像已保存（不可用时自动回退内置线路）' : '已恢复默认多线路自动回退');
+      } else {
+        toast(tr('镜像地址无效：') + tr(r?.error || ''));
+      }
+    });
+  }
+  if (btnResetMirror && inpMirror) {
+    btnResetMirror.addEventListener('click', async () => {
+      const r = await sb.invoke('update:set-config', { customMirror: '' }).catch(() => null);
+      if (r && r.ok) {
+        inpMirror.value = '';
+        toast('已恢复默认多线路自动回退');
+      }
+    });
+  }
 
   // 5) 挂载 2.2.0 自动化测试接口到 window.__sb
   if (window.__sb) {
@@ -25820,6 +26341,7 @@ async function updatePerfSetting(patch) {
       if (studioAbCtl?.refreshI18n) studioAbCtl.refreshI18n();
       if (studioImportMgr?.refreshToolbox) studioImportMgr.refreshToolbox();
       syncPerfUi();
+      syncWaveGainChip();
       syncSkipSilenceChip();
       syncPitchChip();
       const curCh = state.byPath.get(state.currentPath);

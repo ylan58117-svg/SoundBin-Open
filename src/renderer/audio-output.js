@@ -9,13 +9,14 @@ export const AUDIO_OUT_KEY = 'sbAudioOutV1';
  * 基于 Electron 44 原生 enumerateDevices() + AudioContext.prototype.setSinkId()，零第三方依赖。
  * 统一路由 player.ctx（含 ab-compare.js）与 samplerUi.ctx，并支持 USB/虚拟声卡热插拔自动回退。
  */
-export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawers, onLangChange }) {
+export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawers, onLangChange, sb }) {
   const selEl = document.getElementById('selAudioOut');
   const btnRefresh = document.getElementById('btnAudioOutRefresh');
   const btnTest = document.getElementById('btnAudioOutTest');
   const hintEl = document.getElementById('audioOutHint');
   const btnQuick = document.getElementById('btnAudioOutQuick');
   const popEl = document.getElementById('audioOutPop');
+  const popWarn = document.getElementById('audioOutPopWarn');
   const popList = document.getElementById('audioOutPopList');
   const popRefresh = document.getElementById('audioOutPopRefresh');
   const popTest = document.getElementById('audioOutPopTest');
@@ -37,6 +38,9 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
   let deviceChangeTimer2 = 0;
   let focusRefreshTimer = 0;
   let openPollTimer = 0;
+  let lastDiag = null;
+  let lastPlayDiagKey = '';
+  let lastPlayDiagAt = 0;
 
   // 读取持久化偏好
   try {
@@ -116,6 +120,12 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
     if (hintEl) {
       if (!supported) {
         hintEl.textContent = tr('当前环境不支持切换音频输出设备，将使用系统默认输出。');
+      } else if (lastDiag && lastDiag.status === 'exclusive_locked') {
+        const dev = lastDiag.device || activeDeviceLabel();
+        const holder = lastDiag.holder || tr('其他音频程序');
+        hintEl.textContent = tr(`⚠ 输出设备「${dev}」正被 ${holder} 独占导致无声：请改用 MME 共享模式，或启用并切换到虚拟声卡输入`);
+      } else if (lastDiag && lastDiag.status === 'endpoint_muted') {
+        hintEl.textContent = tr('⚠ 系统声音设置中当前输出设备已静音或音量为 0%');
       } else {
         const curName = activeDeviceLabel();
         const sep = isZh() ? '：' : ': ';
@@ -125,12 +135,59 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
       }
     }
 
+    if (popWarn) {
+      if (lastDiag && lastDiag.status === 'exclusive_locked') {
+        const holder = lastDiag.holder || tr('其他音频程序');
+        const hasDis = !!(lastDiag.disabledVirtual);
+        const advice = hasDis
+          ? tr(`建议在虚拟声卡中将硬件输出改用 MME 共享模式，或在系统声音里启用「${lastDiag.disabledVirtual}」并选为输出。`)
+          : tr('建议在虚拟声卡/DAW 中改用 MME/WASAPI 共享模式，或在下方切换其他输出设备。');
+        popWarn.innerHTML = '';
+        const tDiv = document.createElement('div');
+        tDiv.className = 'audio-out-warn-title';
+        tDiv.textContent = tr(`⚠ 当前输出正被 ${holder} 独占导致无声`);
+        const dDiv = document.createElement('div');
+        dDiv.textContent = advice;
+        popWarn.appendChild(tDiv);
+        popWarn.appendChild(dDiv);
+        if (sb && typeof sb.invoke === 'function') {
+          const ops = document.createElement('div');
+          ops.className = 'audio-out-warn-ops';
+          const btnSys = document.createElement('button');
+          btnSys.type = 'button';
+          btnSys.className = 'pitch-pop-reset';
+          btnSys.textContent = tr('打开系统声音设置');
+          btnSys.addEventListener('click', (e) => {
+            e.stopPropagation();
+            void sb.invoke('audio:open-sound-settings').catch(() => {});
+          });
+          ops.appendChild(btnSys);
+          popWarn.appendChild(ops);
+        }
+        popWarn.classList.remove('hidden');
+      } else if (lastDiag && lastDiag.status === 'endpoint_muted') {
+        popWarn.innerHTML = '';
+        const tDiv = document.createElement('div');
+        tDiv.className = 'audio-out-warn-title';
+        tDiv.textContent = tr('⚠ 系统音量混合器中当前设备已静音或音量为 0%');
+        popWarn.appendChild(tDiv);
+        popWarn.classList.remove('hidden');
+      } else {
+        popWarn.classList.add('hidden');
+        popWarn.innerHTML = '';
+      }
+    }
+
     if (btnQuick) {
       const isCustom = !!selectedId && devices.some((d) => d.deviceId === selectedId);
+      const isWarn = !!(lastDiag && (lastDiag.status === 'exclusive_locked' || lastDiag.status === 'endpoint_muted'));
       btnQuick.classList.toggle('custom-out', isCustom);
       btnQuick.classList.toggle('active', popOpen);
+      btnQuick.classList.toggle('out-warn', isWarn);
       const sep = isZh() ? '：' : ': ';
-      btnQuick.title = `${tr('切换音频输出设备')}${sep}${activeDeviceLabel()}`;
+      btnQuick.title = isWarn
+        ? tr('输出设备可能被独占或静音，点击查看详情')
+        : `${tr('切换音频输出设备')}${sep}${activeDeviceLabel()}`;
     }
 
     if (popList) {
@@ -246,12 +303,61 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
     }
     selectedId = wantId;
     selectedLabel = wantLabel;
+    lastDiag = null;
+    lastPlayDiagKey = '';
     if (persist) savePref();
     renderUI();
     if (!silent && typeof toast === 'function') {
       toast(`${tr('已切换音频输出')}${isZh() ? '：' : ': '}${activeDeviceLabel()}`);
     }
+    if (!silent) void diagnoseCurrentOutput({ force: true, silent: false });
     return true;
+  }
+
+  function activeRawDeviceName() {
+    if (!selectedId) {
+      return defaultRawLabel
+        ? defaultRawLabel.replace(/^Default\s*[-–—:]\s*/i, '').replace(/^默认\s*[-–—:]\s*/, '').trim()
+        : '';
+    }
+    const hit = devices.find((d) => d.deviceId === selectedId);
+    return (hit && hit.label) || selectedLabel || '';
+  }
+
+  async function diagnoseCurrentOutput({ force = false, silent = true } = {}) {
+    if (!sb || typeof sb.invoke !== 'function') return null;
+    try {
+      const res = await sb.invoke('audio:diagnose-output', { deviceLabel: activeRawDeviceName(), force }).catch(() => null);
+      if (!res || !res.ok) return null;
+      lastDiag = res;
+      renderUI();
+      if (!silent && typeof toast === 'function') {
+        if (res.status === 'exclusive_locked') {
+          const holder = res.holder || tr('其他音频程序');
+          const msg = res.disabledVirtual
+            ? tr(`输出设备正被 ${holder} 独占导致无声：请改用 MME 共享模式，或在系统声音中启用「${res.disabledVirtual}」`)
+            : tr(`输出设备正被 ${holder} 独占导致无声：请在虚拟声卡/DAW 改用 MME 共享模式或切换输出设备`);
+          toast(msg, {
+            ms: 7000,
+            action: { label: '打开声音设置', run: () => sb.invoke('audio:open-sound-settings').catch(() => {}) }
+          });
+        } else if (res.status === 'endpoint_muted') {
+          toast(tr('系统声音设置中当前输出设备已静音或音量为 0%'), 4500);
+        }
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  function checkOnPlay() {
+    const key = selectedId || '__default__';
+    const now = Date.now();
+    if (lastPlayDiagKey === key && (now - lastPlayDiagAt) < 25000) return;
+    lastPlayDiagKey = key;
+    lastPlayDiagAt = now;
+    void diagnoseCurrentOutput({ force: false, silent: false });
   }
 
   async function playTestTone() {
@@ -275,7 +381,10 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
       };
       playNote(523.25, now, 0.14);
       playNote(659.25, now + 0.13, 0.18);
-      if (typeof toast === 'function') toast(`${tr('测试发声')}${isZh() ? '：' : ': '}${activeDeviceLabel()}`, 1800);
+      const diag = await diagnoseCurrentOutput({ force: true, silent: false });
+      if (!diag || diag.status === 'ok') {
+        if (typeof toast === 'function') toast(`${tr('测试发声')}${isZh() ? '：' : ': '}${activeDeviceLabel()}`, 1800);
+      }
       return true;
     } catch {
       return false;
@@ -303,6 +412,7 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
     if (popOpen) {
       positionPop();
       void enumerate();
+      void diagnoseCurrentOutput({ force: true, silent: true });
     }
   }
 
@@ -403,12 +513,15 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
     selectDevice,
     applyToContext,
     playTestTone,
+    diagnoseCurrentOutput,
+    checkOnPlay,
     togglePop,
     isPopOpen: () => popOpen,
     getState: () => ({
       supported,
       selectedId,
       selectedLabel: activeDeviceLabel(),
+      lastDiag,
       devices: devices.slice()
     })
   };

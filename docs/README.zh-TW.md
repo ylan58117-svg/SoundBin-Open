@@ -12,7 +12,7 @@
 > 將散落於多顆硬碟中的 TB 級海量音效匯入同一座高速工作台——支援**本機 Agent CLI 免金鑰直連**、雲端 API、多模型分工協作、純本機離線語意與 36 維 FFT 聽感比對；支援 **12 節點 Pro-Q 3 動態 EQ** 與**原廠 VST3/AU 邊聽邊調**；支援**外接硬碟可攜式檔案跨機免重掃**；選取後直接拖進 DAW 時間軸。
 > **匯入絕不複製檔案，編輯絕不改寫原檔**——SoundBin 始終守護你的原始素材庫。
 
-[![Version](https://img.shields.io/badge/version-3.6.1-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.6.2-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#安裝與快速上手)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-五語系智慧整理與安全匯出)
@@ -111,10 +111,10 @@
 
 ## 安裝與快速上手
 
-- **Windows x64 可攜版**：自 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下載 `SoundBin-3.6.1-Windows-x64.zip`，解壓至純英文路徑（如 `D:\SoundBin`）後執行 `SoundBin.exe`（已內建 Electron 44.9.1 與嵌入式 Python 3.12 + `pedalboard 0.9.26`）。
+- **Windows x64 可攜版**：自 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下載 `SoundBin-3.6.2-Windows-x64.zip`，解壓至純英文路徑（如 `D:\SoundBin`）後執行 `SoundBin.exe`（已內建 Electron 44.9.1 與嵌入式 Python 3.12 + `pedalboard 0.9.26`）。
 - **macOS（`arm64` / `x64`）**：
   - Homebrew：`brew install --cask ./packaging/homebrew/soundbin.rb`
-  - 或下載 `SoundBin-3.6.1-macOS-arm64.dmg` / `SoundBin-3.6.1-macOS-x64.dmg`，拖入 `/Applications` 後執行 `xattr -cr /Applications/SoundBin.app` 即可啟動。
+  - 或下載 `SoundBin-3.6.2-macOS-arm64.dmg` / `SoundBin-3.6.2-macOS-x64.dmg`，拖入 `/Applications` 後執行 `xattr -cr /Applications/SoundBin.app` 即可啟動。
 
 ---
 

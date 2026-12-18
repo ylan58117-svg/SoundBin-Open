@@ -12,7 +12,7 @@
 > 여러 드라이브에 흩어진 수 TB 규모의 사운드 라이브러리를 하나의 고속 워크스페이스로 통합하세요. **API 키 없는 로컬 Agent CLI**, 클라우드 API, 멀티 모델 협업, 100% 오프라인 다국어 검색, 36차원 FFT 스펙트럼 매칭을 지원하며, 비파괴로 가공해 DAW 타임라인으로 바로 드래그할 수 있습니다.
 > **제로 카피 가져오기 · 원본 파일 무변경**으로 마스터 라이브러리를 항상 안전하게 지킵니다.
 
-[![Version](https://img.shields.io/badge/version-3.6.1-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.6.2-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#설치-및-빠른-시작)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-5개국어-정리-및-안전-내보내기)
@@ -109,10 +109,10 @@
 
 ## 설치 및 빠른 시작
 
-- **Windows x64 포터블**: [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases)에서 `SoundBin-3.6.1-Windows-x64.zip`을 내려받아 `D:\SoundBin` 같은 순수 ASCII 경로에 압축 해제 후 `SoundBin.exe` 실행 (Electron 44.9.1 + 내장 Python 3.12 + `pedalboard 0.9.26` 포함).
+- **Windows x64 포터블**: [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases)에서 `SoundBin-3.6.2-Windows-x64.zip`을 내려받아 `D:\SoundBin` 같은 순수 ASCII 경로에 압축 해제 후 `SoundBin.exe` 실행 (Electron 44.9.1 + 내장 Python 3.12 + `pedalboard 0.9.26` 포함).
 - **macOS (`arm64` / `x64`)**:
   - Homebrew: `brew install --cask ./packaging/homebrew/soundbin.rb`
-  - 직접 설치: `SoundBin-3.6.1-macOS-arm64.dmg` 또는 `SoundBin-3.6.1-macOS-x64.dmg`를 `/Applications`로 옮긴 뒤 최초 1회 터미널에서 `xattr -cr /Applications/SoundBin.app` 실행.
+  - 직접 설치: `SoundBin-3.6.2-macOS-arm64.dmg` 또는 `SoundBin-3.6.2-macOS-x64.dmg`를 `/Applications`로 옮긴 뒤 최초 1회 터미널에서 `xattr -cr /Applications/SoundBin.app` 실행.
 
 ---
 

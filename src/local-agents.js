@@ -10,75 +10,13 @@
    - Ollama（本地 HTTP `127.0.0.1:11434`，自动探测已拉取模型）
    ========================================================================== */
 
-const fs = require('node:fs');
 const path = require('node:path');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const codebuddy = require('./codebuddy');
-
-let cachedFreshPath = '';
-let cachedFreshPathAt = 0;
-
-function readFreshWindowsPath(force = false) {
-  if (process.platform !== 'win32') return process.env.PATH || '';
-  if (!force && cachedFreshPath && Date.now() - cachedFreshPathAt < 60000) return cachedFreshPath;
-  const parts = [];
-  const regKeys = [
-    'HKCU\\Environment',
-    'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'
-  ];
-  for (const key of regKeys) {
-    try {
-      const out = execFileSync('reg', ['query', key, '/v', 'Path'], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 2500
-      });
-      const m = out.match(/Path\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
-      if (m && m[1]) {
-        const expanded = m[1].trim().replace(/%([^%]+)%/g, (_a, name) => process.env[name] || `%${name}%`);
-        parts.push(expanded);
-      }
-    } catch { /* ignore */ }
-  }
-  if (process.env.PATH) parts.push(process.env.PATH);
-  cachedFreshPath = parts.join(';');
-  cachedFreshPathAt = Date.now();
-  return cachedFreshPath;
-}
-
-function getSearchDirs(extraDirs = [], force = false) {
-  const isWin = process.platform === 'win32';
-  const rawPath = readFreshWindowsPath(force);
-  const dirs = rawPath.split(isWin ? ';' : ':').map((s) => s.trim().replace(/^"|"$/g, '')).filter(Boolean);
-  if (isWin) {
-    const appData = process.env.APPDATA || '';
-    const localApp = process.env.LOCALAPPDATA || '';
-    const userProfile = process.env.USERPROFILE || '';
-    const common = [
-      ...extraDirs,
-      appData ? path.join(appData, 'npm') : '',
-      localApp ? path.join(localApp, 'Programs', 'nodejs') : '',
-      userProfile ? path.join(userProfile, '.local', 'bin') : '',
-      userProfile ? path.join(userProfile, '.cargo', 'bin') : ''
-    ];
-    for (const d of common) if (d && !dirs.includes(d)) dirs.push(d);
-  } else {
-    for (const d of extraDirs) if (d && !dirs.includes(d)) dirs.push(d);
-  }
-  return dirs;
-}
+const cliDiscovery = require('./cli-discovery');
 
 function findBinary(names, extraDirs = [], force = false) {
-  const dirs = getSearchDirs(extraDirs, force);
-  for (const d of dirs) {
-    for (const n of names) {
-      const full = path.join(d, n);
-      try {
-        if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
-      } catch { /* ignore */ }
-    }
-  }
-  return '';
+  return cliDiscovery.findBinary(names, extraDirs, force);
 }
 
 const CLI_DEFS = {
@@ -87,7 +25,7 @@ const CLI_DEFS = {
     name: 'CodeBuddy CLI',
     baseUrl: `codebuddy://127.0.0.1:${codebuddy.DEFAULT_PORT}`,
     transport: 'codebuddy-http',
-    winBins: ['codebuddy.cmd', 'cbc.cmd', 'codebuddy.exe'],
+    winBins: ['codebuddy.cmd', 'codebuddy.exe', 'cbc.cmd', 'cbc.exe', 'codebuddy.bat'],
     unixBins: ['codebuddy', 'cbc'],
     extraDirs: ['D:\\Tools\\codebuddy-cli', 'C:\\Tools\\codebuddy-cli'],
     defaultModels: [
@@ -107,7 +45,7 @@ const CLI_DEFS = {
     name: 'Claude Code CLI',
     baseUrl: 'cli://claude',
     transport: 'headless-cli',
-    winBins: ['claude.cmd', 'claude.exe'],
+    winBins: ['claude.cmd', 'claude.exe', 'claude.bat'],
     unixBins: ['claude'],
     extraDirs: [],
     defaultModels: [
@@ -123,7 +61,7 @@ const CLI_DEFS = {
     name: 'Codex CLI',
     baseUrl: 'cli://codex',
     transport: 'headless-cli',
-    winBins: ['codex.cmd', 'codex.exe'],
+    winBins: ['codex.cmd', 'codex.exe', 'codex.bat'],
     unixBins: ['codex'],
     extraDirs: [],
     defaultModels: [
@@ -139,7 +77,7 @@ const CLI_DEFS = {
     name: 'Gemini CLI',
     baseUrl: 'cli://gemini',
     transport: 'headless-cli',
-    winBins: ['gemini.cmd', 'gemini.exe'],
+    winBins: ['gemini.cmd', 'gemini.exe', 'gemini.bat'],
     unixBins: ['gemini'],
     extraDirs: [],
     defaultModels: [
@@ -154,7 +92,7 @@ const CLI_DEFS = {
     name: 'Ollama（本地）',
     baseUrl: 'http://127.0.0.1:11434/v1',
     transport: 'local-http',
-    winBins: ['ollama.exe'],
+    winBins: ['ollama.exe', 'ollama.cmd'],
     unixBins: ['ollama'],
     extraDirs: [process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Ollama') : ''],
     defaultModels: [
@@ -204,14 +142,20 @@ async function probeOllama(timeoutMs = 900) {
 /** 扫描本机所有受支持的本地 Agent CLI（快速、无副作用，不主动拉起任何后台进程） */
 async function scanLocalAgents({ force = false } = {}) {
   const isWin = process.platform === 'win32';
-  if (isWin && force) readFreshWindowsPath(true);
+  if (isWin && force) cliDiscovery.readFreshWindowsPath(true);
 
-  const ollamaProbe = await probeOllama(900);
+  const [ollamaProbe, cbAlive] = await Promise.all([
+    probeOllama(900),
+    codebuddy.pingHealth(`http://127.0.0.1:${codebuddy.DEFAULT_PORT}`, 350).catch(() => null)
+  ]);
   const out = [];
   for (const id of ['codebuddy', 'claude', 'codex', 'gemini', 'ollama']) {
     const def = CLI_DEFS[id];
     const cliPath = detectCliBinary(id, force);
-    const installed = id === 'ollama' ? (!!cliPath || ollamaProbe.running) : !!cliPath;
+    const cbRunning = id === 'codebuddy' && !!cbAlive;
+    const installed = id === 'ollama'
+      ? (!!cliPath || ollamaProbe.running)
+      : (id === 'codebuddy' ? (!!cliPath || cbRunning) : !!cliPath);
     const models = id === 'ollama' && ollamaProbe.models.length
       ? ollamaProbe.models
       : def.defaultModels;
@@ -221,7 +165,7 @@ async function scanLocalAgents({ force = false } = {}) {
       baseUrl: def.baseUrl,
       transport: def.transport,
       installed,
-      running: id === 'ollama' ? ollamaProbe.running : false,
+      running: id === 'ollama' ? ollamaProbe.running : cbRunning,
       cliPath,
       models,
       installCmd: def.installCmd,
@@ -263,10 +207,7 @@ function flattenMessages(messages) {
 }
 
 function spawnCliProcess(binPath, args) {
-  const env = { ...process.env };
-  if (process.platform === 'win32') {
-    env.PATH = path.dirname(binPath) + ';' + readFreshWindowsPath(false);
-  }
+  const env = cliDiscovery.buildSpawnEnv(binPath, false);
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
     return spawn('cmd.exe', ['/c', binPath, ...args], {
       stdio: ['pipe', 'pipe', 'pipe'],
