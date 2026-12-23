@@ -403,6 +403,8 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
         const total = Number(resp.headers.get('content-length')) || Number(opts?.patchSize) || 0;
         const hash = crypto.createHash('sha256');
         const ws = fs.createWriteStream(zipPath);
+        let writeErr = null;
+        ws.on('error', (e) => { writeErr = e; });
         const reader = resp.body.getReader();
         let received = 0;
         let lastEmit = 0;
@@ -410,6 +412,7 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
 
         try {
           while (true) {
+            if (writeErr) throw writeErr;
             const { done, value } = await reader.read();
             if (done) break;
             const buf = Buffer.from(value);
@@ -420,7 +423,15 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
               }
             }
             hash.update(buf);
-            ws.write(buf);
+            if (!ws.write(buf)) {
+              await new Promise((res, rej) => {
+                if (writeErr) return rej(writeErr);
+                const onErr = (e) => { ws.removeListener('drain', onDrain); rej(e); };
+                const onDrain = () => { ws.removeListener('error', onErr); res(); };
+                ws.once('error', onErr);
+                ws.once('drain', onDrain);
+              });
+            }
             received += buf.length;
             const now = Date.now();
             if (typeof onProgress === 'function' && (now - lastEmit >= 120 || (total > 0 && received === total))) {
@@ -440,10 +451,18 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
           try { ws.destroy(); } catch { /* ignore */ }
           throw streamErr;
         }
-        await new Promise((res, rej) => { ws.end(); ws.on('finish', res); ws.on('error', rej); });
+        await new Promise((res, rej) => {
+          if (writeErr) return rej(writeErr);
+          ws.once('finish', res);
+          ws.once('error', rej);
+          ws.end();
+        });
 
         if (received < 128) throw new Error('更新包体积异常');
         const actualSha = hash.digest('hex').toUpperCase();
+        if (!expectedSha256 && src.id !== 'github') {
+          throw new Error('缺少 SHA-256 校验值，拒绝从第三方镜像安装');
+        }
         if (expectedSha256 && actualSha !== expectedSha256) {
           throw new Error('SHA-256 校验不匹配');
         }
@@ -454,14 +473,14 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
 
         if (process.platform === 'win32') {
           try {
-            await execFileAsync('tar.exe', ['-xf', zipPath, '-C', extDir]);
+            await execFileAsync('tar.exe', ['-xf', zipPath, '-C', extDir], { timeout: 60000 });
           } catch {
             const psCmd = `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extDir.replace(/'/g, "''")}' -Force`;
             const b64 = Buffer.from(psCmd, 'utf16le').toString('base64');
-            await execFileAsync('powershell.exe', ['-NoProfile', '-InputFormat', 'None', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64]);
+            await execFileAsync('powershell.exe', ['-NoProfile', '-InputFormat', 'None', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64], { timeout: 60000 });
           }
         } else {
-          await execFileAsync('unzip', ['-o', '-q', zipPath, '-d', extDir]);
+          await execFileAsync('unzip', ['-o', '-q', zipPath, '-d', extDir], { timeout: 60000 });
         }
 
         // 定位包含 package.json 与 src/ 的根目录（兼容 AppPatch.zip 与 Source.zip/source/）
@@ -560,7 +579,14 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
       `  Start-Sleep -Milliseconds 250`,
       `}`,
       `Start-Sleep -Milliseconds 300`,
-      `# 3) 原子镜像覆盖 package.json 与 src/（最多重试 5 次并校验结果）`,
+      `# 3) 先备份旧 src/ 与 package.json，再原子镜像覆盖，失败可自动回滚`,
+      `$bakDir = Join-Path $dst '_update_rollback_bak'`,
+      `try {`,
+      `  if (Test-Path -LiteralPath $bakDir) { Remove-Item -LiteralPath $bakDir -Recurse -Force -ErrorAction SilentlyContinue }`,
+      `  New-Item -ItemType Directory -Path (Join-Path $bakDir 'src') -Force | Out-Null`,
+      `  Copy-Item -LiteralPath (Join-Path $dst 'package.json') -Destination (Join-Path $bakDir 'package.json') -Force -ErrorAction SilentlyContinue`,
+      `  & robocopy (Join-Path $dst 'src') (Join-Path $bakDir 'src') /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null`,
+      `} catch { Write-UpdLog ("Backup warn: " + $_.Exception.Message) }`,
       `$copiedOk = $false`,
       `for ($try = 1; $try -le 5; $try++) {`,
       `  try {`,
@@ -577,6 +603,14 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
       `  }`,
       `  Start-Sleep -Milliseconds 600`,
       `}`,
+      `if (-not $copiedOk -and (Test-Path -LiteralPath (Join-Path $bakDir 'package.json'))) {`,
+      `  Write-UpdLog "Update failed after retries, rolling back from backup"`,
+      `  try {`,
+      `    Copy-Item -LiteralPath (Join-Path $bakDir 'package.json') -Destination (Join-Path $dst 'package.json') -Force -ErrorAction SilentlyContinue`,
+      `    & robocopy (Join-Path $bakDir 'src') (Join-Path $dst 'src') /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null`,
+      `  } catch {}`,
+      `}`,
+      `try { if (Test-Path -LiteralPath $bakDir) { Remove-Item -LiteralPath $bakDir -Recurse -Force -ErrorAction SilentlyContinue } } catch {}`,
       `Write-UpdLog "Copy result: copiedOk=$copiedOk"`,
       `# 4) 无论成败重新拉起 SoundBin.exe，确保用户不会停在黑屏/未启动状态`,
       `try {`,
@@ -614,6 +648,7 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
         windowsHide: true
       }
     );
+    child.on('error', () => {});
     child.unref();
 
     setTimeout(() => {

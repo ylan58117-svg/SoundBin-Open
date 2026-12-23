@@ -113,8 +113,17 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
     const matches = searchUcs(filterQuery, 60);
     const meta = getUcsMeta();
     if (elUcsBadge) elUcsBadge.textContent = `UCS v${meta.version} · ${meta.count || 753} 官方 CatID`;
-    elUcsCat.innerHTML = '<option value="__AUTO__">自动按每条素材匹配官方 CatID（推荐）</option>' +
-      matches.map((e) => `<option value="${e.id}">${formatUcsLabel(e)}</option>`).join('');
+    elUcsCat.textContent = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '__AUTO__';
+    autoOpt.textContent = '自动按每条素材匹配官方 CatID（推荐）';
+    elUcsCat.appendChild(autoOpt);
+    for (const e of matches) {
+      const opt = document.createElement('option');
+      opt.value = e.id;
+      opt.textContent = formatUcsLabel(e);
+      elUcsCat.appendChild(opt);
+    }
     if ([...elUcsCat.options].some((o) => o.value === curVal)) elUcsCat.value = curVal;
     else if (filterQuery && matches.length) elUcsCat.value = matches[0].id;
   }
@@ -183,9 +192,10 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
       row.className = 'basket-row';
       row.draggable = true;
       row.addEventListener('dragstart', (e) => {
-        // 2.9.0 统一走 startDragOut，修复旧版 { paths } 错参并保留裁剪/淡入淡出/变调/效果器烘焙
-        if (it && typeof startDragOut === 'function') {
-          startDragOut(it, e);
+        // 3.6.3 拖拽时实时读取 state.byPath，彻底避免分页模式闭包陈旧丢失裁剪/变调/FX 烘焙
+        const liveIt = state.byPath.get(entry.path);
+        if (liveIt && typeof startDragOut === 'function') {
+          startDragOut(liveIt, e);
           return;
         }
         e.preventDefault();
@@ -203,6 +213,10 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
         if (!cur && typeof hydratePaths === 'function') {
           try { await hydratePaths([entry.path]); } catch { /* ignore */ }
           cur = state.byPath.get(entry.path);
+        }
+        if (!cur) {
+          const healed = await selfHealBasketEntries([entry]);
+          if (healed > 0) cur = state.byPath.get(entry.path);
         }
         if (cur) playItem(cur);
       });
@@ -238,6 +252,49 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
     renderUcsPreview();
   }
 
+  function stripDriveRel(p) {
+    const s = String(p || '');
+    const mWin = /^[A-Za-z]:[\\/](.+)$/.exec(s);
+    if (mWin) return mWin[1];
+    const mVol = /^\/Volumes\/[^/]+\/(.+)$/.exec(s);
+    return mVol ? mVol[1] : '';
+  }
+
+  async function selfHealBasketEntries(targetList = basket) {
+    const missingEntries = (targetList || []).filter((b) => b && b.path && !state.byPath.has(b.path));
+    if (!missingEntries.length) return 0;
+    const res = await sb.invoke('library:resolve-paths', missingEntries.map((b) => ({
+      path: b.path,
+      name: b.name || '',
+      size: Number(b.size) || 0,
+      audioSig: b.audioSig || '',
+      relPath: b.relPath || stripDriveRel(b.path)
+    }))).catch(() => null);
+    if (!res || !res.ok || !Array.isArray(res.resolved) || !res.resolved.length) return 0;
+    const byOld = new Map(res.resolved.map((r) => [r.oldPath, r]));
+    let healed = 0;
+    const toHydrate = [];
+    for (const b of missingEntries) {
+      const hit = byOld.get(b.path);
+      if (!hit || !hit.newPath) continue;
+      if (hit.newPath !== b.path) {
+        b.path = hit.newPath;
+        b.name = hit.newPath.split(/[\\/]/).pop() || b.name;
+        b.relPath = stripDriveRel(hit.newPath);
+        healed++;
+      }
+      toHydrate.push(hit.newPath);
+    }
+    if (toHydrate.length && typeof hydratePaths === 'function') {
+      await hydratePaths(toHydrate).catch(() => {});
+    }
+    if (healed > 0) {
+      saveBasket();
+      renderBasket();
+    }
+    return healed;
+  }
+
   function addItemsToBasket(items) {
     const arr = Array.isArray(items) ? items : [];
     if (!arr.length) { if (toast) toast('请先在列表中选中音效'); return 0; }
@@ -247,7 +304,15 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
       if (!it || !it.path) continue;
       if (existing.has(it.path)) { dup++; continue; }
       existing.add(it.path);
-      basket.push({ path: it.path, name: it.name || it.path.split(/[\\/]/).pop(), notes: '', addedAt: Date.now() });
+      basket.push({
+        path: it.path,
+        name: it.name || it.path.split(/[\\/]/).pop(),
+        size: Number(it.size || it.meta?.size) || 0,
+        audioSig: it.audioSig || '',
+        relPath: stripDriveRel(it.path),
+        notes: '',
+        addedAt: Date.now()
+      });
       added++;
     }
     saveBasket();
@@ -263,6 +328,14 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
   function toggleBasket(forceOpen) {
     const want = typeof forceOpen === 'boolean' ? forceOpen : panel.classList.contains('hidden');
     if (want && typeof onOpen === 'function') onOpen();
+    if (want && basket.length) {
+      const needPaths = basket.map((b) => b.path).filter((p) => p && !state.byPath.has(p));
+      if (needPaths.length && typeof hydratePaths === 'function') {
+        hydratePaths(needPaths).then(() => selfHealBasketEntries(basket)).then(() => renderBasket()).catch(() => {});
+      } else {
+        void selfHealBasketEntries(basket);
+      }
+    }
     panel.classList.toggle('hidden', !want);
     if (btnBasket) btnBasket.classList.toggle('active', want);
     if (want) renderBasket();
@@ -456,12 +529,36 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
     clearSmartActive: () => { activeSmartId = null; renderSmarts(); },
     relinkPaths: (pairs) => {
       if (!Array.isArray(pairs) || !pairs.length) return 0;
-      const map = new Map(pairs.map((p) => [p.oldPath, p.newPath]));
+      const map = new Map(pairs.map((p) => [String(p.oldPath || '').toLowerCase(), p.newPath]));
       let moved = 0;
       for (const b of basket) {
-        if (map.has(b.path)) {
-          b.path = map.get(b.path);
+        const hit = map.get(String(b.path || '').toLowerCase());
+        if (hit && hit !== b.path) {
+          b.path = hit;
+          b.name = hit.split(/[\\/]/).pop() || b.name;
+          b.relPath = stripDriveRel(hit);
+          moved++;
+        }
+      }
+      if (moved) { saveBasket(); renderBasket(); }
+      return moved;
+    },
+    relinkPrefix: (fromPrefix, toPrefix) => {
+      const fp = String(fromPrefix || '');
+      const tp = String(toPrefix || '');
+      if (!fp || !tp) return 0;
+      const sepOld = fp.includes('\\') ? '\\' : '/';
+      const sepNew = tp.includes('\\') ? '\\' : '/';
+      const fpNorm = fp.endsWith(sepOld) ? fp : fp + sepOld;
+      const tpNorm = tp.endsWith(sepNew) ? tp : tp + sepNew;
+      const fpLo = fpNorm.toLowerCase();
+      let moved = 0;
+      for (const b of basket) {
+        const pNorm = String(b.path || '').replace(/[\\/]+/g, sepOld);
+        if (pNorm.toLowerCase().startsWith(fpLo)) {
+          b.path = tpNorm + pNorm.slice(fpNorm.length).replace(/[\\/]+/g, sepNew);
           b.name = b.path.split(/[\\/]/).pop() || b.name;
+          b.relPath = stripDriveRel(b.path);
           moved++;
         }
       }

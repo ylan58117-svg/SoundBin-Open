@@ -176,7 +176,12 @@ function createLibraryDb(getUserDataDir) {
       CREATE INDEX IF NOT EXISTS idx_items_cat_added ON items(category_id, added_at DESC);
       CREATE INDEX IF NOT EXISTS idx_items_miss_added ON items(missing, added_at DESC);
       CREATE INDEX IF NOT EXISTS idx_items_miss_ext ON items(missing, ext);
-      CREATE INDEX IF NOT EXISTS idx_items_audio_sig ON items(audio_sig);
+      CREATE INDEX IF NOT EXISTS idx_items_miss_id ON items(missing, id);
+      CREATE INDEX IF NOT EXISTS idx_items_name_nocase ON items(name COLLATE NOCASE, id);
+      CREATE INDEX IF NOT EXISTS idx_items_path_nocase ON items(path COLLATE NOCASE);
+      DROP INDEX IF EXISTS idx_items_fav;
+      DROP INDEX IF EXISTS idx_items_audio_sig;
+      CREATE INDEX IF NOT EXISTS idx_items_audio_sig_nn ON items(audio_sig) WHERE audio_sig != '' AND missing = 0;
     `);
     // 3.5.0 / 3.6.0 一次性回填历史库中缺失的 ucs_cat / ucs_cat_id 索引列（修复 kv.val 列名）
     try {
@@ -391,7 +396,7 @@ function createLibraryDb(getUserDataDir) {
         writeKv(d, kv);
         d.exec('COMMIT');
       } catch (e) {
-        d.exec('ROLLBACK');
+        try { d.exec('ROLLBACK'); } catch { /* ignore */ }
         throw e;
       }
       const bak = jsonFile + '.bak-pre-sqlite';
@@ -406,13 +411,25 @@ function createLibraryDb(getUserDataDir) {
 
   function overlayMissingJson(jsonStr, missingInt) {
     if (typeof jsonStr !== 'string' || !jsonStr) return jsonStr;
-    const want = missingInt ? 'true' : 'false';
+    const wantBool = !!missingInt;
+    // 快速路径：仅当字符串中已有一致标记（或为 false 且无 true 标记）时零解析直接返回
+    const hasTrue = jsonStr.includes('"missing":true') || /"missing"\s*:\s*true/.test(jsonStr);
+    const hasFalse = jsonStr.includes('"missing":false') || /"missing"\s*:\s*false/.test(jsonStr);
+    if (wantBool && hasTrue && !hasFalse) return jsonStr;
+    if (!wantBool && !hasTrue) return jsonStr;
+    try {
+      const obj = JSON.parse(jsonStr);
+      if (obj && typeof obj === 'object') {
+        if (!!obj.missing === wantBool) return jsonStr;
+        obj.missing = wantBool;
+        return JSON.stringify(obj);
+      }
+    } catch { /* fallback below */ }
+    const want = wantBool ? 'true' : 'false';
     if (/"missing"\s*:\s*(?:true|false)/.test(jsonStr)) {
-      const curTrue = /"missing"\s*:\s*true/.test(jsonStr);
-      if (curTrue === !!missingInt) return jsonStr;
       return jsonStr.replace(/"missing"\s*:\s*(?:true|false)/, `"missing":${want}`);
     }
-    if (missingInt && jsonStr.startsWith('{')) {
+    if (wantBool && jsonStr.startsWith('{')) {
       return `{"missing":true,${jsonStr.slice(1)}`;
     }
     return jsonStr;
@@ -566,10 +583,9 @@ function createLibraryDb(getUserDataDir) {
     else if (adv.sampleRate === '96000+') where.push('i.sr >= 96000');
     if (adv.bitDepth === '16' || adv.bitDepth === '24' || adv.bitDepth === '32') { where.push('i.bits = ?'); params.push(Number(adv.bitDepth)); }
     if (adv.format) {
-      const fmtUp = String(adv.format).toUpperCase();
-      const fmtLo = fmtUp.toLowerCase().replace(/"/g, '');
-      where.push('(UPPER(i.ext) = ? OR LOWER(i.payload_json) LIKE ?)');
-      params.push(fmtUp, `%"container":"${fmtLo}"%`);
+      const fmtLo = String(adv.format).trim().toLowerCase().replace(/"/g, '');
+      where.push('(i.ext = ? OR LOWER(i.payload_json) LIKE ?)');
+      params.push(fmtLo, `%"container":"${fmtLo}"%`);
     }
     if (adv.rating === '5') where.push('i.rating = 5');
     else if (adv.rating === '4+') where.push('i.rating >= 4');
@@ -699,9 +715,9 @@ function createLibraryDb(getUserDataDir) {
           return { total: 0, rows: [], offset: off, limit: lim };
         }
       } else if (filter.type === 'format' && filter.value) {
-        const fv = String(filter.value).toUpperCase();
-        where.push('(UPPER(i.ext) = ? OR LOWER(i.payload_json) LIKE ?)');
-        params.push(fv, `%"container":"${fv.toLowerCase().replace(/"/g, '')}"%`);
+        const fvLo = String(filter.value).trim().toLowerCase().replace(/"/g, '');
+        where.push('(i.ext = ? OR LOWER(i.payload_json) LIKE ?)');
+        params.push(fvLo, `%"container":"${fvLo}"%`);
       } else if (filter.type === 'album') {
         const alb = String(filter.album || '').trim();
         const fDir = String(filter.dir || '').trim();
@@ -1018,12 +1034,13 @@ function createLibraryDb(getUserDataDir) {
     for (const r of rawRows) {
       const dk = String(r.dir || '').toLowerCase();
       const c = dirSeen.get(dk) || 0;
+      const cleanJson = overlayMissingJson(r.payload_json, 0);
       if (c < perDirCap) {
         dirSeen.set(dk, c + 1);
-        picked.push(r.payload_json);
+        picked.push(cleanJson);
         if (picked.length >= limit) break;
       } else {
-        overflow.push(r.payload_json);
+        overflow.push(cleanJson);
       }
     }
     if (picked.length < limit && overflow.length) {
@@ -1131,7 +1148,7 @@ function createLibraryDb(getUserDataDir) {
     const whereSql = 'WHERE ' + where.join(' AND ');
     const total = Number(d.prepare(`SELECT COUNT(*) AS c FROM items ${whereSql}`).get(...params).c) || 0;
     const rows = d.prepare(`SELECT payload_json FROM items ${whereSql} ORDER BY id ASC LIMIT ? OFFSET ?`).all(...params, limit, offset);
-    return { total, offset, items: rows.map((r) => r.payload_json) };
+    return { total, offset, items: rows.map((r) => overlayMissingJson(r.payload_json, 0)) };
   }
 
   /** 3.2.1 大库未建频谱索引的路径按批读取（供后台自动学习与全库索引使用） */
@@ -1348,17 +1365,20 @@ function createLibraryDb(getUserDataDir) {
       } else if (type === 'relinkPaths') {
         const pairs = Array.isArray(op.pairs) ? op.pairs : [];
         if (pairs.length) {
-          const sel = d.prepare('SELECT id, payload_json FROM items WHERE path = ?');
-          const existsNew = d.prepare('SELECT id FROM items WHERE path = ?');
+          const sel = d.prepare('SELECT id, path, payload_json FROM items WHERE path = ?');
+          const existsNew = d.prepare('SELECT id FROM items WHERE path COLLATE NOCASE = ? LIMIT 1');
           const upd = d.prepare('UPDATE items SET path = ?, name = ?, dir = ?, missing = 0, payload_json = ?, updated_at = ? WHERE id = ?');
+          const updSpec = d.prepare('UPDATE OR IGNORE spectral_features SET path = ? WHERE path = ?');
+          const updArt = d.prepare('UPDATE OR IGNORE art_index SET path = ? WHERE path = ?');
           const now = Date.now();
           for (const pair of pairs) {
             const oldP = String(pair?.oldPath || '');
             const newP = String(pair?.newPath || '');
             if (!oldP || !newP || oldP === newP) continue;
-            if (existsNew.get(newP)) continue;
             const row = sel.get(oldP);
             if (!row) continue;
+            const conflict = existsNew.get(newP);
+            if (conflict && conflict.id !== row.id) continue;
             try {
               const obj = JSON.parse(row.payload_json);
               const nName = path.basename(newP);
@@ -1368,6 +1388,8 @@ function createLibraryDb(getUserDataDir) {
               obj.dir = nDir;
               obj.missing = false;
               upd.run(newP, nName, nDir, JSON.stringify(obj), now, row.id);
+              try { updSpec.run(newP, oldP); } catch { /* ignore */ }
+              try { updArt.run(newP, oldP); } catch { /* ignore */ }
               affected++;
             } catch { /* ignore */ }
           }
@@ -1421,7 +1443,7 @@ function createLibraryDb(getUserDataDir) {
       if (kv) writeKv(d, kv);
       d.exec('COMMIT');
     } catch (err) {
-      d.exec('ROLLBACK');
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
     if ((insertOnly ? (inserted > 0 || rebound > 0) : upserts.length > 0) || deletes.length) invalidateQueryCache();
@@ -1448,7 +1470,7 @@ function createLibraryDb(getUserDataDir) {
       writeKv(d, kv);
       d.exec('COMMIT');
     } catch (err) {
-      d.exec('ROLLBACK');
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
     invalidateQueryCache();
@@ -1474,16 +1496,56 @@ function createLibraryDb(getUserDataDir) {
   function stats() {
     const d = open();
     const itemCount = d.prepare('SELECT COUNT(*) AS c FROM items').get().c;
-    let dbBytes = 0, walBytes = 0;
+    let dbBytes = 0, walBytes = 0, freelistBytes = 0, autoVacuum = 0;
     try { dbBytes = fs.statSync(dbFile).size; } catch { /* ignore */ }
     try { walBytes = fs.statSync(dbFile + '-wal').size; } catch { /* ignore */ }
-    return { engine: 'sqlite-wal-fts5', dbPath: dbFile, dbBytes, walBytes, itemCount, ftsReady: true };
+    try {
+      const fl = Number(d.prepare('PRAGMA freelist_count').get().freelist_count) || 0;
+      const ps = Number(d.prepare('PRAGMA page_size').get().page_size) || 4096;
+      freelistBytes = fl * ps;
+      autoVacuum = Number(d.prepare('PRAGMA auto_vacuum').get().auto_vacuum) || 0;
+    } catch { /* ignore */ }
+    return { engine: 'sqlite-wal-fts5', dbPath: dbFile, dbBytes, walBytes, freelistBytes, autoVacuum, itemCount, ftsReady: true };
   }
 
   function vacuum() {
     const d = open();
-    d.exec('PRAGMA wal_checkpoint(TRUNCATE); VACUUM;');
+    d.exec('PRAGMA auto_vacuum = INCREMENTAL; PRAGMA wal_checkpoint(TRUNCATE); VACUUM;');
     return stats();
+  }
+
+  function reclaimFreelist(maxPages = 4000) {
+    try {
+      const d = open();
+      const av = Number(d.prepare('PRAGMA auto_vacuum').get().auto_vacuum) || 0;
+      if (av === 2) {
+        const n = Math.max(200, Math.min(50000, Number(maxPages) || 4000));
+        d.exec(`PRAGMA incremental_vacuum(${n});`);
+      }
+      return stats();
+    } catch {
+      return null;
+    }
+  }
+
+  function checkpointTruncate() {
+    try {
+      const d = open();
+      d.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function backupTo(destPath) {
+    const d = open();
+    const target = String(destPath || '');
+    if (!target) throw new Error('missing backup destination');
+    try { if (fs.existsSync(target)) fs.unlinkSync(target); } catch { /* ignore */ }
+    const esc = target.replace(/'/g, "''");
+    d.exec(`VACUUM INTO '${esc}';`);
+    return { ok: true, path: target, bytes: fs.statSync(target).size };
   }
 
   /** 2.9.0 流式导出 JSON 备份：百万条零内存峰值，永不触发 V8 512MB 字符串上限 */
@@ -1500,12 +1562,12 @@ function createLibraryDb(getUserDataDir) {
     };
     try {
       write('{"version":3,"items":[');
-      const stmt = d.prepare('SELECT payload_json FROM items ORDER BY id ASC');
+      const stmt = d.prepare('SELECT missing, payload_json FROM items ORDER BY id ASC');
       let buf = [];
       let bufBytes = 0;
       let first = true;
       for (const r of stmt.iterate()) {
-        const piece = (first ? '' : ',') + r.payload_json;
+        const piece = (first ? '' : ',') + overlayMissingJson(r.payload_json, r.missing);
         first = false;
         buf.push(piece);
         bufBytes += piece.length;
@@ -1570,7 +1632,7 @@ function createLibraryDb(getUserDataDir) {
         n++;
       }
       d.exec('COMMIT');
-    } catch (e) { d.exec('ROLLBACK'); throw e; }
+    } catch (e) { try { d.exec('ROLLBACK'); } catch { /* ignore */ } throw e; }
     return n;
   }
 
@@ -1748,16 +1810,10 @@ function createLibraryDb(getUserDataDir) {
   function relinkSpectralPaths(pairs) {
     if (!Array.isArray(pairs) || !pairs.length) return 0;
     const d = open();
-    const sel = d.prepare('SELECT algo_ver, mtime, duration, vec, centroid, rolloff, flatness, transient, updated_at FROM spectral_features WHERE path = ?');
-    const ins = d.prepare(`
-      INSERT INTO spectral_features (path, algo_ver, mtime, duration, vec, centroid, rolloff, flatness, transient, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(path) DO UPDATE SET
-        algo_ver=excluded.algo_ver, mtime=excluded.mtime, duration=excluded.duration,
-        vec=excluded.vec, centroid=excluded.centroid, rolloff=excluded.rolloff,
-        flatness=excluded.flatness, transient=excluded.transient, updated_at=excluded.updated_at
-    `);
-    const del = d.prepare('DELETE FROM spectral_features WHERE path = ?');
+    const hasNew = d.prepare('SELECT 1 FROM spectral_features WHERE path = ? LIMIT 1');
+    const delOld = d.prepare('DELETE FROM spectral_features WHERE path = ?');
+    const updPath = d.prepare('UPDATE spectral_features SET path = ?, updated_at = ? WHERE path = ?');
+    const now = Date.now();
     let moved = 0;
     d.exec('BEGIN');
     try {
@@ -1765,15 +1821,16 @@ function createLibraryDb(getUserDataDir) {
         const oldP = pair && pair.oldPath ? String(pair.oldPath) : '';
         const newP = pair && pair.newPath ? String(pair.newPath) : '';
         if (!oldP || !newP || oldP === newP) continue;
-        const row = sel.get(oldP);
-        if (!row) continue;
-        ins.run(newP, row.algo_ver, row.mtime, row.duration, row.vec, row.centroid, row.rolloff, row.flatness, row.transient, Date.now());
-        del.run(oldP);
-        moved++;
+        if (hasNew.get(newP)) {
+          delOld.run(oldP);
+          continue;
+        }
+        const info = updPath.run(newP, now, oldP);
+        if (info && info.changes > 0) moved++;
       }
       d.exec('COMMIT');
     } catch (e) {
-      d.exec('ROLLBACK');
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
       throw e;
     }
     return moved;
@@ -2209,7 +2266,7 @@ function createLibraryDb(getUserDataDir) {
       driveUid,
       revision,
       lineage,
-      appVersion: String(opts.appVersion || '3.6.2'),
+      appVersion: String(opts.appVersion || '3.6.3'),
       createdAt,
       deviceName: String(opts.deviceName || ''),
       sourcePrefix: normPrefix,
@@ -2325,7 +2382,7 @@ function createLibraryDb(getUserDataDir) {
     const existingByLoPath = new Map();
     const prevDriveByLoRel = new Map();
     const canRelinkPrev = !!(loPrevMount && loPrevMount !== loMount);
-    const stAllExist = d.prepare('SELECT id, path, category_id, updated_at, audio_sig, payload_json FROM items');
+    const stAllExist = d.prepare('SELECT id, path, category_id, updated_at, audio_sig, missing, payload_json FROM items');
     for (const row of stAllExist.iterate()) {
       const p = String(row.path || '');
       if (!p) continue;
@@ -2387,10 +2444,12 @@ function createLibraryDb(getUserDataDir) {
             spectralRelinks.push({ oldPath: ex.path, newPath: fullPath });
             exObj.path = fullPath;
             exObj.name = raw.name || exObj.name || path.basename(fullPath);
+            exObj.dir = path.dirname(fullPath);
             changed = true;
           } else {
             // 保持原记录精确大小写路径，避免 SQLite UNIQUE 约束产生两条同文件记录
             exObj.path = ex.path;
+            if (!exObj.dir) exObj.dir = path.dirname(ex.path);
           }
 
           const exCatId = (ex.category_id && String(ex.category_id)) || exObj.categoryId || null;
@@ -2434,7 +2493,7 @@ function createLibraryDb(getUserDataDir) {
           if (raw.xyUsed && !exObj.xyUsed) { exObj.xyUsed = true; changed = true; }
           if (raw.audioSig && (!exObj.audioSig || !ex.audio_sig || incomingWins)) { exObj.audioSig = raw.audioSig; changed = true; }
           if (raw.fpHash && (!exObj.fpHash || incomingWins)) { exObj.fpHash = raw.fpHash; changed = true; }
-          if (exObj.missing) { exObj.missing = false; changed = true; }
+          if (exObj.missing || ex.missing) { exObj.missing = false; changed = true; }
 
           if (changed) {
             exObj.updatedAt = Math.max(exUpdatedAt, rawUpdatedAt);
@@ -2567,6 +2626,7 @@ function createLibraryDb(getUserDataDir) {
     }
     if (spectralRelinks.length) {
       try { relinkSpectralPaths(spectralRelinks); } catch { /* ignore */ }
+      try { rewriteKvPathsByPairs(spectralRelinks); } catch { /* ignore */ }
     }
     invalidateQueryCache();
     const total = d.prepare('SELECT COUNT(*) AS c FROM items').get().c;
@@ -2651,9 +2711,355 @@ function createLibraryDb(getUserDataDir) {
     } catch { return false; }
   }
 
+  // =========================================================================
+  // 3.6.3 大库极速分片删除、前缀秒重定位（换盘符 1~3 秒恢复 14 万条）与 AI 历史跨盘自愈
+  // =========================================================================
+
+  function batchDeleteStep(type, op = {}, limit = 2500) {
+    const d = open();
+    const lim = Math.max(200, Math.min(20000, Number(limit) || 2500));
+    let affected = 0;
+    d.exec('BEGIN');
+    try {
+      if (type === 'purgeMissing') {
+        const r = d.prepare('DELETE FROM items WHERE id IN (SELECT id FROM items WHERE missing != 0 LIMIT ?)').run(lim);
+        affected = Number(r.changes) || 0;
+      } else if (type === 'clearAllUserCategories') {
+        const keepIds = Array.isArray(op.keepCatIds) ? op.keepCatIds.filter(Boolean) : [];
+        let r;
+        if (keepIds.length) {
+          const qs = keepIds.map(() => '?').join(',');
+          r = d.prepare(`DELETE FROM items WHERE id IN (SELECT id FROM items WHERE category_id != '' AND category_id NOT IN (${qs}) LIMIT ?)`).run(...keepIds, lim);
+        } else {
+          r = d.prepare("DELETE FROM items WHERE id IN (SELECT id FROM items WHERE category_id != '' LIMIT ?)").run(lim);
+        }
+        affected = Number(r.changes) || 0;
+      } else if (type === 'deleteCategoryItems' || type === 'deleteByCategories') {
+        const rawIds = Array.isArray(op.catIds) ? op.catIds : (Array.isArray(op.categoryIds) ? op.categoryIds : []);
+        const ids = rawIds.filter(Boolean).slice(0, 900);
+        if (ids.length) {
+          const qs = ids.map(() => '?').join(',');
+          const r = d.prepare(`DELETE FROM items WHERE id IN (SELECT id FROM items WHERE category_id IN (${qs}) LIMIT ?)`).run(...ids, lim);
+          affected = Number(r.changes) || 0;
+        }
+      }
+      d.exec('COMMIT');
+    } catch (e) {
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw e;
+    }
+    if (affected > 0) invalidateQueryCache();
+    return affected;
+  }
+
+  function prefixRangeBounds(prefix) {
+    const p = String(prefix || '');
+    if (!p) return null;
+    const sep = p.endsWith('\\') ? '\\' : (p.endsWith('/') ? '/' : '');
+    const norm = sep ? p : (p + (p.includes('\\') || /^[A-Za-z]:/.test(p) ? '\\' : '/'));
+    const tailChar = norm.charCodeAt(norm.length - 1);
+    const bound = norm.slice(0, -1) + String.fromCharCode(tailChar + 1);
+    return { norm, bound };
+  }
+
+  function getMissingSamplePaths(limit = 48) {
+    const d = open();
+    const lim = Math.max(8, Math.min(200, Number(limit) || 48));
+    const half = Math.ceil(lim / 2);
+    const seen = new Set();
+    const out = [];
+    const pushRows = (rows) => {
+      for (const r of rows) {
+        const p = r && r.path ? String(r.path) : '';
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          out.push({ id: Number(r.id) || 0, path: p, name: String(r.name || ''), size: Number(r.size) || 0 });
+        }
+      }
+    };
+    pushRows(d.prepare('SELECT id, path, name, size FROM items WHERE missing != 0 ORDER BY id ASC LIMIT ?').all(half));
+    pushRows(d.prepare('SELECT id, path, name, size FROM items WHERE missing != 0 ORDER BY id DESC LIMIT ?').all(half));
+    return out.slice(0, lim);
+  }
+
+  function getMissingLightPage(afterId = 0, limit = 10000) {
+    const d = open();
+    const lim = Math.max(100, Math.min(50000, Number(limit) || 10000));
+    const after = Math.max(0, Number(afterId) || 0);
+    const rows = d.prepare('SELECT id, path, name, size FROM items WHERE missing != 0 AND id > ? ORDER BY id ASC LIMIT ?').all(after, lim);
+    const lastId = rows.length ? Number(rows[rows.length - 1].id) || after : after;
+    return {
+      rows: rows.map((r) => ({ id: Number(r.id) || 0, path: String(r.path || ''), name: String(r.name || ''), size: Number(r.size) || 0 })),
+      lastId,
+      hasMore: rows.length >= lim
+    };
+  }
+
+  function countMissingByPrefix(oldPrefix) {
+    const b = prefixRangeBounds(oldPrefix);
+    if (!b) return 0;
+    const d = open();
+    return Number(d.prepare('SELECT COUNT(*) AS c FROM items WHERE path COLLATE NOCASE >= ? AND path COLLATE NOCASE < ? AND missing != 0').get(b.norm, b.bound).c) || 0;
+  }
+
+  function relinkPrefixStep(oldPrefix, newPrefix, limit = 2000, afterId = 0) {
+    const ob = prefixRangeBounds(oldPrefix);
+    const nb = prefixRangeBounds(newPrefix);
+    if (!ob || !nb || ob.norm.toLowerCase() === nb.norm.toLowerCase()) {
+      return { affected: 0, skipped: 0, scanned: 0, lastId: afterId, hasMore: false };
+    }
+    const d = open();
+    const lim = Math.max(100, Math.min(10000, Number(limit) || 2000));
+    const after = Math.max(0, Number(afterId) || 0);
+    const rows = d.prepare(`
+      SELECT id, path, payload_json
+      FROM items
+      WHERE path COLLATE NOCASE >= ? AND path COLLATE NOCASE < ? AND missing != 0 AND id > ?
+      ORDER BY id ASC
+      LIMIT ?
+    `).all(ob.norm, ob.bound, after, lim);
+    if (!rows.length) {
+      return { affected: 0, skipped: 0, scanned: 0, lastId: after, hasMore: false };
+    }
+    const targetSep = nb.norm.endsWith('\\') ? '\\' : '/';
+    const existsNew = d.prepare('SELECT id FROM items WHERE path COLLATE NOCASE = ? LIMIT 1');
+    const upd = d.prepare('UPDATE items SET path = ?, name = ?, dir = ?, missing = 0, payload_json = ?, updated_at = ? WHERE id = ?');
+    const hasSpecNew = d.prepare('SELECT 1 FROM spectral_features WHERE path = ? LIMIT 1');
+    const updSpec = d.prepare('UPDATE spectral_features SET path = ?, updated_at = ? WHERE path = ?');
+    const delSpec = d.prepare('DELETE FROM spectral_features WHERE path = ?');
+    const hasArtNew = d.prepare('SELECT 1 FROM art_index WHERE path = ? LIMIT 1');
+    const updArt = d.prepare('UPDATE art_index SET path = ?, updated_at = ? WHERE path = ?');
+    const delArt = d.prepare('DELETE FROM art_index WHERE path = ?');
+    const now = Date.now();
+    let affected = 0;
+    let skipped = 0;
+    const lastId = Number(rows[rows.length - 1].id) || after;
+
+    d.exec('BEGIN');
+    try {
+      for (const row of rows) {
+        const oldP = String(row.path || '');
+        const tail = oldP.slice(ob.norm.length).replace(/[\\/]+/g, targetSep);
+        const newP = nb.norm + tail;
+        if (!newP || newP === oldP) { skipped++; continue; }
+        const conflict = existsNew.get(newP);
+        if (conflict && conflict.id !== row.id) { skipped++; continue; }
+        try {
+          const obj = JSON.parse(row.payload_json);
+          const nName = path.basename(newP);
+          const nDir = path.dirname(newP);
+          obj.path = newP;
+          obj.name = nName;
+          obj.dir = nDir;
+          obj.missing = false;
+          upd.run(newP, nName, nDir, JSON.stringify(obj), now, row.id);
+          try {
+            if (hasSpecNew.get(newP)) delSpec.run(oldP);
+            else updSpec.run(newP, now, oldP);
+          } catch { /* ignore */ }
+          try {
+            if (hasArtNew.get(newP)) delArt.run(oldP);
+            else updArt.run(newP, now, oldP);
+          } catch { /* ignore */ }
+          affected++;
+        } catch {
+          skipped++;
+        }
+      }
+      d.exec('COMMIT');
+    } catch (e) {
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw e;
+    }
+    if (affected > 0) invalidateQueryCache();
+    return { affected, skipped, scanned: rows.length, lastId, hasMore: rows.length >= lim };
+  }
+
+  function rewritePathInKvLists(d, mapper) {
+    let changedKeys = 0;
+    const kv = readAllKv(d);
+    const updates = {};
+    for (const key of ['aiHistory', 'aiSaved']) {
+      const list = Array.isArray(kv[key]) ? kv[key] : null;
+      if (!list || !list.length) continue;
+      let dirty = false;
+      for (const entry of list) {
+        if (!entry || !Array.isArray(entry.results)) continue;
+        for (const r of entry.results) {
+          if (!r || !r.path) continue;
+          const mapped = mapper(String(r.path));
+          if (mapped && mapped !== r.path) {
+            r.path = mapped;
+            dirty = true;
+          }
+        }
+      }
+      if (dirty) { updates[key] = list; changedKeys++; }
+    }
+    if (Array.isArray(kv.basket) && kv.basket.length) {
+      let dirty = false;
+      for (const b of kv.basket) {
+        if (!b || !b.path) continue;
+        const mapped = mapper(String(b.path));
+        if (mapped && mapped !== b.path) {
+          b.path = mapped;
+          dirty = true;
+        }
+      }
+      if (dirty) { updates.basket = kv.basket; changedKeys++; }
+    }
+    if (changedKeys > 0) {
+      d.exec('BEGIN');
+      try {
+        writeKv(d, updates);
+        d.exec('COMMIT');
+      } catch (e) {
+        try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+      }
+    }
+    return { changedKeys, updates };
+  }
+
+  function rewriteKvPathsByPrefix(oldPrefix, newPrefix) {
+    const ob = prefixRangeBounds(oldPrefix);
+    const nb = prefixRangeBounds(newPrefix);
+    if (!ob || !nb || ob.norm.toLowerCase() === nb.norm.toLowerCase()) return { changedKeys: 0, updates: {} };
+    const oldLo = ob.norm.toLowerCase();
+    const targetSep = nb.norm.endsWith('\\') ? '\\' : '/';
+    const d = open();
+    return rewritePathInKvLists(d, (p) => {
+      const pNorm = p.replace(/[\\/]+/g, ob.norm.endsWith('\\') ? '\\' : '/');
+      if (pNorm.toLowerCase().startsWith(oldLo)) {
+        return nb.norm + pNorm.slice(ob.norm.length).replace(/[\\/]+/g, targetSep);
+      }
+      return p;
+    });
+  }
+
+  function rewriteKvPathsByPairs(pairs) {
+    if (!Array.isArray(pairs) || !pairs.length) return { changedKeys: 0, updates: {} };
+    const mapLo = new Map();
+    for (const pair of pairs) {
+      if (pair && pair.oldPath && pair.newPath && pair.oldPath !== pair.newPath) {
+        mapLo.set(String(pair.oldPath).replace(/\//g, '\\').toLowerCase(), String(pair.newPath));
+      }
+    }
+    if (!mapLo.size) return { changedKeys: 0, updates: {} };
+    const d = open();
+    return rewritePathInKvLists(d, (p) => mapLo.get(String(p).replace(/\//g, '\\').toLowerCase()) || p);
+  }
+
+  /**
+   * 3.6.3 AI 检索历史 / 收集篮跨盘符 & 清空重导自愈解析器：
+   * 精确路径(不区分大小写) -> 去盘符同相对路径(探测全部在线盘符) -> audioSig -> 同名+同大小 -> 同父目录+同名 -> 唯一同名
+   */
+  function resolvePathsSmart(entries = []) {
+    const list = Array.isArray(entries) ? entries.slice(0, 400) : [];
+    if (!list.length) return [];
+    const d = open();
+    const driveRoots = listDriveRootsForSync().map((x) => x.root).filter(Boolean);
+    const stExact = d.prepare('SELECT missing, payload_json, path FROM items WHERE path COLLATE NOCASE = ? LIMIT 1');
+    const stSig = d.prepare("SELECT missing, payload_json, path FROM items WHERE audio_sig = ? AND audio_sig != '' AND missing = 0 LIMIT 1");
+    const stByName = d.prepare('SELECT missing, payload_json, path, size, dir FROM items WHERE name COLLATE NOCASE = ? ORDER BY missing ASC LIMIT 12');
+
+    const stripDrive = (p) => {
+      const s = String(p || '');
+      const mWin = /^[A-Za-z]:[\\/](.+)$/.exec(s);
+      if (mWin) return mWin[1];
+      const mVol = /^\/Volumes\/[^/]+\/(.+)$/.exec(s);
+      if (mVol) return mVol[1];
+      const mUnc = /^\\\\[^\\]+\\[^\\]+\\(.+)$/.exec(s);
+      if (mUnc) return mUnc[1];
+      return '';
+    };
+
+    const out = [];
+    for (const raw of list) {
+      const e = typeof raw === 'string' ? { path: raw } : (raw || {});
+      const oldPath = String(e.path || '');
+      if (!oldPath) continue;
+      let hit = stExact.get(oldPath);
+      let via = 'exact';
+
+      if (!hit) {
+        const rel = String(e.relPath || stripDrive(oldPath) || '').replace(/^[\\/]+/, '');
+        if (rel) {
+          for (const drv of driveRoots) {
+            const sep = drv.endsWith('\\') ? '\\' : '/';
+            const cand = drv + rel.replace(/[\\/]+/g, sep);
+            const r = stExact.get(cand);
+            if (r) { hit = r; via = 'drive-rel'; break; }
+          }
+        }
+      }
+
+      if (!hit && e.audioSig) {
+        const r = stSig.get(String(e.audioSig));
+        if (r) { hit = r; via = 'audio-sig'; }
+      }
+
+      if (!hit) {
+        const nm = String(e.name || path.basename(oldPath.replace(/\\/g, '/')) || '').trim();
+        if (nm) {
+          const cands = stByName.all(nm);
+          if (cands.length) {
+            const wantSize = Number(e.size) || 0;
+            const oldSegs = oldPath.replace(/\\/g, '/').split('/').filter(Boolean);
+            const oldParent = oldSegs.length >= 2 ? oldSegs[oldSegs.length - 2].toLowerCase() : '';
+            const parentOf = (dirStr) => {
+              const segs = String(dirStr || '').replace(/\\/g, '/').split('/').filter(Boolean);
+              return segs.length ? segs[segs.length - 1].toLowerCase() : '';
+            };
+            let pick = null;
+            if (oldParent && wantSize > 0) {
+              pick = cands.find((c) => parentOf(c.dir) === oldParent && Number(c.size) === wantSize);
+            }
+            if (!pick && oldParent) {
+              pick = cands.find((c) => parentOf(c.dir) === oldParent);
+            }
+            if (!pick && wantSize > 0) {
+              pick = cands.find((c) => Number(c.size) === wantSize);
+            }
+            if (!pick && cands.length === 1) {
+              pick = cands[0];
+            }
+            if (!pick) {
+              // 多个同名候选时，优先匹配后缀重合度最高的一条
+              const oldLo = oldPath.replace(/\\/g, '/').toLowerCase();
+              let bestScore = -1;
+              for (const c of cands) {
+                const cLo = String(c.path || '').replace(/\\/g, '/').toLowerCase();
+                let k = 0;
+                while (k < oldLo.length && k < cLo.length && oldLo[oldLo.length - 1 - k] === cLo[cLo.length - 1 - k]) k++;
+                if (k > bestScore) { bestScore = k; pick = c; }
+              }
+            }
+            if (pick) { hit = pick; via = 'name'; }
+          }
+        }
+      }
+
+      if (hit) {
+        out.push({
+          oldPath,
+          newPath: String(hit.path || oldPath),
+          via,
+          itemJson: overlayMissingJson(hit.payload_json, hit.missing)
+        });
+      }
+    }
+    return out;
+  }
+
   function close() {
     if (db) {
-      try { db.exec('PRAGMA wal_checkpoint(PASSIVE);'); db.close(); } catch { /* ignore */ }
+      try {
+        db.exec('PRAGMA optimize;');
+        let walBytes = 0;
+        try { walBytes = fs.statSync(dbFile + '-wal').size; } catch { /* ignore */ }
+        db.exec(walBytes > 16 * 1024 * 1024 ? 'PRAGMA wal_checkpoint(TRUNCATE);' : 'PRAGMA wal_checkpoint(PASSIVE);');
+        db.close();
+      } catch { /* ignore */ }
       db = null;
     }
   }
@@ -2661,9 +3067,10 @@ function createLibraryDb(getUserDataDir) {
   return {
     open, migrateFromLegacyJsonIfNeeded, loadRawJson, loadMeta, loadChunk,
     getByPaths, getItemDetail, getSidebarStats, queryPage,
-    aiCandidates, sampleCatalog, sampleItems, getUnindexedSpectralPaths, getMissingItems, getMissingItemsPage, getMissingPathsPage, batchOp, invalidateQueryCache,
+    aiCandidates, sampleCatalog, sampleItems, getUnindexedSpectralPaths, getMissingItems, getMissingItemsPage, getMissingPathsPage, getMissingSamplePaths, getMissingLightPage,
+    batchOp, batchDeleteStep, countMissingByPrefix, relinkPrefixStep, rewriteKvPathsByPrefix, rewriteKvPathsByPairs, resolvePathsSmart, invalidateQueryCache,
     saveDelta, saveFullFromJson,
-    ftsSearch, stats, vacuum, exportJsonBackup, close,
+    ftsSearch, stats, vacuum, reclaimFreelist, checkpointTruncate, backupTo, exportJsonBackup, close,
     saveSpectralBatch, getSpectral, getSpectralPathSet, spectralStats,
     searchSpectralSimilar, searchSpectralBlend, matchSpectralProfile, relinkSpectralPaths,
     getUnanalyzedPaths, updateAudioSigs, findByAudioSigs, hasAnyAudioSig, findDuplicateAudioSigGroups,

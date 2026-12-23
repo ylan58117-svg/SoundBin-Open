@@ -480,5 +480,10 @@ export const EN_STUDIO_B = {
   '⚠ 系统音量混合器中当前设备已静音或音量为 0%': '⚠ Output device is muted or at 0% in Windows Volume Mixer',
   '系统声音设置中当前输出设备已静音或音量为 0%': 'Current audio output device is muted or at 0% in Windows Sound settings',
   '建议在虚拟声卡/DAW 中改用 MME/WASAPI 共享模式，或在下方切换其他输出设备。': 'Switch your virtual soundcard/DAW to MME/WASAPI Shared mode, or pick another output below.',
-  '当前音频峰值已接近 0 dBFS，波形适应与实际幅度一致': 'Audio already peaks near 0 dBFS — Auto and True waveform scales are identical'
+  '当前音频峰值已接近 0 dBFS，波形适应与实际幅度一致': 'Audio already peaks near 0 dBFS — Auto and True waveform scales are identical',
+  '一键切换新盘符': 'Switch Drive Letter',
+  '一键切换至新盘符': 'Switch to New Drive',
+  '检测到原素材盘已变更盘符，点击右侧按钮可 1 秒恢复': 'Audio drive letter changed — click to restore instantly',
+  '所选音频输出设备已断开，已临时切回系统默认输出（重连后自动恢复）': 'Selected audio output disconnected — temporarily using system default (will auto-restore on reconnect)',
+  '正在重定位中，请稍候…': 'Relinking in progress, please wait…'
 };

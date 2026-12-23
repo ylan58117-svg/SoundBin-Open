@@ -694,8 +694,15 @@ async function aiffToWav(pcm, destPath) {
 
   const fh = await fsp.open(pcm.path, 'r');
   const out = fs.createWriteStream(destPath);
+  let outErr = null;
+  out.on('error', (e) => { outErr = e; });
   const write = (chunk) => new Promise((res, rej) => {
-    if (out.write(chunk)) res(); else out.once('drain', res);
+    if (outErr) return rej(outErr);
+    if (out.write(chunk)) return res();
+    const onErr = (e) => { out.removeListener('drain', onDrain); rej(e); };
+    const onDrain = () => { out.removeListener('error', onErr); res(); };
+    out.once('error', onErr);
+    out.once('drain', onDrain);
   });
   try {
     await write(header);
@@ -1727,8 +1734,15 @@ async function writeWavRegion(pcm, startSec, endSec, destPath) {
   await fsp.mkdir(path.dirname(destPath), { recursive: true });
   const fh = await fsp.open(pcm.path, 'r');
   const out = fs.createWriteStream(destPath);
+  let outErr = null;
+  out.on('error', (e) => { outErr = e; });
   const put = (chunk) => new Promise((res, rej) => {
-    if (out.write(chunk)) res(); else out.once('drain', res);
+    if (outErr) return rej(outErr);
+    if (out.write(chunk)) return res();
+    const onErr = (e) => { out.removeListener('drain', onDrain); rej(e); };
+    const onDrain = () => { out.removeListener('error', onErr); res(); };
+    out.once('error', onErr);
+    out.once('drain', onDrain);
   });
 
   const chunkFrames = Math.max(1, Math.floor((1 << 20) / inBlock));
@@ -2434,9 +2448,13 @@ async function writeWavInfo(filePath, fields) {
     try {
       let inserted = false;
       for (const c of chunks) {
-        if (c.id === 'LIST' || c.id === 'id3 ' || c.id === 'ID3 ') {
-          // 老的 INFO 丢掉，换新的
-          continue;
+        if (c.id === 'LIST' && c.size >= 4) {
+          // 仅替换 LIST-INFO，保留 LIST-adtl（Cue/Marker 标签）等其他 LIST 子块
+          const listTag = Buffer.alloc(4);
+          const gotTag = await src.read(listTag, 0, 4, c.dataPos);
+          if (gotTag.bytesRead === 4 && listTag.toString('latin1') === 'INFO') {
+            continue;
+          }
         }
         const head = Buffer.alloc(8);
         head.write(c.id, 0, 'latin1');
@@ -2470,6 +2488,9 @@ async function writeWavInfo(filePath, fields) {
       }
     } finally {
       await src.close().catch(() => {});
+    }
+    if (written - 8 > 0xFFFFFFFF) {
+      throw new Error('wav-exceeds-4gb-riff-limit');
     }
     const fix = Buffer.alloc(4);
     fix.writeUInt32LE(written - 8, 0);

@@ -222,15 +222,25 @@ function spawnCliProcess(binPath, args) {
   });
 }
 
+const activeCliProcs = new Set();
+
 function killProcTree(proc) {
   if (!proc || !proc.pid) return;
+  activeCliProcs.delete(proc);
   try {
     if (process.platform === 'win32') {
-      spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      const tk = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      tk.on('error', () => {});
     } else {
       proc.kill('SIGTERM');
     }
   } catch { /* ignore */ }
+}
+
+function killAllActive() {
+  for (const proc of [...activeCliProcs]) {
+    killProcTree(proc);
+  }
 }
 
 /** 通过无头 CLI（Claude Code / Codex / Gemini）执行一次对话 */
@@ -286,7 +296,10 @@ async function chatCli(cliId, messages, { model = '', effort = '', timeoutMs = 6
     };
 
     const proc = spawnCliProcess(binPath, args);
+    activeCliProcs.add(proc);
+    proc.stdin?.on('error', () => {});
     let stdoutBuf = '';
+    const MAX_STDOUT_CHARS = 2 * 1024 * 1024;
     let stderrBuf = '';
     let lineBuf = '';
     let extractedText = '';
@@ -335,7 +348,7 @@ async function chatCli(cliId, messages, { model = '', effort = '', timeoutMs = 6
 
     proc.stdout.on('data', (chunk) => {
       const s = chunk.toString('utf8');
-      stdoutBuf += s;
+      if (stdoutBuf.length < MAX_STDOUT_CHARS) stdoutBuf += s.slice(0, MAX_STDOUT_CHARS - stdoutBuf.length);
       if (cliId === 'claude' || cliId === 'codex') {
         lineBuf += s;
         let nl;
@@ -351,10 +364,12 @@ async function chatCli(cliId, messages, { model = '', effort = '', timeoutMs = 6
     });
 
     proc.on('error', (err) => {
+      activeCliProcs.delete(proc);
       finish({ ok: false, error: `启动 ${def.name} 失败：${err.message || err}`, ms: Date.now() - started });
     });
 
     proc.on('close', (code) => {
+      activeCliProcs.delete(proc);
       if (lineBuf.trim() && (cliId === 'claude' || cliId === 'codex')) parseJsonLine(lineBuf);
 
       let outText = extractedText || finalResultText;
@@ -416,5 +431,6 @@ module.exports = {
   cliIdFromUrl,
   detectCliBinary,
   scanLocalAgents,
-  chatCli
+  chatCli,
+  killAllActive
 };

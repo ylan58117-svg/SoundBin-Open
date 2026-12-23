@@ -60,8 +60,14 @@ function getDismissedCatalogMap() {
 function dismissCatalogKey(key) {
   try {
     const m = getDismissedCatalogMap();
-    m[key] = Date.now();
-    localStorage.setItem(CATALOG_DISMISS_KEY, JSON.stringify(m));
+    const now = Date.now();
+    const cutoff = now - 30 * 86400 * 1000;
+    m[key] = now;
+    const entries = Object.entries(m)
+      .filter(([, ts]) => Number(ts) > cutoff)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, 80);
+    localStorage.setItem(CATALOG_DISMISS_KEY, JSON.stringify(Object.fromEntries(entries)));
   } catch { /* ignore */ }
 }
 
@@ -278,10 +284,12 @@ export function createV36Tools({
 
   async function onImportFinished(summary) {
     const dupes = pendingImportDupes.slice();
+    const importOptsSnap = pendingImportOpts ? { ...pendingImportOpts } : null;
     const createdCatIds = pendingCreatedCatIds;
     const drivesToSave = [...pendingAutoSaveDrives];
     const bulkBypassed = importBulkDedupeSkipped;
     pendingImportDupes = [];
+    pendingImportOpts = null;
     pendingCreatedCatIds = null;
     pendingAutoSaveDrives = new Set();
     importSessionCandidates = 0;
@@ -289,7 +297,7 @@ export function createV36Tools({
     importEmptyLibBypassed = false;
 
     if (dupes.length > 0) {
-      openImportDedupeModal(dupes, createdCatIds, drivesToSave);
+      openImportDedupeModal(dupes, createdCatIds, drivesToSave, importOptsSnap);
     } else {
       if (bulkBypassed && getDedupeMode() !== 'allow' && summary && summary.added > 0) {
         toast(isEn()
@@ -305,7 +313,7 @@ export function createV36Tools({
     }
   }
 
-  function openImportDedupeModal(dupes, createdCatIds, drivesToSave) {
+  function openImportDedupeModal(dupes, createdCatIds, drivesToSave, importOptsSnap = null) {
     const ui = ensureModal('v36DedupeModal', '发现内容相同的重复音频', 'v36-modal-wide');
 
     // 按导入目录分组，哪怕几千条重复也只显示为清晰目录组，支持按组全选/反选
@@ -454,11 +462,14 @@ export function createV36Tools({
           : `应用选择（跳过 ${st.skipN} · 导入 ${st.impN}）`)}</button>
       `;
 
+      let finished = false;
       const finish = async (toImportItems) => {
+        if (finished) return;
+        finished = true;
         ui.close();
         const skippedN = dupes.length - toImportItems.length;
         if (toImportItems.length > 0 && importRawFiles) {
-          await importRawFiles(toImportItems.map((x) => x.file), pendingImportOpts || toImportItems[0].opts || {});
+          await importRawFiles(toImportItems.map((x) => x.file), importOptsSnap || toImportItems[0].opts || {});
         }
         if (createdCatIds && pruneEmptyCategories) {
           await pruneEmptyCategories(createdCatIds);
@@ -468,6 +479,17 @@ export function createV36Tools({
           : `重复处理完成：跳过 ${skippedN} 条，导入 ${toImportItems.length} 条`);
         if (getCatalogAutoSave() && drivesToSave.length) {
           scheduleAutoSaveDrives(drivesToSave);
+        }
+      };
+
+      // 点击右上角 × 或遮罩关闭时，视作「跳过重复」仍执行空分类清理与自动保存
+      const origClose = ui.modal._close;
+      ui.modal._close = () => {
+        origClose();
+        if (!finished) {
+          finished = true;
+          if (createdCatIds && pruneEmptyCategories) void pruneEmptyCategories(createdCatIds);
+          if (getCatalogAutoSave() && drivesToSave.length) scheduleAutoSaveDrives(drivesToSave);
         }
       };
 

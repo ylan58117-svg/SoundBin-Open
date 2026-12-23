@@ -128,8 +128,17 @@ async function ensureServer(baseUrl) {
       });
     }
     let stderrTail = '';
+    // 必须消费 stdout，防止超过 64KB 管道缓冲导致 codebuddy --serve 永久阻塞
+    proc.stdout?.on('data', () => {});
     proc.stderr?.on('data', (d) => {
       stderrTail = (stderrTail + d.toString()).slice(-1200);
+    });
+    proc.on('error', (err) => {
+      stderrTail = (stderrTail + '\n' + String(err?.message || err)).slice(-1200);
+      if (managedProc === proc) {
+        managedProc = null;
+        managedPort = 0;
+      }
     });
     proc.on('exit', () => {
       if (managedProc === proc) {
@@ -148,6 +157,7 @@ async function ensureServer(baseUrl) {
       if (h) return { ok: true, origin: target.origin, port: target.port, managed: true };
       await sleep(250);
     }
+    stopServer();
     return { ok: false, error: 'CodeBuddy 本地服务启动超时，请确认已在本机终端完成 codebuddy 登录。' };
   }
 
@@ -166,7 +176,8 @@ function stopServer() {
   if (!proc || !proc.pid) return;
   try {
     if (process.platform === 'win32') {
-      spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      const tk = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      tk.on('error', () => {});
     } else {
       proc.kill('SIGTERM');
     }
@@ -249,6 +260,7 @@ async function acpRpc(origin, connId, method, params, { onDelta = null, timeoutM
 async function openConnection(origin) {
   const r = await fetch(origin + '/api/v1/acp/connect', {
     method: 'POST',
+    signal: AbortSignal.timeout(10000),
     headers: { ...REQ_HEADERS, 'Content-Type': 'application/json' },
     body: '{}'
   });
@@ -258,7 +270,7 @@ async function openConnection(origin) {
   if (!connId) throw new Error('ACP connect 未返回 connectionId');
   await acpRpc(origin, connId, 'initialize', {
     protocolVersion: 1,
-    clientInfo: { name: 'SoundBin', version: '3.6.2' },
+    clientInfo: { name: 'SoundBin', version: '3.6.3' },
     clientCapabilities: {}
   }, { timeoutMs: 12000 });
   return connId;
@@ -269,6 +281,7 @@ async function closeConnection(origin, connId) {
   try {
     await fetch(origin + '/api/v1/acp', {
       method: 'DELETE',
+      signal: AbortSignal.timeout(5000),
       headers: { ...REQ_HEADERS, 'acp-connection-id': connId }
     });
   } catch { /* ignore */ }

@@ -396,8 +396,12 @@ function buildSpawnEnv(binPath, force = false) {
     }
   }
   if (isWin) {
+    // 清理原有大小写不同的 Path/PATH 键，避免 Windows 子进程环境出现双 PATH 键冲突
+    for (const k of Object.keys(env)) {
+      if (k.toLowerCase() === 'path') delete env[k];
+    }
     const freshPath = readFreshWindowsPath(force);
-    env.PATH = [...prefix, freshPath].filter(Boolean).join(sep);
+    env.Path = [...prefix, freshPath].filter(Boolean).join(sep);
   } else {
     const macExtras = ['/opt/homebrew/bin', '/usr/local/bin'];
     env.PATH = [...prefix, process.env.PATH || '', ...macExtras].filter(Boolean).join(sep);

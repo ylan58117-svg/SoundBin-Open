@@ -263,12 +263,10 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
           savePref();
           await applyToAll(selectedId);
         } else if (checkHotplug || applySaved) {
-          selectedId = '';
-          selectedLabel = '';
-          savePref();
+          // 3.6.3 USB 声卡瞬时掉线或未就绪时，仅运行时临时回退默认输出，不覆盖本地已保存偏好，插回后自动恢复
           await applyToAll('');
           if (checkHotplug && typeof toast === 'function') {
-            toast(tr('所选音频输出设备已断开，已自动切回系统默认输出'));
+            toast(tr('所选音频输出设备已断开，已临时切回系统默认输出（重连后自动恢复）'));
           }
         }
       }

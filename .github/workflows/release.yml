@@ -130,12 +130,24 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+      - name: Generate SHA-256 manifest
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          OUT="release-assets/SoundBin-${VER}-SHA256.txt"
+          : > "$OUT"
+          find release-assets -type f \( -name '*.zip' -o -name '*.dmg' \) | sort | while IFS= read -r f; do
+            hash="$(sha256sum "$f" | awk '{print toupper($1)}')"
+            base="$(basename "$f")"
+            printf '%s  %s\n' "$hash" "$base" >> "$OUT"
+          done
+          cat "$OUT"
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             release-assets/*.zip
             release-assets/*.dmg
+            release-assets/*SHA256.txt
             release-assets/**/*.zip
             release-assets/**/*.dmg
           generate_release_notes: true

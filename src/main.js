@@ -635,6 +635,19 @@ function pumpPeakQueue() {
     w.busy = true;
     w.priority = pickHigh ? 'high' : 'low';
     w.job = job.resolve;
+    if (w.jobTimer) clearTimeout(w.jobTimer);
+    w.jobTimer = setTimeout(() => {
+      if (!w.busy) return;
+      const idx = peakWorkers.indexOf(w);
+      if (idx >= 0) peakWorkers.splice(idx, 1);
+      const j = w.job;
+      w.job = null;
+      w.busy = false;
+      w.jobTimer = null;
+      try { w.terminate(); } catch { /* ignore */ }
+      if (j) j({ ok: false, error: 'peaks-worker-timeout' });
+      pumpPeakQueue();
+    }, 25000);
     w.postMessage({ id: ++peakSeq, pcm: job.pcm, mode: job.mode });
   }
 }
@@ -644,7 +657,9 @@ function spawnPeakWorker() {
   w.busy = false;
   w.priority = 'high';
   w.job = null;
+  w.jobTimer = null;
   const settle = (msg) => {
+    if (w.jobTimer) { clearTimeout(w.jobTimer); w.jobTimer = null; }
     const job = w.job;
     w.job = null;
     w.busy = false;
@@ -658,10 +673,10 @@ function spawnPeakWorker() {
     settle({ ok: false, error: String((err && err.message) || err) });
   });
   w.on('exit', (code) => {
-    if (code === 0) return;
     const idx = peakWorkers.indexOf(w);
     if (idx >= 0) peakWorkers.splice(idx, 1);
-    settle({ ok: false, error: `peaks worker exit ${code}` });
+    if (w.job) settle({ ok: false, error: `peaks worker exit ${code}` });
+    else pumpPeakQueue();
   });
   w.unref();
   peakWorkers.push(w);
@@ -919,7 +934,7 @@ async function analyze(filePath, opts = {}) {
     }
   };
   return (wantPeaks || isPriority)
-    ? run()
+    ? withTimeout(run(), wantPeaks ? 25000 : 12000, { ok: false, reason: 'timeout', path: filePath })
     : withProbeLimit(() => withTimeout(run(), 12000, { ok: false, reason: 'timeout', path: filePath }));
 }
 
@@ -934,7 +949,7 @@ const IMAGE_EXT_SET = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif']
  * 顺带把每层的图片名字带回去，让渲染层知道这层有没有封面可挑。
  */
 async function scanTreeDir(dir, depth) {
-  if (depth > 8) return null;
+  if (depth > 20) return null;
   let entries;
   try {
     entries = await fsp.readdir(dir, { withFileTypes: true });
@@ -1125,38 +1140,37 @@ async function saveLibrary(data) {
   }
 }
 
-// 每次写清单留一行记录（只留最近 200 行）。再出「清单变空」这种事时能看出
-// 是谁写的、当时读到几条，不用再靠猜。
-function saveLog(line) {
+const logWriteQueues = new Map();
+function appendTrimmedLogAsync(fileName, line) {
   try {
-    const file = path.join(path.dirname(libraryPath()), 'save.log');
+    const file = path.join(path.dirname(libraryPath()), fileName);
     const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    let old = '';
-    try { old = fs.readFileSync(file, 'utf8'); } catch { old = ''; }
-    const lines = old.split('\n').filter(Boolean);
-    lines.push(`${stamp} ${line}`);
-    while (lines.length > 200) lines.shift();
-    fs.writeFileSync(file, lines.join('\n') + '\n');
-  } catch {
-    /* 日志写不了就算了，不影响保存 */
-  }
+    const entry = `${stamp} ${line}\n`;
+    const prev = logWriteQueues.get(fileName) || Promise.resolve();
+    const next = prev.then(async () => {
+      try {
+        await fsp.appendFile(file, entry, 'utf8');
+        const st = await fsp.stat(file).catch(() => null);
+        if (st && st.size > 24576) {
+          const raw = await fsp.readFile(file, 'utf8').catch(() => '');
+          const lines = raw.split('\n').filter(Boolean);
+          while (lines.length > 200) lines.shift();
+          await fsp.writeFile(file, lines.join('\n') + '\n', 'utf8');
+        }
+      } catch { /* ignore */ }
+    });
+    logWriteQueues.set(fileName, next);
+  } catch { /* ignore */ }
 }
 
-// 界面层面的异常（卡住、渲染进程崩了、黑屏自救触发）记到 data\ui.log，
-// 和 save.log 一样的截断策略，方便事后对时间线。
+// 每次写清单留一行记录（只留最近 200 行，异步追加绝不阻塞主线程）。
+function saveLog(line) {
+  appendTrimmedLogAsync('save.log', line);
+}
+
+// 界面层面的异常（卡住、渲染进程崩了、黑屏自救触发）记到 data\ui.log，异步追加防卡顿。
 function uiLog(line) {
-  try {
-    const file = path.join(path.dirname(libraryPath()), 'ui.log');
-    const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    let old = '';
-    try { old = fs.readFileSync(file, 'utf8'); } catch { old = ''; }
-    const lines = old.split('\n').filter(Boolean);
-    lines.push(`${stamp} ${line}`);
-    while (lines.length > 200) lines.shift();
-    fs.writeFileSync(file, lines.join('\n') + '\n');
-  } catch {
-    /* 日志写不了就算了 */
-  }
+  appendTrimmedLogAsync('ui.log', line);
 }
 
 // 主进程层面的兜底日志：拖拽闪退时 Application 日志里什么都没有，
@@ -1288,8 +1302,16 @@ function shutdownBackgroundResources() {
   try { dockStopPolling(); } catch { /* ignore */ }
   try { if (uiWatchdogTimer) { clearInterval(uiWatchdogTimer); uiWatchdogTimer = null; } } catch { /* ignore */ }
   try { spectralIndexJob.canceled = true; } catch { /* ignore */ }
+  try {
+    if (typeof activeFolderWatchers !== 'undefined' && activeFolderWatchers) {
+      for (const k of [...activeFolderWatchers.keys()]) {
+        try { closeFolderWatcher(k); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
   try { terminatePeakWorkers(); } catch { /* ignore */ }
   try { codebuddy.stopServer(); } catch { /* ignore */ }
+  try { if (localAgents && typeof localAgents.killAllActive === 'function') localAgents.killAllActive(); } catch { /* ignore */ }
   try { globalShortcut.unregisterAll(); } catch { /* ignore */ }
   try { flushArtDbRecords(); } catch { /* ignore */ }
   try { libDb.close(); } catch { /* ignore */ }
@@ -1449,6 +1471,7 @@ app.on('will-quit', () => {
 });
 
 app.on('window-all-closed', () => {
+  if (process.platform === 'darwin') return;
   shutdownBackgroundResources();
   app.quit();
   // 兜底：若底层仍有未释放异步句柄，600ms 后强制退出确保不残留僵尸进程
@@ -1592,12 +1615,80 @@ ipcMain.handle('library:missing-paths-page', (_e, afterId, limit) => {
   }
 });
 
-// 3.6.2 毫秒级无卡顿整盘通断巡检：O(盘符数) 跳跃索引探测 + 分片让步写入，十万级大库首启彻底零「未响应」
+async function listMountedDriveRoots() {
+  if (process.platform === 'win32') {
+    const cands = 'CDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((l) => `${l}:\\`);
+    const alive = await Promise.all(cands.map(async (r) => {
+      const st = await withTimeout(fsp.stat(r), 1200, null).catch(() => null);
+      return st ? r : null;
+    }));
+    return alive.filter(Boolean);
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const ents = await fsp.readdir('/Volumes', { withFileTypes: true });
+      return ents.filter((e) => e.isDirectory() || e.isSymbolicLink()).map((e) => `/Volumes/${e.name}/`);
+    } catch { return []; }
+  }
+  return [];
+}
+
+async function migrateLineageByPrefix(oldPrefix, newPrefix) {
+  try {
+    const raw = await fsp.readFile(lineageStore(), 'utf8').catch(() => '');
+    if (!raw) return 0;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object') return 0;
+    const oldNorm = String(oldPrefix || '').replace(/[\\/]+/g, oldPrefix.includes('\\') ? '\\' : '/');
+    const oldLo = oldNorm.toLowerCase();
+    const targetSep = String(newPrefix || '').endsWith('\\') ? '\\' : '/';
+    const remap = (p) => {
+      if (typeof p !== 'string' || !p) return p;
+      const pNorm = p.replace(/[\\/]+/g, oldNorm.endsWith('\\') ? '\\' : '/');
+      if (pNorm.toLowerCase().startsWith(oldLo)) {
+        return newPrefix + pNorm.slice(oldNorm.length).replace(/[\\/]+/g, targetSep);
+      }
+      return p;
+    };
+    const next = {};
+    let changed = false;
+    let moved = 0;
+    for (const [k, v] of Object.entries(obj)) {
+      const nk = remap(k);
+      const nv = v && typeof v === 'object' ? { ...v } : v;
+      if (nv && nv.parent) {
+        const np = remap(nv.parent);
+        if (np !== nv.parent) { nv.parent = np; changed = true; }
+      }
+      if (nk !== k) { changed = true; moved++; }
+      next[nk] = nv;
+    }
+    if (changed) {
+      const tmp = lineageStore() + '.tmp';
+      await fsp.writeFile(tmp, JSON.stringify(next), 'utf8');
+      await fsp.rename(tmp, lineageStore());
+    }
+    return moved;
+  } catch { return 0; }
+}
+
+const pendingRelinkPlans = new Map();
+const canceledRelinkJobs = new Set();
+
+function emitRelinkProgress(payload) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('relink:progress', payload);
+    }
+  } catch { /* ignore */ }
+}
+
+// 3.6.3 毫秒级无卡顿整盘通断巡检：区分机械盘休眠超时与真正拔盘，并自动探测同盘换盘符（如 E:\ -> F:\）
 ipcMain.handle('library:sync-drives', async () => {
   try {
     const drives = libDb.listDriveRootsForSync();
     if (!drives.length) {
-      return { ok: true, offlineDrives: [], onlineDrives: [], offlineRoots: [], restoreRoots: [], markedMissing: 0, markedFound: 0, totalMissing: 0 };
+      return { ok: true, offlineDrives: [], onlineDrives: [], offlineRoots: [], restoreRoots: [], driveSwaps: [], spinningDrives: [], markedMissing: 0, markedFound: 0, totalMissing: 0 };
     }
     const offlineDrives = [];
     const onlineDrives = [];
@@ -1605,12 +1696,19 @@ ipcMain.handle('library:sync-drives', async () => {
     const restoreRoots = [];
     const offlineTodo = [];
     const restoreTodo = [];
+    const spinningDrives = [];
+    const TIMEOUT_MARK = '__TIMEOUT__';
 
     await Promise.all(drives.map(async (drv) => {
       const root = drv.root;
-      const rootStat = await withTimeout(fsp.stat(root), 800, null).catch(() => null);
+      const rootStat = await withTimeout(fsp.stat(root), 4500, TIMEOUT_MARK).catch(() => null);
+      if (rootStat === TIMEOUT_MARK) {
+        // 5TB 机械硬盘休眠起转超时：绝不误判为离线导致 10 万条标缺失
+        spinningDrives.push(root);
+        return;
+      }
       if (!rootStat) {
-        offlineDrives.push({ root, reason: 'unmounted' });
+        offlineDrives.push({ root, reason: 'unmounted', samplePaths: drv.samplePaths || [] });
         offlineRoots.push(root);
         if (drv.hasOnline) offlineTodo.push(drv);
         return;
@@ -1618,12 +1716,18 @@ ipcMain.handle('library:sync-drives', async () => {
       // 盘符在线：分散抽样最多 12 个该盘文件路径（首/尾/在线），任意命中 1 条即确认该盘已就绪
       const samples = Array.isArray(drv.samplePaths) ? drv.samplePaths.slice(0, 12) : [];
       let sampleHits = 0;
+      let sampleTimeouts = 0;
       for (const sp of samples) {
-        const st = await withTimeout(fsp.stat(sp), 500, null).catch(() => null);
+        const st = await withTimeout(fsp.stat(sp), 2000, TIMEOUT_MARK).catch(() => null);
+        if (st === TIMEOUT_MARK) { sampleTimeouts++; continue; }
         if (st && st.isFile()) { sampleHits++; break; }
       }
       if (samples.length > 0 && sampleHits === 0) {
-        offlineDrives.push({ root, reason: 'files-missing' });
+        if (sampleTimeouts > 0) {
+          spinningDrives.push(root);
+          return;
+        }
+        offlineDrives.push({ root, reason: 'files-missing', samplePaths: samples });
         offlineRoots.push(root);
         if (drv.hasOnline) offlineTodo.push(drv);
       } else {
@@ -1634,6 +1738,36 @@ ipcMain.handle('library:sync-drives', async () => {
         }
       }
     }));
+
+    // 若存在离线盘，顺手用抽样路径极速探测本机其他在线盘符，自动识别「换盘符」（如 E:\ -> F:\）
+    const driveSwaps = [];
+    if (offlineDrives.length) {
+      const mounted = await listMountedDriveRoots();
+      const onlineRootSet = new Set(onlineDrives.map((d) => String(d.root).toUpperCase()));
+      for (const off of offlineDrives) {
+        const offRoot = String(off.root || '');
+        const samples = (off.samplePaths || []).slice(0, 8);
+        if (!offRoot || !samples.length) continue;
+        const offLo = offRoot.toLowerCase();
+        const candRoots = mounted.filter((m) => m.toLowerCase() !== offLo && !onlineRootSet.has(m.toUpperCase()));
+        let best = null;
+        await Promise.all(candRoots.map(async (candRoot) => {
+          const sep = candRoot.endsWith('\\') ? '\\' : '/';
+          let hits = 0;
+          for (const sp of samples) {
+            if (!sp.toLowerCase().startsWith(offLo)) continue;
+            const swapped = candRoot + sp.slice(offRoot.length).replace(/[\\/]+/g, sep);
+            const st = await withTimeout(fsp.stat(swapped), 900, null).catch(() => null);
+            if (st && st.isFile()) hits++;
+          }
+          const minNeed = samples.length >= 2 ? 2 : 1;
+          if (hits >= minNeed && (!best || hits > best.hits)) {
+            best = { from: offRoot, to: candRoot, hits, checked: samples.length };
+          }
+        }));
+        if (best) driveSwaps.push(best);
+      }
+    }
 
     const CHUNK = 5000;
     let markedMissing = 0;
@@ -1659,21 +1793,446 @@ ipcMain.handle('library:sync-drives', async () => {
 
     return {
       ok: true,
-      offlineDrives,
+      offlineDrives: offlineDrives.map(({ root, reason }) => ({ root, reason })),
       onlineDrives,
       offlineRoots,
       restoreRoots,
+      driveSwaps,
+      spinningDrives,
       markedMissing,
       markedFound,
       totalMissing
     };
   } catch (err) {
-    return { ok: false, offlineDrives: [], onlineDrives: [], offlineRoots: [], restoreRoots: [], markedMissing: 0, markedFound: 0, totalMissing: 0, error: String(err?.message || err) };
+    return { ok: false, offlineDrives: [], onlineDrives: [], offlineRoots: [], restoreRoots: [], driveSwaps: [], spinningDrives: [], markedMissing: 0, markedFound: 0, totalMissing: 0, error: String(err?.message || err) };
   }
 });
-ipcMain.handle('library:batch-op', (_e, op) => {
+
+// 3.6.3 极速分片换盘符/前缀重定位：14 万条仅需 1~3 秒，零渲染进程内存爆炸、同步迁移频谱/封面/AI 历史/收集篮
+ipcMain.handle('library:relink-prefix', async (_e, payload) => {
   try {
+    const fromPrefix = String(payload?.fromPrefix || '').trim();
+    const toPrefix = String(payload?.toPrefix || '').trim();
+    if (!fromPrefix || !toPrefix || fromPrefix.toLowerCase() === toPrefix.toLowerCase()) {
+      return { ok: false, error: 'bad-prefix' };
+    }
+    const total = libDb.countMissingByPrefix(fromPrefix);
+    let affected = 0;
+    let skipped = 0;
+    let scanned = 0;
+    let afterId = 0;
+    const CHUNK = 2000;
+    emitRelinkProgress({ phase: 'applying', done: 0, total, pct: 0 });
+    while (true) {
+      const step = libDb.relinkPrefixStep(fromPrefix, toPrefix, CHUNK, afterId);
+      affected += step.affected;
+      skipped += step.skipped;
+      scanned += step.scanned;
+      afterId = step.lastId;
+      emitRelinkProgress({
+        phase: 'applying',
+        done: scanned,
+        affected,
+        total: Math.max(total, scanned),
+        pct: total > 0 ? Math.min(99, Math.round((scanned / total) * 100)) : 99
+      });
+      if (!step.hasMore || step.scanned === 0) break;
+      await new Promise((r) => setImmediate(r));
+    }
+    const kvRes = libDb.rewriteKvPathsByPrefix(fromPrefix, toPrefix);
+    await migrateLineageByPrefix(fromPrefix, toPrefix);
+    const remainingMissing = libDb.countMissing();
+    emitRelinkProgress({ phase: 'done', done: affected, affected, total: Math.max(total, affected), pct: 100 });
+    return { ok: true, affected, skipped, remainingMissing, kvUpdates: kvRes.updates || {} };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+// 3.6.3 主进程智能重定位规划器：优先前缀秒探测（不盲扫 5TB 盘），未覆盖再走深度 20 并发流式扫盘
+ipcMain.handle('library:relink-from-roots', async (_e, payload) => {
+  const roots = (Array.isArray(payload?.roots) ? payload.roots : []).filter((r) => typeof r === 'string' && r);
+  const scopePaths = Array.isArray(payload?.scopePaths) && payload.scopePaths.length ? payload.scopePaths : null;
+  if (!roots.length) return { ok: false, error: 'no-roots' };
+  const jobId = 'rl_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+  try {
+    const totalMissing = scopePaths ? scopePaths.length : libDb.countMissing();
+    if (!totalMissing) return { ok: true, jobId, matched: 0, totalMissing: 0, previewLines: [] };
+
+    // 阶段一：毫秒级前缀映射探测（针对换盘符 E:\ -> F:\ 或整目录迁移，零全盘扫描）
+    const samples = scopePaths
+      ? scopePaths.slice(0, 48).map((p) => ({ path: String(p), name: path.basename(String(p)), size: 0 }))
+      : libDb.getMissingSamplePaths(48);
+
+    const voteMap = new Map();
+    const normSep = (p) => String(p || '').replace(/[\\/]+/g, process.platform === 'win32' ? '\\' : '/');
+    const ensureTrail = (p) => {
+      const s = normSep(p);
+      const sep = s.includes('\\') ? '\\' : '/';
+      return s.endsWith(sep) ? s : (s + sep);
+    };
+    const rootList = roots.map((r) => ({ raw: r, trail: ensureTrail(r) }));
+
+    emitRelinkProgress({ jobId, phase: 'probing', done: 0, total: samples.length, pct: 5 });
+    for (const s of samples) {
+      if (canceledRelinkJobs.has(jobId)) {
+        canceledRelinkJobs.delete(jobId);
+        return { ok: false, canceled: true };
+      }
+      const pNorm = normSep(s.path);
+      const sep = pNorm.includes('\\') ? '\\' : '/';
+      const parts = pNorm.split(sep).filter(Boolean);
+      const isUnixAbs = pNorm.startsWith('/');
+      let matchedSample = false;
+      for (const rt of rootList) {
+        if (matchedSample) break;
+        const maxCut = Math.min(parts.length - 1, 10);
+        for (let k = 1; k <= maxCut; k++) {
+          const oldPref = (isUnixAbs ? '/' : '') + parts.slice(0, k).join(sep) + sep;
+          const tail = parts.slice(k).join(sep);
+          const cand = rt.trail + tail.replace(/[\\/]+/g, rt.trail.endsWith('\\') ? '\\' : '/');
+          const st = await withTimeout(fsp.stat(cand), 1200, null).catch(() => null);
+          if (st && st.isFile()) {
+            const key = `${oldPref.toLowerCase()}=>${rt.trail.toLowerCase()}`;
+            const rec = voteMap.get(key) || { fromPrefix: oldPref, toPrefix: rt.trail, hits: 0, examples: [] };
+            rec.hits++;
+            if (rec.examples.length < 6) rec.examples.push({ name: s.name || path.basename(pNorm), to: cand });
+            voteMap.set(key, rec);
+            matchedSample = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // 整理无冲突前缀映射（按命中数降序）
+    const mappings = [];
+    const seenFrom = new Set();
+    for (const rec of [...voteMap.values()].sort((a, b) => b.hits - a.hits)) {
+      const fl = rec.fromPrefix.toLowerCase();
+      if (seenFrom.has(fl)) continue;
+      if (rec.fromPrefix.toLowerCase() === rec.toPrefix.toLowerCase()) continue;
+      const cnt = scopePaths
+        ? scopePaths.filter((p) => normSep(p).toLowerCase().startsWith(fl)).length
+        : libDb.countMissingByPrefix(rec.fromPrefix);
+      if (cnt > 0) {
+        seenFrom.add(fl);
+        mappings.push({ ...rec, count: cnt });
+      }
+    }
+
+    const prefixTotal = mappings.reduce((a, b) => a + b.count, 0);
+    if (!scopePaths && mappings.length && prefixTotal >= Math.max(1, Math.floor(totalMissing * 0.6))) {
+      const previewLines = [];
+      for (const m of mappings) {
+        for (const ex of m.examples) {
+          if (previewLines.length < 12) previewLines.push(`${ex.name}\n  → ${ex.to}`);
+        }
+      }
+      if (prefixTotal > previewLines.length) previewLines.push(`…… 还有 ${(prefixTotal - previewLines.length).toLocaleString()} 条`);
+      pendingRelinkPlans.set(jobId, { mode: 'prefix', mappings, createdAt: Date.now() });
+      emitRelinkProgress({ jobId, phase: 'planned', done: prefixTotal, total: totalMissing, pct: 100 });
+      return {
+        ok: true,
+        jobId,
+        mode: 'prefix',
+        matched: prefixTotal,
+        totalMissing,
+        byPrefixCount: prefixTotal,
+        nameOnlyCount: 0,
+        topOldPrefix: mappings[0].fromPrefix,
+        mappings: mappings.map((m) => ({ fromPrefix: m.fromPrefix, toPrefix: m.toPrefix, count: m.count })),
+        previewLines
+      };
+    }
+
+    // 阶段二：拆散/改名文件兜底——主进程流式并发扫盘（支持 20 层目录、实时进度、可取消，绝不把大树跨 IPC 传给前端）
+    const byRel = new Map();
+    const byName = new Map();
+    const normLow = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const rootLows = roots.map(normLow).sort((a, b) => b.length - a.length);
+    const dirQueue = roots.map((r) => ({ dir: r, depth: 0 }));
+    let scannedFiles = 0;
+    let scannedDirs = 0;
+    let lastEmit = 0;
+
+    const CONC = isLowSpec() ? 2 : 3;
+    let active = 0;
+    await new Promise((resolve) => {
+      const pump = () => {
+        if (canceledRelinkJobs.has(jobId)) {
+          if (active === 0) resolve();
+          return;
+        }
+        while (active < CONC && dirQueue.length > 0) {
+          const item = dirQueue.shift();
+          active++;
+          (async () => {
+            try {
+              if (item.depth > 20) return;
+              const ents = await withTimeout(fsp.readdir(item.dir, { withFileTypes: true }), 4000, null).catch(() => null);
+              if (!ents) return;
+              scannedDirs++;
+              for (const ent of ents) {
+                if (canceledRelinkJobs.has(jobId)) return;
+                const nm = ent.name;
+                if (!nm || nm.startsWith('.')) continue;
+                const full = path.join(item.dir, nm);
+                if (ent.isDirectory()) {
+                  if (!SKIP_DIRS.has(nm.toLowerCase())) dirQueue.push({ dir: full, depth: item.depth + 1 });
+                } else if (ent.isFile()) {
+                  const ext = path.extname(nm).toLowerCase();
+                  if (!AUDIO_EXT_SET.has(ext)) continue;
+                  const low = normLow(full);
+                  const segs = low.split('/');
+                  const parentName = segs.length >= 2 ? segs[segs.length - 2] : '';
+                  const rec = { path: full, name: nm, size: 0, parentName, normLow: low };
+                  for (const rl of rootLows) {
+                    if (low.startsWith(rl + '/')) {
+                      const rel = low.slice(rl.length + 1);
+                      if (rel && !byRel.has(rel)) byRel.set(rel, rec);
+                      break;
+                    }
+                  }
+                  const nmLo = nm.toLowerCase();
+                  let arr = byName.get(nmLo);
+                  if (!arr) { arr = []; byName.set(nmLo, arr); }
+                  if (arr.length < 32) arr.push(rec);
+                  scannedFiles++;
+                }
+              }
+              const now = Date.now();
+              if (now - lastEmit >= 200) {
+                lastEmit = now;
+                emitRelinkProgress({ jobId, phase: 'scanning', scannedFiles, scannedDirs });
+              }
+            } finally {
+              active--;
+              if (dirQueue.length === 0 && active === 0) resolve();
+              else pump();
+            }
+          })();
+        }
+        if (dirQueue.length === 0 && active === 0) resolve();
+      };
+      pump();
+    });
+
+    if (canceledRelinkJobs.has(jobId)) {
+      canceledRelinkJobs.delete(jobId);
+      return { ok: false, canceled: true };
+    }
+    if (!scannedFiles) {
+      return { ok: true, jobId, mode: 'scan', matched: 0, totalMissing, scannedFiles: 0, previewLines: [] };
+    }
+
+    // 流式匹配缺失项（每次从 SQLite 取 10,000 条轻量行，不读 payload_json，带 usedTo 唯一性保护）
+    const pairs = [];
+    const usedTo = new Set();
+    let byPrefixCount = 0;
+    let nameOnlyCount = 0;
+
+    const matchBatch = (rows) => {
+      for (const it of rows) {
+        const oldLow = normLow(it.path);
+        const parts = oldLow.split('/');
+        let picked = null;
+        let via = 'prefix';
+        for (let k = 1; k < parts.length; k++) {
+          const suf = parts.slice(k).join('/');
+          const hit = byRel.get(suf);
+          if (hit && !usedTo.has(hit.normLow)) {
+            picked = hit;
+            via = 'prefix';
+            break;
+          }
+        }
+        if (!picked) {
+          const nmLo = String(it.name || parts[parts.length - 1] || '').toLowerCase();
+          const cands = byName.get(nmLo);
+          if (cands && cands.length) {
+            const oldParent = parts.length >= 2 ? parts[parts.length - 2] : '';
+            picked = cands.find((c) => !usedTo.has(c.normLow) && oldParent && c.parentName === oldParent)
+              || cands.find((c) => !usedTo.has(c.normLow));
+            via = 'fallback';
+          }
+        }
+        if (!picked) continue;
+        if (picked.normLow === oldLow) continue;
+        usedTo.add(picked.normLow);
+        pairs.push({ oldPath: it.path, newPath: picked.path, name: it.name || picked.name, via });
+        if (via === 'prefix') byPrefixCount++;
+        else nameOnlyCount++;
+      }
+    };
+
+    if (scopePaths) {
+      matchBatch(scopePaths.map((p) => ({ path: String(p), name: path.basename(String(p)), size: 0 })));
+    } else {
+      let afterId = 0;
+      while (true) {
+        const page = libDb.getMissingLightPage(afterId, 10000);
+        if (!page.rows.length) break;
+        matchBatch(page.rows);
+        if (!page.hasMore || page.lastId <= afterId) break;
+        afterId = page.lastId;
+        await new Promise((r) => setImmediate(r));
+      }
+    }
+
+    const previewLines = pairs.slice(0, 12).map((p) => `${p.name}\n  → ${p.newPath}`);
+    if (pairs.length > 12) previewLines.push(`…… 还有 ${(pairs.length - 12).toLocaleString()} 条`);
+    if (pairs.length) {
+      pendingRelinkPlans.set(jobId, { mode: 'scan', pairs, createdAt: Date.now() });
+      // 只保留最近 3 个待确认计划防内存占用
+      if (pendingRelinkPlans.size > 3) {
+        const oldestKey = pendingRelinkPlans.keys().next().value;
+        if (oldestKey && oldestKey !== jobId) pendingRelinkPlans.delete(oldestKey);
+      }
+    }
+    emitRelinkProgress({ jobId, phase: 'planned', done: pairs.length, total: totalMissing, pct: 100 });
+    return {
+      ok: true,
+      jobId,
+      mode: 'scan',
+      matched: pairs.length,
+      totalMissing,
+      scannedFiles,
+      byPrefixCount,
+      nameOnlyCount,
+      previewLines
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('library:relink-apply', async (_e, payload) => {
+  const jobId = String(payload?.jobId || '');
+  const plan = pendingRelinkPlans.get(jobId);
+  if (!plan) return { ok: false, error: 'relink-plan-expired' };
+  pendingRelinkPlans.delete(jobId);
+  try {
+    let affected = 0;
+    let skipped = 0;
+    let kvUpdates = {};
+    if (plan.mode === 'prefix') {
+      const total = plan.mappings.reduce((a, b) => a + (b.count || 0), 0);
+      let done = 0;
+      for (const m of plan.mappings) {
+        let afterId = 0;
+        while (true) {
+          const step = libDb.relinkPrefixStep(m.fromPrefix, m.toPrefix, 2000, afterId);
+          affected += step.affected;
+          skipped += step.skipped;
+          done += step.scanned;
+          afterId = step.lastId;
+          emitRelinkProgress({ jobId, phase: 'applying', done, affected, total: Math.max(total, done), pct: total > 0 ? Math.min(99, Math.round((done / total) * 100)) : 99 });
+          if (!step.hasMore || step.scanned === 0) break;
+          await new Promise((r) => setImmediate(r));
+        }
+        const kvRes = libDb.rewriteKvPathsByPrefix(m.fromPrefix, m.toPrefix);
+        if (kvRes && kvRes.updates) Object.assign(kvUpdates, kvRes.updates);
+        await migrateLineageByPrefix(m.fromPrefix, m.toPrefix);
+      }
+    } else {
+      const pairs = plan.pairs || [];
+      const CHUNK = 2000;
+      for (let off = 0; off < pairs.length; off += CHUNK) {
+        const slice = pairs.slice(off, off + CHUNK);
+        const r = libDb.batchOp({ type: 'relinkPaths', pairs: slice });
+        affected += Number(r?.affected) || 0;
+        emitRelinkProgress({ jobId, phase: 'applying', done: Math.min(pairs.length, off + slice.length), affected, total: pairs.length, pct: Math.min(99, Math.round(((off + slice.length) / Math.max(1, pairs.length)) * 100)) });
+        await new Promise((r2) => setImmediate(r2));
+      }
+      const kvRes = libDb.rewriteKvPathsByPairs(pairs);
+      if (kvRes && kvRes.updates) Object.assign(kvUpdates, kvRes.updates);
+      // 迁移血缘记录
+      try {
+        const raw = await fsp.readFile(lineageStore(), 'utf8').catch(() => '');
+        if (raw) {
+          const obj = JSON.parse(raw);
+          const map = new Map(pairs.map((p) => [p.oldPath, p.newPath]));
+          const next = {};
+          let changed = false;
+          for (const [k, v] of Object.entries(obj || {})) {
+            const nk = map.get(k) || k;
+            const nv = v && typeof v === 'object' ? { ...v } : v;
+            if (nv && nv.parent && map.has(nv.parent)) { nv.parent = map.get(nv.parent); changed = true; }
+            if (nk !== k) changed = true;
+            next[nk] = nv;
+          }
+          if (changed) {
+            const tmp = lineageStore() + '.tmp';
+            await fsp.writeFile(tmp, JSON.stringify(next), 'utf8');
+            await fsp.rename(tmp, lineageStore());
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    const remainingMissing = libDb.countMissing();
+    const st = libDb.stats();
+    libraryLoadedCount = st.itemCount;
+    emitRelinkProgress({ jobId, phase: 'done', done: affected, affected, total: affected, pct: 100 });
+    return { ok: true, affected, skipped, remainingMissing, itemCount: st.itemCount, kvUpdates };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('library:relink-cancel', (_e, payload) => {
+  const jobId = String(payload?.jobId || '');
+  if (jobId) {
+    canceledRelinkJobs.add(jobId);
+    pendingRelinkPlans.delete(jobId);
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('library:resolve-paths', (_e, entries) => {
+  try {
+    const resolved = libDb.resolvePathsSmart(entries || []);
+    return { ok: true, resolved };
+  } catch (err) {
+    return { ok: false, resolved: [], error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('library:batch-op', async (_e, op) => {
+  try {
+    const type = String(op?.type || '');
+    // 3.6.3 大库删除与大批量重定位改为分片让步事务，彻底消除十万条清空/删除时的主进程 AppHangTransient 无响应
+    if (type === 'purgeMissing' || type === 'clearAllUserCategories' || type === 'deleteCategoryItems' || type === 'deleteByCategories') {
+      let affected = 0;
+      const CHUNK = 2500;
+      while (true) {
+        const ch = libDb.batchDeleteStep(type, op || {}, CHUNK);
+        affected += ch;
+        if (ch < CHUNK) break;
+        await new Promise((r) => setImmediate(r));
+      }
+      if (affected > 0) libDb.reclaimFreelist(4000);
+      const st = libDb.stats();
+      libraryLoadedCount = st.itemCount;
+      return { ok: true, affected, remaining: st.itemCount, itemCount: st.itemCount };
+    }
+    if (type === 'relinkPaths' && Array.isArray(op?.pairs) && op.pairs.length > 2000) {
+      let affected = 0;
+      const CHUNK = 2000;
+      for (let off = 0; off < op.pairs.length; off += CHUNK) {
+        const r = libDb.batchOp({ type: 'relinkPaths', pairs: op.pairs.slice(off, off + CHUNK) });
+        affected += Number(r?.affected) || 0;
+        await new Promise((r2) => setImmediate(r2));
+      }
+      try { libDb.rewriteKvPathsByPairs(op.pairs); } catch { /* ignore */ }
+      const st = libDb.stats();
+      libraryLoadedCount = st.itemCount;
+      return { ok: true, affected, remaining: st.itemCount, itemCount: st.itemCount };
+    }
     const res = libDb.batchOp(op || {});
+    if (type === 'relinkPaths' && Array.isArray(op?.pairs) && op.pairs.length) {
+      try { libDb.rewriteKvPathsByPairs(op.pairs); } catch { /* ignore */ }
+    }
     const st = libDb.stats();
     libraryLoadedCount = st.itemCount;
     return { ...res, itemCount: st.itemCount };
@@ -1918,6 +2477,7 @@ ipcMain.handle('audio:open-sound-settings', async () => {
 
 ipcMain.handle('db:stats', () => { try { return { ok: true, ...libDb.stats() }; } catch (e) { return { ok: false, error: String(e) }; } });
 ipcMain.handle('db:vacuum', () => { try { return { ok: true, ...libDb.vacuum() }; } catch (e) { return { ok: false, error: String(e) }; } });
+ipcMain.handle('db:reclaim-space', () => { try { return { ok: true, ...(libDb.reclaimFreelist(8000) || libDb.stats()) }; } catch (e) { return { ok: false, error: String(e) }; } });
 ipcMain.handle('db:relink-paths', async (_e, pairs) => {
   try {
     const clean = Array.isArray(pairs)
@@ -2041,14 +2601,16 @@ ipcMain.handle('dedupe:check-files', async (_e, payload) => {
 
 ipcMain.handle('dedupe:backfill-sigs', async (_e, opts) => {
   try {
-    const limit = Math.max(1, Math.min(400, Number(opts?.limit) || 80));
+    if (isUserDiskBusy()) return { ok: true, updated: 0, checked: 0, deferred: true };
+    const limit = Math.max(1, Math.min(200, Number(opts?.limit) || 40));
     const paths = libDb.getUnanalyzedPaths(limit, { needSig: true });
     if (!paths.length) return { ok: true, updated: 0, remaining: 0 };
     const pairs = [];
     let cursor = 0;
-    const CONC = isLowSpec() ? 4 : 8;
+    const CONC = isLowSpec() ? 2 : 3;
     const worker = async () => {
       while (cursor < paths.length) {
+        if (isUserDiskBusy()) return;
         const p = paths[cursor++];
         try {
           const sig = await withTimeout(audio.computeAudioSig(p), 5000, null);
@@ -2145,10 +2707,16 @@ ipcMain.handle('catalog:drives', async () => {
 
 ipcMain.handle('catalog:detect', async () => {
   try {
-    const letters = process.platform === 'win32'
-      ? 'DEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((l) => `${l}:\\`)
-      : [];
-    const results = await Promise.all(letters.map((r) => readCatalogMetaQuick(r)));
+    let roots = [];
+    if (process.platform === 'win32') {
+      roots = 'DEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((l) => `${l}:\\`);
+    } else if (process.platform === 'darwin') {
+      try {
+        const ents = await fsp.readdir('/Volumes', { withFileTypes: true });
+        roots = ents.filter((e) => e.isDirectory() || e.isSymbolicLink()).map((e) => `/Volumes/${e.name}/`);
+      } catch { roots = []; }
+    }
+    const results = await Promise.all(roots.map((r) => readCatalogMetaQuick(r)));
     const found = results.filter(Boolean);
     return { ok: true, found, deviceName: os.hostname() };
   } catch (err) {
@@ -3042,26 +3610,38 @@ ipcMain.handle('audio:deep', async (_e, filePath) => {
   return { ok: true, ...r.deep };
 });
 
-// 批量判断路径是否还在（找回丢失素材用）。并发 64，1.5 万条大约 1 秒。
+// 批量判断路径是否还在（找回丢失素材用）：先按卷在线性快速裁剪，再以机械盘友好并发 + 超时探测，防止打爆磁头队列。
 ipcMain.handle('fs:exists', async (_e, paths) => {
   const list = Array.isArray(paths) ? paths : [];
   const out = new Array(list.length).fill(false);
+  const aliveRoot = new Map();
+  const rootOf = (p) => {
+    const m = /^([A-Za-z]:\\)/.exec(String(p || ''));
+    return m ? m[1].toUpperCase() : '';
+  };
+  const uniqRoots = [...new Set(list.map(rootOf).filter(Boolean))];
+  await Promise.all(uniqRoots.map(async (r) => {
+    aliveRoot.set(r, await volumeAlive(r));
+  }));
   let at = 0;
+  const CONC = isLowSpec() ? 4 : 8;
   const run = async () => {
     for (;;) {
       const i = at++;
       if (i >= list.length) return;
       const p = list[i];
       if (typeof p !== 'string' || !p) continue;
+      const r = rootOf(p);
+      if (r && aliveRoot.get(r) === false) { out[i] = false; continue; }
       try {
-        const st = await fsp.stat(p);
-        out[i] = st.isFile();
+        const st = await withTimeout(fsp.stat(p), 2500, null);
+        out[i] = !!(st && st.isFile());
       } catch {
         out[i] = false;
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(64, list.length || 1) }, run));
+  await Promise.all(Array.from({ length: Math.min(CONC, list.length || 1) }, run));
   return out;
 });
 
@@ -3898,9 +4478,11 @@ function backupStamp(d) {
   const t = d || new Date();
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
 }
-// 备份文件名：「library-2026-11-14.json」是当天自动那份，
-// 「library-2026-11-14-153012.json」是手动那份；两种都能恢复。
-const BACKUP_RE = /^library-\d{4}-\d{2}-\d{2}(?:-\d{6})?\.json$/;
+// 备份文件名：「library-2026-11-14.db」或历史「library-2026-11-14.json」均支持恢复。
+const BACKUP_RE = /^library-\d{4}-\d{2}-\d{2}(?:-\d{6})?\.(?:db|json)$/;
+function libraryDbPath() {
+  return path.join(userDataDir(), 'library.db');
+}
 async function dirSizeBytes(dir) {
   let total = 0;
   async function walk(d) {
@@ -3928,16 +4510,32 @@ async function pruneBackups(keep = 7) {
   }
 }
 async function autoBackupDaily() {
-  const lib = libraryPath();
+  const dbPath = libraryDbPath();
   try {
-    const st = await fsp.stat(lib);
-    if (!st.isFile() || st.size < 1024) return; // 空清单不值得备份
+    const st = await fsp.stat(dbPath).catch(() => null);
+    if (st && st.isFile() && st.size >= 4096) {
+      await fsp.mkdir(backupDir(), { recursive: true });
+      const target = path.join(backupDir(), `library-${backupStamp()}.db`);
+      try {
+        await fsp.access(target);
+        return; // 今天已经备份过
+      } catch { /* 继续写 */ }
+      // 超大库(>200MB)避免阻塞启动太久，采用 checkpoint + 异步 copy；中小库用原子 VACUUM INTO
+      if (st.size < 200 * 1024 * 1024) {
+        libDb.backupTo(target);
+      } else {
+        libDb.checkpointTruncate();
+        await fsp.copyFile(dbPath, target);
+      }
+      await pruneBackups(7);
+      return;
+    }
+    const lib = libraryPath();
+    const jst = await fsp.stat(lib);
+    if (!jst.isFile() || jst.size < 1024) return;
     await fsp.mkdir(backupDir(), { recursive: true });
     const target = path.join(backupDir(), `library-${backupStamp()}.json`);
-    try {
-      await fsp.access(target);
-      return; // 今天已经备份过
-    } catch { /* 继续写 */ }
+    try { await fsp.access(target); return; } catch { /* 继续写 */ }
     await fsp.copyFile(lib, target);
     await pruneBackups(7);
   } catch { /* 首次启动还没有清单 */ }
@@ -3972,16 +4570,24 @@ ipcMain.handle('storage:migrate', async (_e, target) => {
   }
   try {
     await fsp.mkdir(dest, { recursive: true });
-    // data\ 里的清单必须一起搬；cache\ 可以重建，但一起搬省得下次重新分析
+    // 迁移前必须先将 SQLite WAL 刷盘并关闭连接，避免拷贝到半截 WAL 导致目标库损坏
+    try { libDb.checkpointTruncate(); } catch { /* ignore */ }
+    try { libDb.close(); } catch { /* ignore */ }
     await fsp.cp(cur, dest, { recursive: true, force: true, errorOnExist: false });
-    const need = path.join(dest, 'library.json');
-    const src = path.join(cur, 'library.json');
-    // 源有清单就必须在目标里看到它，否则不算搬成功
-    if (fs.existsSync(src) && !fs.existsSync(need)) return { ok: false, reason: 'verify-failed' };
+    const srcDb = path.join(cur, 'library.db');
+    const dstDb = path.join(dest, 'library.db');
+    const srcJson = path.join(cur, 'library.json');
+    const dstJson = path.join(dest, 'library.json');
+    if ((fs.existsSync(srcDb) && !fs.existsSync(dstDb)) || (fs.existsSync(srcJson) && !fs.existsSync(dstJson))) {
+      try { libDb.open(); } catch { /* ignore */ }
+      return { ok: false, reason: 'verify-failed' };
+    }
     await fsp.mkdir(path.dirname(dataLocationPath()), { recursive: true });
     await fsp.writeFile(dataLocationPath(), JSON.stringify({ dir: dest, at: Date.now() }, null, 2), 'utf8');
+    try { libDb.open(); } catch { /* ignore */ }
     return { ok: true, dir: dest };
   } catch (err) {
+    try { libDb.open(); } catch { /* ignore */ }
     return { ok: false, reason: String((err && err.message) || err) };
   }
 });
@@ -4012,9 +4618,21 @@ ipcMain.handle('backup:list', async () => {
 ipcMain.handle('backup:create', async () => {
   try {
     await fsp.mkdir(backupDir(), { recursive: true });
-    // 手动备份带上时分秒，不会覆盖当天自动那份
     const now = new Date();
     const hhmmss = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+    const dbPath = libraryDbPath();
+    if (fs.existsSync(dbPath)) {
+      const target = path.join(backupDir(), `library-${backupStamp(now)}-${hhmmss}.db`);
+      const st = await fsp.stat(dbPath).catch(() => null);
+      if (st && st.size < 250 * 1024 * 1024) {
+        libDb.backupTo(target);
+      } else {
+        libDb.checkpointTruncate();
+        await fsp.copyFile(dbPath, target);
+      }
+      await pruneBackups(7);
+      return { ok: true, name: path.basename(target) };
+    }
     const target = path.join(backupDir(), `library-${backupStamp(now)}-${hhmmss}.json`);
     await fsp.copyFile(libraryPath(), target);
     await pruneBackups(7);
@@ -4031,13 +4649,29 @@ ipcMain.handle('backup:restore', async (_e, name) => {
   try {
     const src = path.join(backupDir(), name);
     await fsp.access(src);
-    // 覆盖前把当前清单再留一份，回滚进去也能退回来
-    try {
-      await fsp.copyFile(libraryPath(), path.join(backupDir(), `library-before-restore-${Date.now()}.json`));
-    } catch { /* 当前可能还没有清单 */ }
-    await fsp.copyFile(src, libraryPath());
+    if (name.endsWith('.db')) {
+      const dbPath = libraryDbPath();
+      try {
+        libDb.checkpointTruncate();
+        if (fs.existsSync(dbPath)) {
+          await fsp.copyFile(dbPath, path.join(backupDir(), `library-before-restore-${Date.now()}.db`));
+        }
+      } catch { /* ignore */ }
+      try { libDb.close(); } catch { /* ignore */ }
+      await fsp.rm(dbPath + '-wal', { force: true }).catch(() => {});
+      await fsp.rm(dbPath + '-shm', { force: true }).catch(() => {});
+      await fsp.copyFile(src, dbPath);
+      libDb.open();
+      libDb.invalidateQueryCache();
+      return { ok: true };
+    }
+    // 兼容历史 .json 备份：导入回 SQLite
+    const raw = await fsp.readFile(src, 'utf8');
+    const r = libDb.saveFullFromJson(raw, true);
+    if (!r || !r.ok) return { ok: false, reason: r?.refused || 'json-restore-failed' };
     return { ok: true };
   } catch (err) {
+    try { libDb.open(); } catch { /* ignore */ }
     return { ok: false, reason: String((err && err.message) || err) };
   }
 });
@@ -4986,7 +5620,8 @@ ipcMain.handle('folder:watch-set', async (_e, opts) => {
       return { ok: false, error: 'folder-unavailable' };
     }
     const timers = new Map();
-    const scheduleVerify = (fullPath) => {
+    const scheduleVerify = (fullPath, attempt = 0) => {
+      if (attempt >= 10) return;
       const fpKey = fullPath.toLowerCase();
       const prev = timers.get(fpKey);
       if (prev) clearTimeout(prev);
@@ -4998,7 +5633,7 @@ ipcMain.handle('folder:watch-set', async (_e, opts) => {
           // 等 250ms 二次确认文件大小稳定，避免拷盘写到一半就入库
           await new Promise((r) => setTimeout(r, 250));
           const st2 = await fs.promises.stat(fullPath);
-          if (!st2.isFile() || st2.size !== st1.size) { scheduleVerify(fullPath); return; }
+          if (!st2.isFile() || st2.size !== st1.size) { scheduleVerify(fullPath, attempt + 1); return; }
           const dir = path.dirname(fullPath);
           const relDir = path.relative(rootDir, dir);
           if (mainWindow && !mainWindow.isDestroyed()) {
@@ -5024,7 +5659,7 @@ ipcMain.handle('folder:watch-set', async (_e, opts) => {
       const str = String(relName);
       const base = path.basename(str);
       if (!isWatchableAudioFile(base)) return;
-      scheduleVerify(path.join(rootDir, str));
+      scheduleVerify(path.join(rootDir, str), 0);
     });
     watcher.on('error', () => { closeFolderWatcher(key); });
     activeFolderWatchers.set(key, { watcher, rootDir, categoryId, timers });
@@ -5038,12 +5673,6 @@ ipcMain.handle('folder:watch-list', () => ({
   ok: true,
   list: [...activeFolderWatchers.values()].map((r) => ({ rootDir: r.rootDir, categoryId: r.categoryId }))
 }));
-
-app.on('will-quit', () => {
-  for (const k of [...activeFolderWatchers.keys()]) closeFolderWatcher(k);
-  try { if (curtainBarWin && !curtainBarWin.isDestroyed()) curtainBarWin.destroy(); } catch { /* ignore */ }
-  try { libDb.close(); } catch { /* ignore */ }
-});
 
 ipcMain.handle('window:curtain-set', (_e, opts) => curtainSet(opts && opts.enabled));
 ipcMain.handle('window:curtain-toggle', () => curtainToggle());

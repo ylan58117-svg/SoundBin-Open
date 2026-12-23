@@ -210,69 +210,100 @@ export function planSmartRelink(missingList, scannedFiles, newRoots) {
     .filter((r) => typeof r === 'string' && r)
     .map((r) => normPath(r).toLowerCase())
     .sort((a, b) => b.length - a.length);
-  const byRel = new Map();   // lowercase relative path from any selected root -> { path, size }
-  const byName = new Map();  // lowercase filename -> [{ path, size, normLow }]
+  const byRel = new Map();        // lowercase relative path -> { path, size, normLow }
+  const byParentName = new Map(); // "parent/name" -> [{ path, size, normLow }]
+  const byNameSize = new Map();   // "name|size" -> [{ path, size, normLow }]
+  const byName = new Map();       // lowercase filename -> [{ path, size, normLow }]
 
   for (const f of (scannedFiles || [])) {
     if (!f || !f.path) continue;
     const np = normPath(f.path);
     const low = np.toLowerCase();
+    const rec = { path: f.path, size: Number(f.size) || 0, normLow: low };
     for (const rootLow of roots) {
       if (low.startsWith(rootLow + '/')) {
         const rel = low.slice(rootLow.length + 1);
-        if (rel && !byRel.has(rel)) byRel.set(rel, { path: f.path, size: Number(f.size) || 0 });
+        if (rel && !byRel.has(rel)) byRel.set(rel, rec);
         break;
       }
     }
-    const nm = String(f.name || np.split('/').pop() || '').toLowerCase();
+    const segs = low.split('/');
+    const nm = String(f.name || segs[segs.length - 1] || '').toLowerCase();
     if (!nm) continue;
     if (!byName.has(nm)) byName.set(nm, []);
-    byName.get(nm).push({ path: f.path, size: Number(f.size) || 0, normLow: low });
+    byName.get(nm).push(rec);
+    if (segs.length >= 2) {
+      const pk = segs[segs.length - 2] + '/' + nm;
+      if (!byParentName.has(pk)) byParentName.set(pk, []);
+      byParentName.get(pk).push(rec);
+    }
+    if (rec.size > 0) {
+      const sk = nm + '|' + rec.size;
+      if (!byNameSize.has(sk)) byNameSize.set(sk, []);
+      byNameSize.get(sk).push(rec);
+    }
   }
 
-  // 第一遍：按完整相对路径后缀从最深到最浅逐级匹配（解除 5 层目录深度硬上限）
+  // 第一遍：按完整相对路径后缀从最深到最浅逐级匹配，带 usedTo 唯一性保护与真实大小校验
   const prefixVotes = new Map();
   const pairs = [];
   const matchedSet = new Set();
+  const usedTo = new Set();
   let byPrefixCount = 0;
   let nameOnlyCount = 0;
 
   for (const it of (missingList || [])) {
     const oldLow = normPath(it.path).toLowerCase();
     const parts = oldLow.split('/');
+    const wantSize = Number(it.size) || 0;
     for (let k = 1; k < parts.length; k++) {
       const suffix = parts.slice(k).join('/');
       const hit = byRel.get(suffix);
-      if (hit && (!it.size || hit.size === it.size || byRel.size > 0)) {
+      if (hit && !usedTo.has(hit.normLow) && (!wantSize || !hit.size || hit.size === wantSize)) {
         const oldPrefix = parts.slice(0, k).join('/');
         if (oldPrefix) prefixVotes.set(oldPrefix, (prefixVotes.get(oldPrefix) || 0) + 1);
         pairs.push({ it, to: hit.path, via: 'prefix' });
         matchedSet.add(it);
+        usedTo.add(hit.normLow);
         byPrefixCount++;
-        if (it.size && hit.size && hit.size !== it.size) nameOnlyCount++;
         break;
       }
     }
   }
 
-  // 第二遍：未命中的按“父目录名+文件名”或“同名+同大小”兜底
+  // 第二遍：未命中的按“父目录+文件名”或“同名+同大小”O(1) 桶兜底
   for (const it of (missingList || [])) {
     if (matchedSet.has(it)) continue;
     const nm = String(it.name || '').toLowerCase();
-    const cands = byName.get(nm);
-    if (!cands || !cands.length) continue;
+    if (!nm) continue;
+    const wantSize = Number(it.size) || 0;
     const oldParts = normPath(it.path).toLowerCase().split('/');
     const parentName = oldParts.length >= 2 ? oldParts[oldParts.length - 2] : '';
     let pick = null;
-    if (cands.length > 1 && parentName) {
-      pick = cands.find((c) => c.normLow.includes('/' + parentName + '/' + nm) && (!it.size || c.size === it.size))
-        || cands.find((c) => c.normLow.includes('/' + parentName + '/' + nm));
+    if (parentName) {
+      const pList = byParentName.get(parentName + '/' + nm);
+      if (pList) {
+        pick = (wantSize ? pList.find((c) => !usedTo.has(c.normLow) && c.size === wantSize) : null)
+          || pList.find((c) => !usedTo.has(c.normLow));
+      }
     }
-    if (!pick) pick = cands.length === 1 ? cands[0] : cands.find((c) => c.size === it.size);
+    if (!pick && wantSize > 0) {
+      const sList = byNameSize.get(nm + '|' + wantSize);
+      if (sList) pick = sList.find((c) => !usedTo.has(c.normLow));
+    }
+    if (!pick) {
+      const cands = byName.get(nm);
+      if (cands) {
+        const avail = cands.filter((c) => !usedTo.has(c.normLow));
+        if (avail.length === 1) pick = avail[0];
+        else if (wantSize > 0) pick = avail.find((c) => c.size === wantSize) || null;
+      }
+    }
     if (!pick) continue;
-    if (it.size && pick.size && pick.size !== it.size) nameOnlyCount++;
+    if (wantSize && pick.size && pick.size !== wantSize) nameOnlyCount++;
     pairs.push({ it, to: pick.path, via: 'fallback' });
     matchedSet.add(it);
+    usedTo.add(pick.normLow);
   }
 
   let topOldPrefix = '';
