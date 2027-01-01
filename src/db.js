@@ -14,6 +14,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const {
+  buildSearchIndexText,
+  splitSearchAlts: splitSearchAltsHelper,
+  executeQueryPage,
+  executeQueryPaths,
+  isSearchFtsReady,
+  stripSearchNoise
+} = require('./db-search-helper');
 
 const KV_KEYS = [
   'collections', 'categories', 'collapsedCategories', 'hiddenCategoryAutos',
@@ -44,11 +52,58 @@ function extractTagsText(it) {
 function createLibraryDb(getUserDataDir) {
   let db = null;
   let dbFile = '';
+  let writeGen = 1;
+  let searchFtsBackfillCursor = 0;
+  let searchFtsReadyCache = null;
   const queryIdCache = new Map();
-  const QUERY_CACHE_MAX = 4;
+  const QUERY_CACHE_MAX = 12;
+  let hasCatLinksCache = null;
 
   function invalidateQueryCache() {
     queryIdCache.clear();
+    writeGen++;
+  }
+
+  function getWriteGen() { return writeGen; }
+  function getDbFile() { return dbFile; }
+
+  function hasAnyCatLinks(d) {
+    if (hasCatLinksCache !== null) return hasCatLinksCache;
+    try {
+      hasCatLinksCache = !!d.prepare('SELECT 1 FROM category_links LIMIT 1').get();
+    } catch {
+      hasCatLinksCache = false;
+    }
+    return hasCatLinksCache;
+  }
+
+  function invalidateQueryCacheForMetaOnly() {
+    for (const [k, entry] of queryIdCache) {
+      if (!entry || entry.metaDependent) queryIdCache.delete(k);
+    }
+    writeGen++;
+  }
+
+  /** 3.7.0 级联清理被删素材在 spectral_features / art_index / category_links 中的幽灵记录 */
+  function cascadeDeletePaths(d, paths) {
+    const clean = [];
+    const seen = new Set();
+    for (const p of (paths || [])) {
+      const s = String(p || '');
+      if (s && !seen.has(s)) { seen.add(s); clean.push(s); }
+    }
+    if (!clean.length) return 0;
+    const CHUNK = 450;
+    for (let i = 0; i < clean.length; i += CHUNK) {
+      const slice = clean.slice(i, i + CHUNK);
+      const qs = slice.map(() => '?').join(',');
+      try { d.prepare(`DELETE FROM spectral_features WHERE path IN (${qs})`).run(...slice); } catch { /* ignore */ }
+      try { d.prepare(`DELETE FROM art_index WHERE path IN (${qs})`).run(...slice); } catch { /* ignore */ }
+      try { d.prepare(`DELETE FROM category_links WHERE item_path IN (${qs})`).run(...slice); } catch { /* ignore */ }
+      try { d.prepare(`DELETE FROM subclips WHERE parent_path IN (${qs})`).run(...slice); } catch { /* ignore */ }
+    }
+    hasCatLinksCache = null;
+    return clean.length;
   }
 
   function open() {
@@ -59,6 +114,7 @@ function createLibraryDb(getUserDataDir) {
       try { db.close(); } catch { /* ignore */ }
       db = null;
     }
+    hasCatLinksCache = null;
     invalidateQueryCache();
     fs.mkdirSync(dir, { recursive: true });
     db = new DatabaseSync(target);
@@ -156,6 +212,31 @@ function createLibraryDb(getUserDataDir) {
         rel TEXT DEFAULT '',
         updated_at INTEGER DEFAULT 0
       );
+
+      CREATE TABLE IF NOT EXISTS category_links (
+        category_id TEXT NOT NULL,
+        item_path TEXT NOT NULL,
+        added_at INTEGER DEFAULT 0,
+        PRIMARY KEY (category_id, item_path)
+      );
+      CREATE INDEX IF NOT EXISTS idx_catlinks_path ON category_links(item_path);
+
+      CREATE TABLE IF NOT EXISTS subclips (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        parent_path TEXT NOT NULL,
+        sub_index INTEGER NOT NULL,
+        start_sec REAL NOT NULL,
+        end_sec REAL NOT NULL,
+        label TEXT DEFAULT '',
+        rating INTEGER DEFAULT 0,
+        notes TEXT DEFAULT '',
+        source TEXT DEFAULT 'auto',
+        sync_offset REAL DEFAULT NULL,
+        peak_db REAL DEFAULT NULL,
+        updated_at INTEGER DEFAULT 0,
+        UNIQUE(parent_path, sub_index)
+      );
+      CREATE INDEX IF NOT EXISTS idx_subclips_parent ON subclips(parent_path, sub_index);
     `);
     // 2.9.0 幂等迁移：补充多 TB 分页引擎所需的索引列（零损耗兼容旧 library.db）
     const cols = new Set(db.prepare('PRAGMA table_info(items)').all().map((c) => c.name));
@@ -166,7 +247,7 @@ function createLibraryDb(getUserDataDir) {
     if (!cols.has('collections_json')) db.exec("ALTER TABLE items ADD COLUMN collections_json TEXT DEFAULT '';");
     if (!cols.has('audio_sig')) db.exec("ALTER TABLE items ADD COLUMN audio_sig TEXT DEFAULT '';");
     db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_items_missing ON items(missing);
+      DROP INDEX IF EXISTS idx_items_missing;
       CREATE INDEX IF NOT EXISTS idx_items_rating ON items(rating);
       CREATE INDEX IF NOT EXISTS idx_items_dur ON items(duration);
       CREATE INDEX IF NOT EXISTS idx_items_sr ON items(sr);
@@ -174,9 +255,12 @@ function createLibraryDb(getUserDataDir) {
       CREATE INDEX IF NOT EXISTS idx_items_ucs_id ON items(ucs_cat_id);
       CREATE INDEX IF NOT EXISTS idx_items_added ON items(added_at);
       CREATE INDEX IF NOT EXISTS idx_items_cat_added ON items(category_id, added_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_items_cat_name ON items(category_id, name COLLATE NOCASE, id);
+      CREATE INDEX IF NOT EXISTS idx_items_stats ON items(missing, duration, size);
       CREATE INDEX IF NOT EXISTS idx_items_miss_added ON items(missing, added_at DESC);
       CREATE INDEX IF NOT EXISTS idx_items_miss_ext ON items(missing, ext);
       CREATE INDEX IF NOT EXISTS idx_items_miss_id ON items(missing, id);
+      CREATE INDEX IF NOT EXISTS idx_items_miss_path ON items(missing, path);
       CREATE INDEX IF NOT EXISTS idx_items_name_nocase ON items(name COLLATE NOCASE, id);
       CREATE INDEX IF NOT EXISTS idx_items_path_nocase ON items(path COLLATE NOCASE);
       DROP INDEX IF EXISTS idx_items_fav;
@@ -231,7 +315,92 @@ function createLibraryDb(getUserDataDir) {
         db.prepare("INSERT OR REPLACE INTO kv (key, val) VALUES ('fts_au_trigger_v362', '1')").run();
       }
     } catch { /* ignore */ }
+
+    // 3.7.0 CJK Bigram + 边界隔离 FTS5 独立检索表（消除 23 万大库中文 LIKE 全表扫描，支持【大众 Polo】与控制字符免疫）
+    try {
+      db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS items_search_fts USING fts5(
+          txt,
+          tokenize='unicode61'
+        );
+        CREATE TRIGGER IF NOT EXISTS items_ad_search_fts AFTER DELETE ON items BEGIN
+          DELETE FROM items_search_fts WHERE rowid = old.id;
+        END;
+      `);
+      searchFtsReadyCache = isSearchFtsReady(db);
+      if (!searchFtsReadyCache) {
+        const cnt = Number(db.prepare('SELECT COUNT(*) AS c FROM items').get().c) || 0;
+        if (cnt === 0) {
+          db.prepare("INSERT OR REPLACE INTO kv (key, val) VALUES ('cjk_fts_ready_v1', '1')").run();
+          searchFtsReadyCache = true;
+        } else if (cnt <= 30000) {
+          rebuildSearchFtsSync(db);
+        } else {
+          searchFtsBackfillCursor = 0;
+        }
+      }
+    } catch { /* ignore */ }
     return db;
+  }
+
+  function rebuildSearchFtsSync(d) {
+    const conn = d || open();
+    const stIns = conn.prepare('INSERT INTO items_search_fts(rowid, txt) VALUES (?, ?)');
+    conn.exec('BEGIN');
+    try {
+      conn.exec('DELETE FROM items_search_fts;');
+      const stAll = conn.prepare('SELECT id, name, dir, notes, tags_text FROM items ORDER BY id ASC');
+      for (const r of stAll.iterate()) {
+        stIns.run(r.id, buildSearchIndexText(r.name, r.dir, r.notes, r.tags_text));
+      }
+      conn.prepare("INSERT OR REPLACE INTO kv (key, val) VALUES ('cjk_fts_ready_v1', '1')").run();
+      conn.exec('COMMIT');
+      searchFtsReadyCache = true;
+      invalidateQueryCache();
+      return { ok: true, done: true };
+    } catch (err) {
+      try { conn.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  /** 3.7.0 大库分片非阻塞回填 CJK Bigram FTS5（每片约 15000 条，完成后自动启用毫秒中文检索） */
+  function backfillSearchFtsStep(batchSize = 15000) {
+    const d = open();
+    if (searchFtsReadyCache === true || isSearchFtsReady(d)) {
+      searchFtsReadyCache = true;
+      return { ok: true, done: true, processed: 0 };
+    }
+    const lim = Math.max(1000, Math.min(50000, Number(batchSize) || 15000));
+    const rows = d.prepare('SELECT id, name, dir, notes, tags_text FROM items WHERE id > ? ORDER BY id ASC LIMIT ?')
+      .all(searchFtsBackfillCursor, lim);
+    if (!rows.length) {
+      d.prepare("INSERT OR REPLACE INTO kv (key, val) VALUES ('cjk_fts_ready_v1', '1')").run();
+      searchFtsReadyCache = true;
+      invalidateQueryCache();
+      return { ok: true, done: true, processed: 0 };
+    }
+    const stDel = d.prepare('DELETE FROM items_search_fts WHERE rowid = ?');
+    const stIns = d.prepare('INSERT INTO items_search_fts(rowid, txt) VALUES (?, ?)');
+    d.exec('BEGIN');
+    try {
+      if (searchFtsBackfillCursor === 0) d.exec('DELETE FROM items_search_fts;');
+      for (const r of rows) {
+        if (searchFtsBackfillCursor > 0) stDel.run(r.id);
+        stIns.run(r.id, buildSearchIndexText(r.name, r.dir, r.notes, r.tags_text));
+        searchFtsBackfillCursor = r.id;
+      }
+      if (rows.length < lim) {
+        d.prepare("INSERT OR REPLACE INTO kv (key, val) VALUES ('cjk_fts_ready_v1', '1')").run();
+        searchFtsReadyCache = true;
+      }
+      d.exec('COMMIT');
+    } catch (err) {
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+    if (searchFtsReadyCache) invalidateQueryCache();
+    return { ok: true, done: !!searchFtsReadyCache, processed: rows.length };
   }
 
   function rowParams(it, rawJson) {
@@ -281,6 +450,7 @@ function createLibraryDb(getUserDataDir) {
       INSERT OR IGNORE INTO items (path, name, dir, ext, size, mtime, duration, sr, ch, bits, category_id, rating, fav, notes, tags_text, payload_json, missing, ucs_cat_id, ucs_cat, added_at, collections_json, audio_sig, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    const stSearchIns = d.prepare('INSERT OR REPLACE INTO items_search_fts(rowid, txt) VALUES (?, ?)');
     const validSet = Array.isArray(validCatIds) && validCatIds.length ? new Set(validCatIds.filter(Boolean)) : null;
     let stSelExist = null;
     let stRebind = null;
@@ -297,6 +467,7 @@ function createLibraryDb(getUserDataDir) {
         r.missing, r.ucsCatId, r.ucsCat, r.addedAt, r.colStr, r.audioSig, r.now
       );
       if (info && info.changes > 0) {
+        try { stSearchIns.run(Number(info.lastInsertRowid), buildSearchIndexText(r.name, r.dir, r.notes, r.tagsText)); } catch { /* ignore */ }
         inserted++;
       } else if (validSet && r.category_id) {
         if (!stSelExist) stSelExist = d.prepare('SELECT id, category_id, payload_json FROM items WHERE path = ?');
@@ -338,17 +509,26 @@ function createLibraryDb(getUserDataDir) {
         added_at=excluded.added_at, collections_json=excluded.collections_json,
         audio_sig=CASE WHEN excluded.audio_sig != '' THEN excluded.audio_sig ELSE items.audio_sig END,
         updated_at=excluded.updated_at
+      RETURNING id
     `);
+    const stSearchDel = d.prepare('DELETE FROM items_search_fts WHERE rowid = ?');
+    const stSearchIns = d.prepare('INSERT INTO items_search_fts(rowid, txt) VALUES (?, ?)');
     let n = 0;
     for (const entry of list) {
       const it = entry && entry.item ? entry.item : entry;
       if (!it || !it.path) continue;
       const r = rowParams(it, entry && entry.json);
-      stItem.run(
+      const ret = stItem.get(
         r.p, r.name, r.dir, r.ext, r.size, r.mtime, r.duration, r.sr, r.ch, r.bits,
         r.category_id, r.rating, r.fav, r.notes, r.tagsText, r.jsonStr,
         r.missing, r.ucsCatId, r.ucsCat, r.addedAt, r.colStr, r.audioSig, r.now
       );
+      if (ret && ret.id) {
+        try {
+          stSearchDel.run(ret.id);
+          stSearchIns.run(ret.id, buildSearchIndexText(r.name, r.dir, r.notes, r.tagsText));
+        } catch { /* ignore */ }
+      }
       n++;
     }
     return n;
@@ -456,7 +636,18 @@ function createLibraryDb(getUserDataDir) {
     const d = open();
     const kv = readAllKv(d);
     const st = stats();
-    return { version: 3, kv, itemCount: st.itemCount, dbStats: st };
+    const catLinks = {};
+    if (hasAnyCatLinks(d)) {
+      const rows = d.prepare('SELECT category_id, item_path FROM category_links').all();
+      for (const r of rows) {
+        const cid = String(r.category_id || '');
+        const p = String(r.item_path || '');
+        if (!cid || !p) continue;
+        if (!catLinks[cid]) catLinks[cid] = [];
+        catLinks[cid].push(p);
+      }
+    }
+    return { version: 3, kv, catLinks, itemCount: st.itemCount, dbStats: st };
   }
 
   /** 2.9.0 分片读取条目（每片默认 5000 条，百万库零爆字符串） */
@@ -516,6 +707,13 @@ function createLibraryDb(getUserDataDir) {
       if (!k) uncatCount += r.c;
       else catCounts[k] = r.c;
     }
+    if (hasAnyCatLinks(d)) {
+      const linkRows = d.prepare('SELECT l.category_id, COUNT(*) AS c FROM category_links l JOIN items i ON i.path = l.item_path WHERE i.category_id != l.category_id GROUP BY l.category_id').all();
+      for (const r of linkRows) {
+        const k = String(r.category_id || '');
+        if (k) catCounts[k] = (catCounts[k] || 0) + (Number(r.c) || 0);
+      }
+    }
     const fmtRows = d.prepare("SELECT UPPER(ext) AS ext, COUNT(*) AS c FROM items WHERE ext != '' GROUP BY UPPER(ext) ORDER BY c DESC").all();
     const fmtCounts = {};
     for (const r of fmtRows) fmtCounts[r.ext] = r.c;
@@ -537,306 +735,19 @@ function createLibraryDb(getUserDataDir) {
   }
 
   function splitSearchAlts(rawAlts, exact = false) {
-    const fts = [];
-    const likes = [];
-    const seenFts = new Set();
-    const seenLike = new Set();
-    for (const raw of (rawAlts || [])) {
-      const s = String(raw || '').trim();
-      if (!s) continue;
-      if (!/[^\x00-\x7f]/.test(s) && /[a-z0-9]/i.test(s) && s.length >= 2) {
-        const clean = s.replace(/["'()*^:]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-        if (!clean) continue;
-        let expr;
-        if (exact || clean.includes(' ')) {
-          expr = `"${clean}"`;
-        } else if (clean.length >= 3 && /^[a-z0-9]+$/.test(clean)) {
-          expr = `"${clean}"*`;
-        } else {
-          expr = `"${clean}"`;
-        }
-        if (!seenFts.has(expr)) { seenFts.add(expr); fts.push(expr); }
-      } else {
-        const lo = s.toLowerCase();
-        if (!seenLike.has(lo)) { seenLike.add(lo); likes.push(lo); }
-      }
-    }
-    return { fts, likes };
+    return splitSearchAltsHelper(rawAlts, exact, false);
   }
 
-  function applyAdvFilterSql(adv, where, params) {
-    if (!adv) return;
-    const dp = String(adv.durPreset || '');
-    if (dp === '0-2') where.push('(i.duration > 0 AND i.duration <= 2)');
-    else if (dp === '2-10') where.push('(i.duration > 2 AND i.duration <= 10)');
-    else if (dp === '10-60') where.push('(i.duration > 10 AND i.duration <= 60)');
-    else if (dp === '60-') where.push('(i.duration > 60)');
-    else if (dp === 'custom') {
-      if (Number.isFinite(Number(adv.durMin)) && adv.durMin !== '') { where.push('i.duration >= ?'); params.push(Number(adv.durMin)); }
-      if (Number.isFinite(Number(adv.durMax)) && adv.durMax !== '') { where.push('(i.duration > 0 AND i.duration <= ?)'); params.push(Number(adv.durMax)); }
-    }
-    if (adv.channels === '1') where.push('i.ch = 1');
-    else if (adv.channels === '2') where.push('i.ch = 2');
-    else if (adv.channels === '3+') where.push('i.ch >= 3');
-    if (adv.sampleRate === '44100') where.push('i.sr = 44100');
-    else if (adv.sampleRate === '48000') where.push('i.sr = 48000');
-    else if (adv.sampleRate === '96000+') where.push('i.sr >= 96000');
-    if (adv.bitDepth === '16' || adv.bitDepth === '24' || adv.bitDepth === '32') { where.push('i.bits = ?'); params.push(Number(adv.bitDepth)); }
-    if (adv.format) {
-      const fmtLo = String(adv.format).trim().toLowerCase().replace(/"/g, '');
-      where.push('(i.ext = ? OR LOWER(i.payload_json) LIKE ?)');
-      params.push(fmtLo, `%"container":"${fmtLo}"%`);
-    }
-    if (adv.rating === '5') where.push('i.rating = 5');
-    else if (adv.rating === '4+') where.push('i.rating >= 4');
-    else if (adv.rating === '3+') where.push('i.rating >= 3');
-    else if (adv.rating === '1+') where.push('i.rating >= 1');
-    else if (adv.rating === '0') where.push('i.rating = 0');
-    if (adv.ucsCat) {
-      const u = String(adv.ucsCat).trim().toUpperCase();
-      where.push("((UPPER(i.ucs_cat) = ? OR ('|' || UPPER(i.ucs_cat) || '|') LIKE ? OR UPPER(i.ucs_cat_id) LIKE ?) OR ((i.ucs_cat = '' OR i.ucs_cat IS NULL) AND (i.ucs_cat_id = '' OR i.ucs_cat_id IS NULL) AND (UPPER(i.name) LIKE ? OR UPPER(i.name) LIKE ? OR UPPER(i.name) LIKE ?)))");
-      params.push(u, `%|${u}|%`, `${u}%`, `${u}%`, `%_${u}%`, `% ${u}%`);
-    }
-  }
-
-  function fetchRowsByOrderedIds(d, idSlice) {
-    if (!idSlice || !idSlice.length) return [];
-    const qs = Array.from({ length: idSlice.length }, () => '?').join(',');
-    const fetched = d.prepare(`SELECT id, missing, payload_json FROM items WHERE id IN (${qs})`).all(...idSlice);
-    const byId = new Map();
-    for (const r of fetched) byId.set(r.id, overlayMissingJson(r.payload_json, r.missing));
-    const out = [];
-    for (let i = 0; i < idSlice.length; i++) {
-      const p = byId.get(idSlice[i]);
-      if (p !== undefined) out.push(p);
-    }
-    return out;
-  }
-
-  function populateGroupTempIds(d, tableName, group) {
-    d.exec(`DELETE FROM ${tableName};`);
-    if (group.fts.length) {
-      const matchExpr = group.fts.join(' OR ');
-      try {
-        d.prepare(`INSERT OR IGNORE INTO ${tableName}(id) SELECT rowid FROM items_fts WHERE items_fts MATCH ?`).run(matchExpr);
-      } catch { /* fallback below if malformed */ }
-    }
-    if (group.likes.length) {
-      const clauses = [];
-      const lp = [];
-      for (const t of group.likes.slice(0, 6)) {
-        const pat = `%${t}%`;
-        clauses.push('(name LIKE ? OR dir LIKE ? OR notes LIKE ? OR tags_text LIKE ?)');
-        lp.push(pat, pat, pat, pat);
-      }
-      if (clauses.length) {
-        d.prepare(`INSERT OR IGNORE INTO ${tableName}(id) SELECT id FROM items WHERE ${clauses.join(' OR ')}`).run(...lp);
-      }
-    }
-  }
-
-  /** 3.2.1 多 TB 级 SQLite 分页检索与排序引擎（FTS5 优先 + 活跃查询有序 Int32Array LRU 缓存，深翻 1~2ms） */
+  /** 3.2.1 / 3.7.0 多 TB 级 SQLite 分页检索与排序引擎（CJK Bigram FTS5 优先 + 有序 Int32Array LRU 缓存） */
   function queryPage(opts = {}) {
     const d = open();
-    const off = Math.max(0, opts.offset | 0);
-    const lim = Math.max(1, Math.min(1000, Number(opts.limit) || 200));
+    return executeQueryPage(d, opts, queryIdCache, QUERY_CACHE_MAX);
+  }
 
-    const cacheKey = JSON.stringify({
-      f: opts.filter || null,
-      ai: opts.aiCatIds || null,
-      cat: opts.catIds || null,
-      un: !!opts.wantUncat,
-      col: opts.colIds || null,
-      q: String(opts.search || '').trim(),
-      sg: opts.searchGlobal !== false,
-      sp: opts.searchPlan || null,
-      adv: opts.advFilter || null,
-      ap: opts.aiPaths || null,
-      sort: opts.sort || null
-    });
-
-    const cached = queryIdCache.get(cacheKey);
-    if (cached) {
-      queryIdCache.delete(cacheKey);
-      queryIdCache.set(cacheKey, cached);
-      const total = cached.length;
-      const slice = cached.subarray(off, Math.min(off + lim, total));
-      return { total, offset: off, limit: lim, rows: fetchRowsByOrderedIds(d, slice) };
-    }
-
-    const where = [];
-    const params = [];
-    let joinFts = false;
-    let joinTemp = false;
-
-    const search = String(opts.search || '').trim();
-    const terms = search ? search.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8) : [];
-    const advObj = opts.advFilter || null;
-    const hasAdvFilter = !!(advObj && (
-      (advObj.durPreset && advObj.durPreset !== 'custom') ||
-      (advObj.durPreset === 'custom' && (advObj.durMin !== '' || advObj.durMax !== '')) ||
-      advObj.channels || advObj.sampleRate || advObj.bitDepth || advObj.format || advObj.rating || advObj.ucsCat
-    ));
-    const hasPlanQuery = !!(opts.searchPlan && (
-      (Array.isArray(opts.searchPlan.groups) && opts.searchPlan.groups.length > 0) ||
-      (Array.isArray(opts.searchPlan.excludes) && opts.searchPlan.excludes.length > 0)
-    ));
-    const filter = opts.filter || { type: 'all' };
-    const skipSide = (terms.length > 0 || hasPlanQuery || hasAdvFilter) && opts.searchGlobal !== false && filter.type !== 'missing';
-
-    if (!skipSide) {
-      if (filter.type === 'missing') {
-        where.push('i.missing != 0');
-      } else if (filter.type === 'ai') {
-        const ids = Array.isArray(opts.aiCatIds) ? opts.aiCatIds.filter(Boolean) : [];
-        if (ids.length) {
-          where.push(`i.category_id IN (${ids.map(() => '?').join(',')})`);
-          params.push(...ids);
-        } else {
-          return { total: 0, rows: [], offset: off, limit: lim };
-        }
-      } else if (filter.type === 'category') {
-        const catIds = Array.isArray(opts.catIds) ? opts.catIds.filter(Boolean) : [];
-        const wantUncat = !!opts.wantUncat;
-        const sub = [];
-        if (wantUncat) sub.push("(i.category_id IS NULL OR i.category_id = '')");
-        if (catIds.length) {
-          sub.push(`i.category_id IN (${catIds.map(() => '?').join(',')})`);
-          params.push(...catIds);
-        }
-        if (sub.length) where.push('(' + sub.join(' OR ') + ')');
-        else return { total: 0, rows: [], offset: off, limit: lim };
-      } else if (filter.type === 'collection') {
-        const colIds = Array.isArray(opts.colIds) ? opts.colIds.filter(Boolean) : [];
-        if (colIds.length) {
-          where.push('(' + colIds.map(() => 'i.collections_json LIKE ?').join(' OR ') + ')');
-          for (const id of colIds) params.push(`%|${id}|%`);
-        } else {
-          return { total: 0, rows: [], offset: off, limit: lim };
-        }
-      } else if (filter.type === 'format' && filter.value) {
-        const fvLo = String(filter.value).trim().toLowerCase().replace(/"/g, '');
-        where.push('(i.ext = ? OR LOWER(i.payload_json) LIKE ?)');
-        params.push(fvLo, `%"container":"${fvLo}"%`);
-      } else if (filter.type === 'album') {
-        const alb = String(filter.album || '').trim();
-        const fDir = String(filter.dir || '').trim();
-        if (alb) {
-          const low = alb.toLowerCase().replace(/"/g, '');
-          where.push('LOWER(i.payload_json) LIKE ?');
-          params.push(`%"album":"%${low}%"%`);
-        } else if (fDir) {
-          where.push('LOWER(i.dir) = LOWER(?)');
-          params.push(fDir);
-        }
-      }
-    }
-
-    const plan = hasPlanQuery ? opts.searchPlan : null;
-    if (plan) {
-      const parsedGroups = (Array.isArray(plan.groups) ? plan.groups : []).slice(0, 8).map((g) => {
-        const alts = Array.isArray(g.alts) && g.alts.length ? g.alts.slice(0, 16) : [g.raw];
-        return splitSearchAlts(alts, !!g.exact);
-      }).filter((g) => g.fts.length || g.likes.length);
-
-      if (parsedGroups.length) {
-        const allPureFts = parsedGroups.every((g) => g.fts.length > 0 && g.likes.length === 0);
-        if (allPureFts) {
-          joinFts = true;
-          const expr = parsedGroups.map((g) => `(${g.fts.join(' OR ')})`).join(' AND ');
-          where.push('items_fts MATCH ?');
-          params.push(expr);
-        } else {
-          d.exec('CREATE TEMP TABLE IF NOT EXISTS _q_ids (id INTEGER PRIMARY KEY); CREATE TEMP TABLE IF NOT EXISTS _q_ids2 (id INTEGER PRIMARY KEY);');
-          populateGroupTempIds(d, '_q_ids', parsedGroups[0]);
-          for (let gi = 1; gi < parsedGroups.length; gi++) {
-            populateGroupTempIds(d, '_q_ids2', parsedGroups[gi]);
-            d.exec('DELETE FROM _q_ids WHERE id NOT IN (SELECT id FROM _q_ids2);');
-          }
-          joinTemp = true;
-        }
-      }
-      for (const ex of (plan.excludes || []).slice(0, 12)) {
-        const pat = `%${String(ex).toLowerCase()}%`;
-        where.push('NOT (LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(i.tags_text) LIKE ?)');
-        params.push(pat, pat, pat);
-      }
-    } else if (terms.length) {
-      const parsedGroups = terms.map((t) => splitSearchAlts([t], false)).filter((g) => g.fts.length || g.likes.length);
-      if (parsedGroups.length && parsedGroups.every((g) => g.fts.length > 0 && g.likes.length === 0)) {
-        joinFts = true;
-        where.push('items_fts MATCH ?');
-        params.push(parsedGroups.map((g) => g.fts[0]).join(' '));
-      } else if (parsedGroups.length) {
-        d.exec('CREATE TEMP TABLE IF NOT EXISTS _q_ids (id INTEGER PRIMARY KEY); CREATE TEMP TABLE IF NOT EXISTS _q_ids2 (id INTEGER PRIMARY KEY);');
-        populateGroupTempIds(d, '_q_ids', parsedGroups[0]);
-        for (let gi = 1; gi < parsedGroups.length; gi++) {
-          populateGroupTempIds(d, '_q_ids2', parsedGroups[gi]);
-          d.exec('DELETE FROM _q_ids WHERE id NOT IN (SELECT id FROM _q_ids2);');
-        }
-        joinTemp = true;
-      }
-    }
-
-    applyAdvFilterSql(opts.advFilter || null, where, params);
-
-    const aiPaths = Array.isArray(opts.aiPaths) && opts.aiPaths.length ? opts.aiPaths.slice(0, 400) : null;
-    if (aiPaths) {
-      where.push(`i.path IN (${aiPaths.map(() => '?').join(',')})`);
-      params.push(...aiPaths);
-    }
-
-    const fromSql = joinTemp
-      ? 'FROM _q_ids q JOIN items i ON i.id = q.id'
-      : (joinFts ? 'FROM items_fts f JOIN items i ON i.id = f.rowid' : 'FROM items i');
-    const whereSql = where.length ? ('WHERE ' + where.join(' AND ')) : '';
-
-    const sortKey = String((opts.sort && opts.sort.key) || 'addedAt');
-    const dirSql = (opts.sort && opts.sort.dir === -1) ? 'DESC' : 'ASC';
-    const orderMap = {
-      addedAt: `i.added_at ${dirSql}, i.id ${dirSql}`,
-      name: `i.name COLLATE NOCASE ${dirSql}, i.id ASC`,
-      rating: `i.rating ${dirSql}, i.id ASC`,
-      duration: `i.duration ${dirSql}, i.id ASC`,
-      sampleRate: `i.sr ${dirSql}, i.id ASC`,
-      bitDepth: `i.bits ${dirSql}, i.id ASC`,
-      channels: `i.ch ${dirSql}, i.id ASC`,
-      size: `i.size ${dirSql}, i.id ASC`,
-      format: `i.ext COLLATE NOCASE ${dirSql}, i.id ASC`
-    };
-    const orderSql = orderMap[sortKey] || orderMap.addedAt;
-
-    let idRows;
-    try {
-      if (aiPaths) {
-        idRows = d.prepare(`SELECT i.id, i.path ${fromSql} ${whereSql}`).all(...params);
-        const rankMap = new Map();
-        for (let i = 0; i < aiPaths.length; i++) rankMap.set(aiPaths[i], i);
-        idRows.sort((a, b) => (rankMap.get(a.path) ?? 999999) - (rankMap.get(b.path) ?? 999999));
-      } else {
-        idRows = d.prepare(`SELECT i.id ${fromSql} ${whereSql} ORDER BY ${orderSql}`).all(...params);
-      }
-    } catch {
-      return { total: 0, offset: off, limit: lim, rows: [] };
-    }
-
-    const total = idRows.length;
-    const ids = new Int32Array(total);
-    for (let i = 0; i < total; i++) ids[i] = idRows[i].id;
-
-    if (queryIdCache.size >= QUERY_CACHE_MAX) {
-      const oldest = queryIdCache.keys().next().value;
-      if (oldest !== undefined) queryIdCache.delete(oldest);
-    }
-    queryIdCache.set(cacheKey, ids);
-
-    const slice = ids.subarray(off, Math.min(off + lim, total));
-    return {
-      total,
-      offset: off,
-      limit: lim,
-      rows: fetchRowsByOrderedIds(d, slice)
-    };
+  /** 3.7.0 轻量查出当前视图全部匹配路径（megaMode Ctrl+A 全选） */
+  function queryAllPaths(opts = {}, maxLimit = 50000) {
+    const d = open();
+    return executeQueryPaths(d, opts, maxLimit);
   }
 
   /** 3.6.0 大库 AI 检索多路精准召回：核心词 AND 交集 + 目标库必达 + FTS5 BM25 相关性排序 + 中文多词加权 + 目录多样性配额 */
@@ -968,7 +879,7 @@ function createLibraryDb(getUserDataDir) {
     // 2) UCS CatID 索引召回（按 CatID 均分限额，防止单一超大分类占满配额）
     if (ucsCatIds.length) {
       const perCat = Math.max(32, Math.ceil((limit * 0.42) / Math.max(1, ucsCatIds.length)));
-      const stUcs = d.prepare('SELECT id FROM items WHERE missing = 0 AND (ucs_cat_id = ? OR ucs_cat_id LIKE ?) ORDER BY rating DESC, id ASC LIMIT ?');
+      const stUcs = d.prepare('SELECT id FROM items WHERE +missing = 0 AND (ucs_cat_id = ? OR ucs_cat_id LIKE ?) ORDER BY rating DESC, id ASC LIMIT ?');
       for (const cid of ucsCatIds) {
         const up = String(cid).toUpperCase();
         const hits = stUcs.all(up, `${up}%`, perCat);
@@ -1010,24 +921,71 @@ function createLibraryDb(getUserDataDir) {
 
     const where = ['i.missing = 0'];
     const params = [];
+    const categoryIds = Array.isArray(opts.categoryIds) ? opts.categoryIds.filter(Boolean) : [];
+    if (categoryIds.length) {
+      where.push(`i.category_id IN (${categoryIds.map(() => '?').join(',')})`);
+      params.push(...categoryIds);
+    }
     applyAdvFilterSql(opts.advFilter || null, where, params);
+    const maxRatingOpt = Number(opts.maxRating);
+    if (Number.isFinite(maxRatingOpt) && maxRatingOpt > 0 && maxRatingOpt < 5) {
+      where.push('i.rating <= ?');
+      params.push(maxRatingOpt);
+    }
+    const minDurOpt = Number(opts.minDur);
+    if (Number.isFinite(minDurOpt) && minDurOpt > 0) {
+      where.push('i.duration >= ?');
+      params.push(minDurOpt);
+    }
+    const maxDurOpt = Number(opts.maxDur);
+    if (Number.isFinite(maxDurOpt) && maxDurOpt > 0) {
+      where.push('i.duration > 0 AND i.duration <= ?');
+      params.push(maxDurOpt);
+    }
     for (const ex of avoid) {
       const pat = `%${String(ex).toLowerCase()}%`;
       where.push('NOT (LOWER(i.name) LIKE ? OR LOWER(i.notes) LIKE ? OR LOWER(i.tags_text) LIKE ?)');
       params.push(pat, pat, pat);
     }
 
-    // 多取 3 倍候选再做单目录配额均衡，防止某个 5000 条超大金属库挤掉门/铁门目录
-    const rawRows = d.prepare(`
-      SELECT i.dir, i.payload_json
-      FROM _ai_ids a
-      JOIN items i ON i.id = a.id
-      WHERE ${where.join(' AND ')}
-      ORDER BY a.prio ASC, a.score DESC, i.rating DESC, i.id ASC
-      LIMIT ?
-    `).all(...params, limit * 3);
+    const hasSearchSignals = !!(
+      query || rawKeywords.length || rawTerms.length || coreGroups.length || ucsCatIds.length || targetLibs.length
+    );
+    const sortBy = String(opts.sortBy || '').toLowerCase();
+    const directOrder = sortBy === 'rating'
+      ? 'i.rating DESC, i.duration DESC, i.id ASC'
+      : (sortBy === 'duration'
+        ? 'i.duration DESC, i.id ASC'
+        : (sortBy === 'name'
+          ? 'LOWER(i.name) ASC, i.id ASC'
+          : 'i.rating DESC, i.id ASC'));
 
-    const perDirCap = Math.max(24, Math.ceil(limit / 14));
+    // 3.7.0 纯筛选无关键词查询（如 Copilot "找出评分前5的音效"）：直接查 items 表，避免 JOIN 空 _ai_ids 返回 0 条
+    let rawRows;
+    if (!hasSearchSignals) {
+      rawRows = d.prepare(`
+        SELECT i.dir, i.payload_json
+        FROM items i
+        WHERE ${where.join(' AND ')}
+        ORDER BY ${directOrder}
+        LIMIT ?
+      `).all(...params, limit);
+    } else {
+      const aiOrder = sortBy === 'rating'
+        ? 'i.rating DESC, a.prio ASC, a.score DESC, i.id ASC'
+        : 'a.prio ASC, a.score DESC, i.rating DESC, i.id ASC';
+      // 多取 3 倍候选再做单目录配额均衡，防止某个 5000 条超大金属库挤掉门/铁门目录
+      rawRows = d.prepare(`
+        SELECT i.dir, i.payload_json
+        FROM _ai_ids a
+        JOIN items i ON i.id = a.id
+        WHERE ${where.join(' AND ')}
+        ORDER BY ${aiOrder}
+        LIMIT ?
+      `).all(...params, limit * 3);
+    }
+
+    const perDirCap = (!hasSearchSignals || categoryIds.length) ? limit : Math.max(24, Math.ceil(limit / 14));
     const dirSeen = new Map();
     const picked = [];
     const overflow = [];
@@ -1208,7 +1166,9 @@ function createLibraryDb(getUserDataDir) {
     d.exec('BEGIN');
     try {
       if (type === 'purgeMissing') {
+        const gone = d.prepare('SELECT path FROM items WHERE missing != 0').all().map((x) => x.path);
         const r = d.prepare('DELETE FROM items WHERE missing != 0').run();
+        cascadeDeletePaths(d, gone);
         affected = Number(r.changes) || 0;
       } else if (type === 'clearCategory') {
         const ids = Array.isArray(op.catIds) ? op.catIds.filter(Boolean) : [];
@@ -1227,7 +1187,12 @@ function createLibraryDb(getUserDataDir) {
                 affected++;
               } catch { /* ignore */ }
             }
+            if (hasAnyCatLinks(d)) {
+              const dr = d.prepare(`DELETE FROM category_links WHERE category_id IN (${qs})`).run(...slice);
+              affected += Number(dr.changes) || 0;
+            }
           }
+          hasCatLinksCache = null;
         }
       } else if (type === 'deleteCategoryItems' || type === 'deleteByCategories') {
         const rawIds = Array.isArray(op.catIds) ? op.catIds : (Array.isArray(op.categoryIds) ? op.categoryIds : []);
@@ -1236,20 +1201,33 @@ function createLibraryDb(getUserDataDir) {
           for (let off = 0; off < ids.length; off += 500) {
             const slice = ids.slice(off, off + 500);
             const qs = slice.map(() => '?').join(',');
+            const gone = d.prepare(`SELECT path FROM items WHERE category_id IN (${qs})`).all(...slice).map((x) => x.path);
             const r = d.prepare(`DELETE FROM items WHERE category_id IN (${qs})`).run(...slice);
+            cascadeDeletePaths(d, gone);
             affected += Number(r.changes) || 0;
+            if (hasAnyCatLinks(d)) {
+              d.prepare(`DELETE FROM category_links WHERE category_id IN (${qs})`).run(...slice);
+            }
           }
+          hasCatLinksCache = null;
         }
       } else if (type === 'clearAllUserCategories') {
-        // 3.3.1 清空所有用户分类及其音频（包含任何历史孤儿 category_id），仅保留内置 pinned 分类与未分类条目
+        // 3.3.1 / 3.7.0 清空所有用户分类及其音频并级联清理幽灵频谱/封面/分类链接
         const keepIds = Array.isArray(op.keepCatIds) ? op.keepCatIds.filter(Boolean) : [];
         let r;
+        let gone = [];
         if (keepIds.length) {
           const qs = keepIds.map(() => '?').join(',');
+          gone = d.prepare(`SELECT path FROM items WHERE category_id != '' AND category_id NOT IN (${qs})`).all(...keepIds).map((x) => x.path);
           r = d.prepare(`DELETE FROM items WHERE category_id != '' AND category_id NOT IN (${qs})`).run(...keepIds);
+          if (hasAnyCatLinks(d)) d.prepare(`DELETE FROM category_links WHERE category_id NOT IN (${qs})`).run(...keepIds);
         } else {
+          gone = d.prepare("SELECT path FROM items WHERE category_id != ''").all().map((x) => x.path);
           r = d.prepare("DELETE FROM items WHERE category_id != ''").run();
+          if (hasAnyCatLinks(d)) d.exec('DELETE FROM category_links');
         }
+        cascadeDeletePaths(d, gone);
+        hasCatLinksCache = null;
         affected = Number(r.changes) || 0;
       } else if (type === 'mergeCategories') {
         const fromIds = Array.isArray(op.fromIds) ? op.fromIds.filter(Boolean) : [];
@@ -1269,7 +1247,12 @@ function createLibraryDb(getUserDataDir) {
                 affected++;
               } catch { /* ignore */ }
             }
+            if (hasAnyCatLinks(d)) {
+              d.prepare(`INSERT OR IGNORE INTO category_links(category_id, item_path, added_at) SELECT ?, item_path, added_at FROM category_links WHERE category_id IN (${qs})`).run(toId, ...slice);
+              d.prepare(`DELETE FROM category_links WHERE category_id IN (${qs})`).run(...slice);
+            }
           }
+          hasCatLinksCache = null;
         }
       } else if (type === 'mergeCollections') {
         const fromIds = Array.isArray(op.fromIds) ? op.fromIds.filter(Boolean) : [];
@@ -1300,12 +1283,13 @@ function createLibraryDb(getUserDataDir) {
           const remSet = new Set(ids);
           const where = ids.map(() => 'collections_json LIKE ?').join(' OR ');
           const params = ids.map((id) => `%|${id}|%`);
-          const rows = d.prepare(`SELECT id, payload_json FROM items WHERE ${where}`).all(...params);
+          const rows = d.prepare(`SELECT id, path, payload_json FROM items WHERE ${where}`).all(...params);
           const del = d.prepare('DELETE FROM items WHERE id = ?');
           const upd = d.prepare('UPDATE items SET collections_json = ?, payload_json = ?, updated_at = ? WHERE id = ?');
           const now = Date.now();
           let detached = 0;
           let kept = 0;
+          const gonePaths = [];
           for (const row of rows) {
             try {
               const obj = JSON.parse(row.payload_json);
@@ -1313,6 +1297,7 @@ function createLibraryDb(getUserDataDir) {
               const next = prev.filter((x) => !remSet.has(x));
               if (detachOnlyHere && prev.length > 0 && next.length === 0) {
                 del.run(row.id);
+                if (row.path) gonePaths.push(row.path);
                 detached++;
               } else {
                 obj.collections = next;
@@ -1323,6 +1308,7 @@ function createLibraryDb(getUserDataDir) {
               affected++;
             } catch { /* ignore */ }
           }
+          if (gonePaths.length) cascadeDeletePaths(d, gonePaths);
           d.exec('COMMIT');
           invalidateQueryCache();
           const remaining = Number(d.prepare('SELECT COUNT(*) AS c FROM items').get().c) || 0;
@@ -1390,9 +1376,138 @@ function createLibraryDb(getUserDataDir) {
               upd.run(newP, nName, nDir, JSON.stringify(obj), now, row.id);
               try { updSpec.run(newP, oldP); } catch { /* ignore */ }
               try { updArt.run(newP, oldP); } catch { /* ignore */ }
+              if (hasAnyCatLinks(d)) {
+                try { d.prepare('UPDATE OR IGNORE category_links SET item_path = ? WHERE item_path = ?').run(newP, oldP); } catch { /* ignore */ }
+              }
+              try { d.prepare('UPDATE OR IGNORE subclips SET parent_path = ?, updated_at = ? WHERE parent_path = ?').run(newP, now, oldP); } catch { /* ignore */ }
               affected++;
             } catch { /* ignore */ }
           }
+        }
+      } else if (type === 'setRatingByScope') {
+        const now = Date.now();
+        const upd = d.prepare('UPDATE items SET rating = ?, payload_json = ?, updated_at = ? WHERE id = ?');
+        const prevRatings = [];
+        if (Array.isArray(op.pairs) && op.pairs.length) {
+          const sel = d.prepare('SELECT id, path, rating, payload_json FROM items WHERE path = ?');
+          for (const pair of op.pairs) {
+            const p = String(pair?.path || '');
+            if (!p) continue;
+            const rVal = Math.max(0, Math.min(5, Math.round(Number(pair?.rating) || 0)));
+            const row = sel.get(p);
+            if (!row) continue;
+            try {
+              const obj = JSON.parse(row.payload_json);
+              obj.rating = rVal;
+              upd.run(rVal, JSON.stringify(obj), now, row.id);
+              affected++;
+            } catch { /* ignore */ }
+          }
+        } else {
+          const rVal = Math.max(0, Math.min(5, Math.round(Number(op.rating) || 0)));
+          const catIds = Array.isArray(op.catIds) ? op.catIds.filter(Boolean) : [];
+          const paths = Array.isArray(op.paths) ? op.paths.filter(Boolean) : [];
+          const seenId = new Set();
+          const applyRows = (rows) => {
+            for (const row of rows) {
+              if (seenId.has(row.id)) continue;
+              seenId.add(row.id);
+              try {
+                const obj = JSON.parse(row.payload_json);
+                const oldR = Number(obj.rating ?? row.rating) || 0;
+                if (prevRatings.length < 4000) prevRatings.push({ path: row.path, rating: oldR });
+                obj.rating = rVal;
+                upd.run(rVal, JSON.stringify(obj), now, row.id);
+                affected++;
+              } catch { /* ignore */ }
+            }
+          };
+          for (let off = 0; off < catIds.length; off += 450) {
+            const sl = catIds.slice(off, off + 450);
+            const qs = sl.map(() => '?').join(',');
+            applyRows(d.prepare(`SELECT id, path, rating, payload_json FROM items WHERE category_id IN (${qs})`).all(...sl));
+          }
+          for (let off = 0; off < paths.length; off += 450) {
+            const sl = paths.slice(off, off + 450);
+            const qs = sl.map(() => '?').join(',');
+            applyRows(d.prepare(`SELECT id, path, rating, payload_json FROM items WHERE path IN (${qs})`).all(...sl));
+          }
+        }
+        d.exec('COMMIT');
+        invalidateQueryCache();
+        const remaining = Number(d.prepare('SELECT COUNT(*) AS c FROM items').get().c) || 0;
+        return { ok: true, affected, remaining, prevRatings };
+      } else if (type === 'setNotesUcsByScope') {
+        const now = Date.now();
+        const hasNotes = typeof op.notes === 'string';
+        const appendNotes = !!op.appendNotes;
+        const ucsCatId = typeof op.ucsCatId === 'string' ? op.ucsCatId.trim() : '';
+        const ucsCat = typeof op.ucsCat === 'string' ? op.ucsCat.trim() : '';
+        const catIds = Array.isArray(op.catIds) ? op.catIds.filter(Boolean) : [];
+        const paths = Array.isArray(op.paths) ? op.paths.filter(Boolean) : [];
+        const upd = d.prepare('UPDATE items SET notes = ?, ucs_cat_id = ?, ucs_cat = ?, payload_json = ?, updated_at = ? WHERE id = ?');
+        const seenId = new Set();
+        const applyRows = (rows) => {
+          for (const row of rows) {
+            if (seenId.has(row.id)) continue;
+            seenId.add(row.id);
+            try {
+              const obj = JSON.parse(row.payload_json);
+              if (hasNotes) {
+                const prevN = String(obj.notes || '').trim();
+                obj.notes = (appendNotes && prevN) ? `${prevN} ${op.notes.trim()}`.trim() : op.notes.trim();
+              }
+              if (ucsCatId) {
+                obj.ucsCatId = ucsCatId;
+                if (!obj.ucs || typeof obj.ucs !== 'object') obj.ucs = {};
+                obj.ucs.catId = ucsCatId;
+                if (ucsCat) obj.ucs.category = ucsCat;
+              }
+              upd.run(String(obj.notes || ''), String(obj.ucsCatId || row.ucs_cat_id || ''), String(obj.ucs?.category || row.ucs_cat || ''), JSON.stringify(obj), now, row.id);
+              affected++;
+            } catch { /* ignore */ }
+          }
+        };
+        for (let off = 0; off < catIds.length; off += 450) {
+          const sl = catIds.slice(off, off + 450);
+          const qs = sl.map(() => '?').join(',');
+          applyRows(d.prepare(`SELECT id, notes, ucs_cat_id, ucs_cat, payload_json FROM items WHERE category_id IN (${qs})`).all(...sl));
+        }
+        for (let off = 0; off < paths.length; off += 450) {
+          const sl = paths.slice(off, off + 450);
+          const qs = sl.map(() => '?').join(',');
+          applyRows(d.prepare(`SELECT id, notes, ucs_cat_id, ucs_cat, payload_json FROM items WHERE path IN (${qs})`).all(...sl));
+        }
+      } else if (type === 'linkItemsToCategory') {
+        const catId = String(op.catId || '').trim();
+        const paths = Array.isArray(op.paths) ? [...new Set(op.paths.filter(Boolean))] : [];
+        if (catId && paths.length) {
+          const ins = d.prepare('INSERT OR IGNORE INTO category_links(category_id, item_path, added_at) VALUES (?, ?, ?)');
+          const selCat = d.prepare('SELECT category_id FROM items WHERE path = ?');
+          const now = Date.now();
+          for (const p of paths) {
+            const existing = selCat.get(p);
+            if (!existing) continue;
+            if (String(existing.category_id || '') === catId) continue;
+            const r = ins.run(catId, p, now);
+            affected += Number(r.changes) || 0;
+          }
+          if (affected > 0) hasCatLinksCache = true;
+        }
+      } else if (type === 'unlinkItemsFromCategory') {
+        const catId = String(op.catId || '').trim();
+        const paths = Array.isArray(op.paths) ? op.paths.filter(Boolean) : [];
+        if (catId && paths.length) {
+          const del = d.prepare('DELETE FROM category_links WHERE category_id = ? AND item_path = ?');
+          for (const p of paths) {
+            const r = del.run(catId, p);
+            affected += Number(r.changes) || 0;
+          }
+          hasCatLinksCache = null;
+        } else if (catId && op.allInCat) {
+          const r = d.prepare('DELETE FROM category_links WHERE category_id = ?').run(catId);
+          affected += Number(r.changes) || 0;
+          hasCatLinksCache = null;
         }
       }
       d.exec('COMMIT');
@@ -1412,6 +1527,7 @@ function createLibraryDb(getUserDataDir) {
     const kv = payload?.kv && typeof payload.kv === 'object' ? payload.kv : null;
     const allowEmpty = payload?.allowEmpty === true;
     const insertOnly = payload?.insertOnly === true;
+    const metaOnly = payload?.metaOnly === true && deletes.length === 0 && !insertOnly;
     const validCatIds = Array.isArray(payload?.validCatIds) ? payload.validCatIds : null;
 
     const prevCount = d.prepare('SELECT COUNT(*) AS c FROM items').get().c;
@@ -1429,6 +1545,7 @@ function createLibraryDb(getUserDataDir) {
         for (const p of deletes) {
           if (p) delItem.run(p);
         }
+        cascadeDeletePaths(d, deletes);
       }
       if (upserts.length) {
         if (insertOnly) {
@@ -1446,7 +1563,10 @@ function createLibraryDb(getUserDataDir) {
       try { d.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
-    if ((insertOnly ? (inserted > 0 || rebound > 0) : upserts.length > 0) || deletes.length) invalidateQueryCache();
+    if ((insertOnly ? (inserted > 0 || rebound > 0) : upserts.length > 0) || deletes.length) {
+      if (metaOnly) invalidateQueryCacheForMetaOnly();
+      else invalidateQueryCache();
+    }
     const nextCount = d.prepare('SELECT COUNT(*) AS c FROM items').get().c;
     return { ok: true, count: nextCount, upserted: inserted, inserted, skipped, rebound, deleted: deletes.length };
   }
@@ -1478,12 +1598,23 @@ function createLibraryDb(getUserDataDir) {
   }
 
   function ftsSearch(query, limit = 5000) {
-    const q = String(query || '').trim();
+    const q = stripSearchNoise(query);
     if (!q) return [];
     const d = open();
-    // Sanitize tokens into safe FTS5 prefix terms: "gun shot" -> "gun"* "shot"*
-    const tokens = q.replace(/["'()*^:]/g, ' ').split(/\s+/).filter(Boolean).slice(0, 12);
+    const useSearchFts = searchFtsReadyCache === true || isSearchFtsReady(d);
+    const tokens = q.split(/\s+/).filter(Boolean).slice(0, 12);
     if (!tokens.length) return [];
+    if (useSearchFts) {
+      const parsed = tokens.map((t) => splitSearchAltsHelper([t], false, true)).filter((g) => g.fts.length);
+      if (!parsed.length) return [];
+      const matchExpr = parsed.map((g) => `(${g.fts.join(' OR ')})`).join(' AND ');
+      try {
+        const rows = d.prepare('SELECT i.path FROM items_search_fts f JOIN items i ON i.id = f.rowid WHERE items_search_fts MATCH ? LIMIT ?').all(matchExpr, Math.max(1, Math.min(50000, limit | 0)));
+        return rows.map((r) => r.path);
+      } catch {
+        return [];
+      }
+    }
     const matchExpr = tokens.map((t) => `"${t}"*`).join(' ');
     try {
       const rows = d.prepare('SELECT i.path FROM items_fts f JOIN items i ON i.id = f.rowid WHERE items_fts MATCH ? LIMIT ?').all(matchExpr, Math.max(1, Math.min(50000, limit | 0)));
@@ -1683,7 +1814,8 @@ function createLibraryDb(getUserDataDir) {
     const tDur = Number(target.duration) || 0;
     const tPath = String(target.path || '');
     const excludeSet = opts.excludePaths instanceof Set ? opts.excludePaths : null;
-    const stmt = d.prepare('SELECT path, duration, vec, centroid, rolloff, flatness, transient FROM spectral_features WHERE algo_ver = 2');
+    // 3.7.0 INNER JOIN items 彻底隔离任何历史幽灵向量，杜绝已删素材挤爆「找听感相似」返回 0 条
+    const stmt = d.prepare('SELECT s.path, s.duration, s.vec, s.centroid, s.rolloff, s.flatness, s.transient FROM spectral_features s INNER JOIN items i ON i.path = s.path WHERE s.algo_ver = 2 AND i.missing = 0');
     const top = [];
     let worstScore = minScore;
     const alignedCopy = new Uint8Array(144);
@@ -1836,15 +1968,18 @@ function createLibraryDb(getUserDataDir) {
     return moved;
   }
 
-  /** 3.6.0 后台低优先级补齐未分析（时长/大小/指纹缺失）条目 */
+  /** 3.6.0 / 3.7.0 后台低优先级补齐未分析条目（彻底过滤 0 B 文件与 macOS ._ AppleDouble 幽灵文件） */
   function getUnanalyzedPaths(limit = 32, opts = {}) {
     const d = open();
     const n = Math.max(1, Math.min(200, Number(limit) || 32));
     const needSig = !!(opts && opts.needSig);
-    const sql = needSig
-      ? "SELECT path FROM items WHERE missing = 0 AND (duration <= 0 OR size <= 0 OR audio_sig = '' OR audio_sig IS NULL) ORDER BY (duration <= 0 OR size <= 0) DESC, added_at DESC LIMIT ?"
-      : 'SELECT path FROM items WHERE missing = 0 AND (duration <= 0 OR size <= 0) ORDER BY added_at DESC LIMIT ?';
-    return d.prepare(sql).all(n).map((r) => r.path).filter(Boolean);
+    const ghostGuard = "AND size > 0 AND name NOT LIKE '._%' AND path NOT LIKE '%\\._%' AND path NOT LIKE '%/._%'";
+    if (needSig) {
+      return d.prepare(`SELECT path FROM items WHERE missing = 0 ${ghostGuard} AND (duration <= 0 OR audio_sig = '' OR audio_sig IS NULL) ORDER BY (duration <= 0) DESC, added_at DESC LIMIT ?`)
+        .all(n).map((r) => r.path).filter(Boolean);
+    }
+    return d.prepare(`SELECT path FROM items WHERE missing = 0 ${ghostGuard} AND duration <= 0 LIMIT ?`)
+      .all(n).map((r) => r.path).filter(Boolean);
   }
 
   /** 3.6.0 批量写入纯音频载荷指纹（不重写整行 JSON，极速落盘） */
@@ -2005,15 +2140,17 @@ function createLibraryDb(getUserDataDir) {
       cursor = nextCursor;
     }
 
+    const anyMissing = !!d.prepare('SELECT 1 FROM items WHERE missing = 1 LIMIT 1').get();
+    const anyOnline = !!d.prepare('SELECT 1 FROM items WHERE missing = 0 LIMIT 1').get();
     const stSampleAsc = d.prepare('SELECT path FROM items WHERE path >= ? AND path < ? ORDER BY path ASC LIMIT ?');
     const stSampleDesc = d.prepare('SELECT path FROM items WHERE path >= ? AND path < ? ORDER BY path DESC LIMIT ?');
-    const stSampleOk = d.prepare('SELECT path FROM items WHERE path >= ? AND path < ? AND missing = 0 LIMIT ?');
+    const stSampleOk = d.prepare('SELECT path FROM items WHERE missing = 0 AND path >= ? AND path < ? LIMIT ?');
     const stSamplePosixAsc = d.prepare("SELECT path FROM items WHERE path >= '/' AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') ORDER BY path ASC LIMIT ?");
     const stSamplePosixDesc = d.prepare("SELECT path FROM items WHERE path >= '/' AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') ORDER BY path DESC LIMIT ?");
-    const stHasMiss = d.prepare('SELECT 1 FROM items WHERE path >= ? AND path < ? AND missing != 0 LIMIT 1');
-    const stHasMissPosix = d.prepare("SELECT 1 FROM items WHERE path >= '/' AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') AND missing != 0 LIMIT 1");
-    const stHasOk = d.prepare('SELECT 1 FROM items WHERE path >= ? AND path < ? AND missing = 0 LIMIT 1');
-    const stHasOkPosix = d.prepare("SELECT 1 FROM items WHERE path >= '/' AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') AND missing = 0 LIMIT 1");
+    const stHasMiss = d.prepare('SELECT 1 FROM items WHERE missing = 1 AND path >= ? AND path < ? LIMIT 1');
+    const stHasMissPosix = d.prepare("SELECT 1 FROM items WHERE missing = 1 AND path >= '/' AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') LIMIT 1");
+    const stHasOk = d.prepare('SELECT 1 FROM items WHERE missing = 0 AND path >= ? AND path < ? LIMIT 1');
+    const stHasOkPosix = d.prepare("SELECT 1 FROM items WHERE missing = 0 AND path >= '/' AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') LIMIT 1");
 
     const out = [];
     for (const rec of map.values()) {
@@ -2035,14 +2172,14 @@ function createLibraryDb(getUserDataDir) {
           pushSamples(headRows, 12);
           const tailRows = rp.posixRoot ? stSamplePosixDesc.all(4) : stSampleDesc.all(rp.raw, rp.bound, 4);
           pushSamples(tailRows, 12);
-          if (!rp.posixRoot && rec.samplePaths.length < 12) {
+          if (anyOnline && !rp.posixRoot && rec.samplePaths.length < 12) {
             pushSamples(stSampleOk.all(rp.raw, rp.bound, 4), 12);
           }
         }
-        if (!rec.hasMissing) {
+        if (anyMissing && !rec.hasMissing) {
           rec.hasMissing = !!(rp.posixRoot ? stHasMissPosix.get() : stHasMiss.get(rp.raw, rp.bound));
         }
-        if (!rec.hasOnline) {
+        if (anyOnline && !rec.hasOnline) {
           rec.hasOnline = !!(rp.posixRoot ? stHasOkPosix.get() : stHasOk.get(rp.raw, rp.bound));
         }
       }
@@ -2057,32 +2194,45 @@ function createLibraryDb(getUserDataDir) {
     return out;
   }
 
-  /** 3.6.2 分片更新单盘 missing 状态（每片 <= 5000 行，耗时 < 25ms，配合事件循环让步彻底杜绝主进程未响应） */
-  function syncDriveMissingStep(rawPrefixes = [], targetMissing = 1, limit = 5000) {
+  /** 3.6.2 / 3.7.0 分片游标更新单盘 missing 状态（O(N) 覆盖索引键集游标推进，14 万条重连零卡顿） */
+  function syncDriveMissingStep(rawPrefixes = [], targetMissing = 1, limit = 5000, cursorState = null) {
     const d = open();
     const list = Array.isArray(rawPrefixes) ? rawPrefixes : [];
     if (!list.length) return 0;
     const lim = Math.max(200, Math.min(20000, Number(limit) || 5000));
     const want = targetMissing ? 1 : 0;
     const now = Date.now();
-    const stRange = want
-      ? d.prepare('UPDATE items SET missing = 1, updated_at = ? WHERE id IN (SELECT id FROM items WHERE path >= ? AND path < ? AND missing = 0 LIMIT ?)')
-      : d.prepare('UPDATE items SET missing = 0, updated_at = ? WHERE id IN (SELECT id FROM items WHERE path >= ? AND path < ? AND missing != 0 LIMIT ?)');
-    const stPosix = want
-      ? d.prepare("UPDATE items SET missing = 1, updated_at = ? WHERE id IN (SELECT id FROM items WHERE path >= '/' AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') AND missing = 0 LIMIT ?)")
-      : d.prepare("UPDATE items SET missing = 0, updated_at = ? WHERE id IN (SELECT id FROM items WHERE path >= '/' AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') AND missing != 0 LIMIT ?)");
+    const cur = (cursorState && typeof cursorState === 'object') ? cursorState : { prefixIdx: 0, afterPath: '' };
+    if (!Number.isInteger(cur.prefixIdx) || cur.prefixIdx < 0) cur.prefixIdx = 0;
+    if (typeof cur.afterPath !== 'string') cur.afterPath = '';
+
+    const missCond = want ? 'missing = 0' : 'missing = 1';
+    const stRangeFirst = d.prepare(`SELECT id, path FROM items WHERE ${missCond} AND path >= ? AND path < ? ORDER BY path ASC LIMIT ?`);
+    const stRangeNext = d.prepare(`SELECT id, path FROM items WHERE ${missCond} AND path > ? AND path < ? ORDER BY path ASC LIMIT ?`);
+    const stPosixFirst = d.prepare(`SELECT id, path FROM items WHERE ${missCond} AND path >= '/' AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') ORDER BY path ASC LIMIT ?`);
+    const stPosixNext = d.prepare(`SELECT id, path FROM items WHERE ${missCond} AND path > ? AND path < '0' AND NOT (path >= '/Volumes/' AND path < '/Volumes0') ORDER BY path ASC LIMIT ?`);
+    const stUpd = d.prepare('UPDATE items SET missing = ?, updated_at = ? WHERE id = ?');
+
     let totalChanges = 0;
     let remaining = lim;
     d.exec('BEGIN');
     try {
-      for (const rp of list) {
-        if (remaining <= 0) break;
-        const info = rp.posixRoot
-          ? stPosix.run(now, remaining)
-          : stRange.run(now, rp.raw, rp.bound, remaining);
-        const ch = Number(info && info.changes) || 0;
-        totalChanges += ch;
-        remaining -= ch;
+      while (cur.prefixIdx < list.length && remaining > 0) {
+        const rp = list[cur.prefixIdx];
+        const rows = rp.posixRoot
+          ? (cur.afterPath ? stPosixNext.all(cur.afterPath, remaining) : stPosixFirst.all(remaining))
+          : (cur.afterPath ? stRangeNext.all(cur.afterPath, rp.bound, remaining) : stRangeFirst.all(rp.raw, rp.bound, remaining));
+        for (let i = 0; i < rows.length; i++) {
+          stUpd.run(want, now, rows[i].id);
+        }
+        totalChanges += rows.length;
+        remaining -= rows.length;
+        if (rows.length > 0 && remaining <= 0) {
+          cur.afterPath = String(rows[rows.length - 1].path || '');
+        } else {
+          cur.prefixIdx += 1;
+          cur.afterPath = '';
+        }
       }
       d.exec('COMMIT');
     } catch (e) {
@@ -2153,8 +2303,9 @@ function createLibraryDb(getUserDataDir) {
       for (const root of offList) {
         const drv = drvByNorm.get(String(root).toUpperCase());
         if (drv) {
+          const cur = {};
           while (true) {
-            const ch = syncDriveMissingStep(drv.rawPrefixes, 1, 10000);
+            const ch = syncDriveMissingStep(drv.rawPrefixes, 1, 10000, cur);
             markedMissing += ch;
             if (ch < 10000) break;
           }
@@ -2163,8 +2314,9 @@ function createLibraryDb(getUserDataDir) {
       for (const root of onList) {
         const drv = drvByNorm.get(String(root).toUpperCase());
         if (drv) {
+          const cur = {};
           while (true) {
-            const ch = syncDriveMissingStep(drv.rawPrefixes, 0, 10000);
+            const ch = syncDriveMissingStep(drv.rawPrefixes, 0, 10000, cur);
             markedFound += ch;
             if (ch < 10000) break;
           }
@@ -2176,13 +2328,189 @@ function createLibraryDb(getUserDataDir) {
     return { ok: true, markedMissing, markedFound, totalMissing };
   }
 
-  /** 3.6.0 / 3.6.2 导出指定盘符/根目录的便携档案（全部转相对路径，携带稳定 driveUid 与版本号，跨 A→B→C 多机不冲突） */
+  /** 3.7.0 检查本机数据库是否完整载入合并过指定 driveUid（防未完整加载大盘时反向覆盖 .sbcat） */
+  function hasLoadedDriveUid(driveUid, minItemCount = 0) {
+    const uid = String(driveUid || '').trim();
+    if (!uid) return false;
+    const d = open();
+    const kv = readAllKv(d);
+    const pd = kv.portableDrives && typeof kv.portableDrives === 'object' ? kv.portableDrives[uid] : null;
+    if (!pd) return false;
+    if (pd.fullLoaded === true) {
+      const loadedCnt = Number(pd.loadedItemCount) || 0;
+      if (minItemCount <= 0 || loadedCnt >= minItemCount) return true;
+    }
+    return false;
+  }
+
+  /** 3.7.0 按 rel 相对路径将新导出档案增量合并进既有盘根档案（绝不因部分子目录导入而丢失大盘其余条目） */
+  function mergeCatalogDocs(prevCat, nextCat) {
+    if (!prevCat || !Array.isArray(prevCat.items)) return nextCat;
+    if (!nextCat || !Array.isArray(nextCat.items)) return prevCat;
+
+    const mergedCats = [];
+    const catIds = new Set();
+    const catByParentName = new Map();
+    const pushCat = (c, remap) => {
+      if (!c || !c.id) return null;
+      const parentMapped = c.parentId && remap ? (remap.get(c.parentId) || c.parentId) : (c.parentId || null);
+      const key = `${parentMapped || ''}||${String(c.name || '').toLowerCase()}`;
+      if (catByParentName.has(key)) {
+        const hit = catByParentName.get(key);
+        if (remap) remap.set(c.id, hit);
+        return hit;
+      }
+      let id = c.id;
+      if (catIds.has(id)) {
+        id = `cat_m_${crypto.randomBytes(4).toString('hex')}`;
+      }
+      catIds.add(id);
+      catByParentName.set(key, id);
+      mergedCats.push({ ...c, id, parentId: parentMapped || null });
+      if (remap) remap.set(c.id, id);
+      return id;
+    };
+
+    for (const c of (Array.isArray(prevCat.categories) ? prevCat.categories : [])) pushCat(c, null);
+    const nextCatRemap = new Map();
+    const nextCatById = new Map((Array.isArray(nextCat.categories) ? nextCat.categories : []).map((c) => [c.id, c]));
+    const ensureNextCat = (cid, depth = 0) => {
+      if (!cid || depth > 24) return null;
+      if (nextCatRemap.has(cid)) return nextCatRemap.get(cid);
+      const node = nextCatById.get(cid);
+      if (!node) return cid;
+      if (node.parentId) ensureNextCat(node.parentId, depth + 1);
+      return pushCat(node, nextCatRemap);
+    };
+    for (const c of (Array.isArray(nextCat.categories) ? nextCat.categories : [])) ensureNextCat(c.id, 0);
+
+    const mergedCols = [];
+    const colIds = new Set();
+    const colByName = new Map();
+    const nextColRemap = new Map();
+    for (const c of (Array.isArray(prevCat.collections) ? prevCat.collections : [])) {
+      if (!c || !c.id) continue;
+      colIds.add(c.id);
+      colByName.set(String(c.name || '').toLowerCase(), c.id);
+      mergedCols.push({ ...c });
+    }
+    for (const c of (Array.isArray(nextCat.collections) ? nextCat.collections : [])) {
+      if (!c || !c.id) continue;
+      const hit = colByName.get(String(c.name || '').toLowerCase());
+      if (hit) { nextColRemap.set(c.id, hit); continue; }
+      let id = c.id;
+      if (colIds.has(id)) id = `col_m_${crypto.randomBytes(4).toString('hex')}`;
+      colIds.add(id);
+      colByName.set(String(c.name || '').toLowerCase(), id);
+      nextColRemap.set(c.id, id);
+      mergedCols.push({ ...c, id });
+    }
+
+    const normRel = (r) => String(r || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    const byRel = new Map();
+    const orderedRels = [];
+    for (const it of prevCat.items) {
+      if (!it || !it.rel) continue;
+      const k = normRel(it.rel);
+      if (!k || byRel.has(k)) continue;
+      byRel.set(k, { ...it });
+      orderedRels.push(k);
+    }
+
+    const unionStrArr = (a, b) => {
+      const s = new Set([...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])].filter(Boolean));
+      return s.size ? [...s] : undefined;
+    };
+
+    for (const raw of nextCat.items) {
+      if (!raw || !raw.rel) continue;
+      const k = normRel(raw.rel);
+      if (!k) continue;
+      const mappedCat = raw.categoryId ? (nextCatRemap.get(raw.categoryId) || raw.categoryId) : null;
+      const mappedCols = Array.isArray(raw.collections) && raw.collections.length
+        ? [...new Set(raw.collections.map((cid) => nextColRemap.get(cid) || cid).filter(Boolean))]
+        : undefined;
+      const prev = byRel.get(k);
+      if (!prev) {
+        byRel.set(k, { ...raw, categoryId: mappedCat, ...(mappedCols ? { collections: mappedCols } : {}) });
+        orderedRels.push(k);
+      } else {
+        const nextNewer = (Number(raw.updatedAt) || 0) >= (Number(prev.updatedAt) || 0);
+        const merged = {
+          ...prev,
+          ...(nextNewer ? raw : {}),
+          rel: prev.rel,
+          categoryId: (nextNewer && mappedCat) ? mappedCat : (prev.categoryId || mappedCat || null),
+          collections: unionStrArr(prev.collections, mappedCols),
+          fav: (prev.fav || raw.fav) ? 1 : 0,
+          tags: unionStrArr(prev.tags, raw.tags),
+          ucsCats: unionStrArr(prev.ucsCats, raw.ucsCats),
+          ucsTags: unionStrArr(prev.ucsTags, raw.ucsTags),
+          rating: nextNewer ? (Number(raw.rating) || Number(prev.rating) || 0) : (Number(prev.rating) || Number(raw.rating) || 0),
+          notes: nextNewer ? (raw.notes || prev.notes || '') : (prev.notes || raw.notes || ''),
+          updatedAt: Math.max(Number(prev.updatedAt) || 0, Number(raw.updatedAt) || 0)
+        };
+        if (!merged.collections) delete merged.collections;
+        if (!merged.tags) delete merged.tags;
+        if (!merged.ucsCats) delete merged.ucsCats;
+        if (!merged.ucsTags) delete merged.ucsTags;
+        byRel.set(k, merged);
+      }
+    }
+
+    const linkSeen = new Set();
+    const mergedLinks = [];
+    for (const l of (Array.isArray(prevCat.categoryLinks) ? prevCat.categoryLinks : [])) {
+      if (!l || !l.rel || !l.categoryId) continue;
+      const lk = `${l.categoryId}||${normRel(l.rel)}`;
+      if (linkSeen.has(lk)) continue;
+      linkSeen.add(lk);
+      mergedLinks.push({ rel: l.rel, categoryId: l.categoryId, addedAt: Number(l.addedAt) || 0 });
+    }
+    for (const l of (Array.isArray(nextCat.categoryLinks) ? nextCat.categoryLinks : [])) {
+      if (!l || !l.rel || !l.categoryId) continue;
+      const mappedCid = nextCatRemap.get(l.categoryId) || l.categoryId;
+      const lk = `${mappedCid}||${normRel(l.rel)}`;
+      if (linkSeen.has(lk)) continue;
+      linkSeen.add(lk);
+      mergedLinks.push({ rel: l.rel, categoryId: mappedCid, addedAt: Number(l.addedAt) || 0 });
+    }
+
+    const mergeHistList = (a, b) => {
+      const seen = new Set();
+      const out = [];
+      for (const x of [...(Array.isArray(b) ? b : []), ...(Array.isArray(a) ? a : [])]) {
+        const k = String(x?.id || `${x?.q || x?.name || x?.text || x || ''}||${x?.mode || ''}`).toLowerCase();
+        if (k && !seen.has(k)) { seen.add(k); out.push(x); }
+      }
+      return out.slice(0, 60);
+    };
+
+    const mergedItems = orderedRels.map((k) => byRel.get(k));
+    return {
+      ...nextCat,
+      driveUid: prevCat.driveUid || nextCat.driveUid || '',
+      schemaVersion: 3,
+      itemCount: mergedItems.length,
+      categoryCount: mergedCats.length,
+      categories: mergedCats,
+      collections: mergedCols,
+      categoryLinks: mergedLinks,
+      aiHistory: mergeHistList(prevCat.aiHistory, nextCat.aiHistory),
+      aiSaved: mergeHistList(prevCat.aiSaved, nextCat.aiSaved),
+      items: mergedItems
+    };
+  }
+
+  /** 3.6.0 / 3.7.0 导出指定盘符/根目录的便携档案（完整含 fav / tags / ucsCats / category_links，全部转相对路径） */
   function exportDriveCatalog(drivePrefix, opts = {}) {
     const d = open();
-    let normPrefix = String(drivePrefix || '').replace(/\//g, '\\');
-    if (/^[A-Za-z]:$/.test(normPrefix)) normPrefix += '\\';
-    if (normPrefix && !normPrefix.endsWith('\\') && !normPrefix.endsWith('/')) normPrefix += '\\';
-    const loPrefix = normPrefix.toLowerCase();
+    const rawPre = String(drivePrefix || '').trim();
+    const isPosixPre = rawPre.startsWith('/');
+    let normPrefix = isPosixPre ? rawPre.replace(/\\/g, '/') : rawPre.replace(/\//g, '\\');
+    if (!isPosixPre && /^[A-Za-z]:$/.test(normPrefix)) normPrefix += '\\';
+    if (normPrefix && !normPrefix.endsWith('\\') && !normPrefix.endsWith('/')) normPrefix += (isPosixPre ? '/' : '\\');
+    const loPrefix = normPrefix.replace(/\\/g, '/').toLowerCase();
     const kv = readAllKv(d);
     const allCats = Array.isArray(kv.categories) ? kv.categories : [];
     const catById = new Map(allCats.map((c) => [c.id, c]));
@@ -2191,19 +2519,30 @@ function createLibraryDb(getUserDataDir) {
 
     const usedCatIds = new Set();
     const usedColIds = new Set();
+    const markCatChain = (catId) => {
+      let cur = catId;
+      let guard = 0;
+      while (cur && !usedCatIds.has(cur) && guard++ < 32) {
+        usedCatIds.add(cur);
+        const c = catById.get(cur);
+        cur = c ? c.parentId : null;
+      }
+    };
+
     const items = [];
-    const st = d.prepare('SELECT path, category_id, audio_sig, updated_at, payload_json FROM items');
+    const st = d.prepare('SELECT path, category_id, fav, audio_sig, updated_at, payload_json FROM items');
     for (const r of st.iterate()) {
       const full = String(r.path || '');
-      const fullNorm = full.replace(/\//g, '\\');
-      if (loPrefix && !fullNorm.toLowerCase().startsWith(loPrefix)) continue;
-      const rel = fullNorm.slice(normPrefix.length).replace(/\\/g, '/').replace(/^\/+/, '');
+      const fullSlash = full.replace(/\\/g, '/');
+      if (loPrefix && !fullSlash.toLowerCase().startsWith(loPrefix)) continue;
+      const rel = fullSlash.slice(loPrefix.length).replace(/^\/+/, '');
       if (!rel) continue;
       let obj;
       try { obj = JSON.parse(r.payload_json); } catch { continue; }
       if (!obj) continue;
       const effectiveCatId = (r.category_id && String(r.category_id)) || obj.categoryId || null;
       const updatedAt = Number(r.updated_at || obj.updatedAt || obj.addedAt) || 0;
+      const isFav = (Number(r.fav) || (obj.fav ? 1 : 0)) ? 1 : 0;
       const entry = {
         rel,
         name: obj.name || path.basename(full),
@@ -2214,9 +2553,12 @@ function createLibraryDb(getUserDataDir) {
         categoryId: effectiveCatId,
         collections: Array.isArray(obj.collections) && obj.collections.length ? obj.collections : undefined,
         rating: Number(obj.rating) || 0,
+        fav: isFav,
+        tags: Array.isArray(obj.tags) && obj.tags.length ? obj.tags : undefined,
         notes: obj.notes || '',
         ucsCatId: obj.ucsCatId || null,
         ucsTags: Array.isArray(obj.ucsTags) && obj.ucsTags.length ? obj.ucsTags : undefined,
+        ucsCats: Array.isArray(obj.ucsCats) && obj.ucsCats.length ? obj.ucsCats : undefined,
         ucs: obj.ucs || null,
         trim: obj.trim || null,
         fade: obj.fade || null,
@@ -2228,17 +2570,24 @@ function createLibraryDb(getUserDataDir) {
         meta: obj.meta || null
       };
       items.push(entry);
-      if (entry.categoryId) {
-        let cur = entry.categoryId;
-        let guard = 0;
-        while (cur && !usedCatIds.has(cur) && guard++ < 32) {
-          usedCatIds.add(cur);
-          const c = catById.get(cur);
-          cur = c ? c.parentId : null;
-        }
-      }
+      if (entry.categoryId) markCatChain(entry.categoryId);
       if (entry.collections) {
         for (const cid of entry.collections) usedColIds.add(cid);
+      }
+    }
+
+    // 3.7.0 导出该盘关联的 category_links（跨分类挂载）
+    const categoryLinks = [];
+    if (hasAnyCatLinks(d)) {
+      const stLinks = d.prepare('SELECT category_id, item_path, added_at FROM category_links');
+      for (const lr of stLinks.iterate()) {
+        const full = String(lr.item_path || '');
+        const fullSlash = full.replace(/\\/g, '/');
+        if (loPrefix && !fullSlash.toLowerCase().startsWith(loPrefix)) continue;
+        const rel = fullSlash.slice(loPrefix.length).replace(/^\/+/, '');
+        if (!rel || !lr.category_id) continue;
+        categoryLinks.push({ rel, categoryId: String(lr.category_id), addedAt: Number(lr.added_at) || 0 });
+        markCatChain(String(lr.category_id));
       }
     }
 
@@ -2262,11 +2611,11 @@ function createLibraryDb(getUserDataDir) {
 
     return {
       format: 'soundbin-portable-catalog',
-      schemaVersion: 2,
+      schemaVersion: 3,
       driveUid,
       revision,
       lineage,
-      appVersion: String(opts.appVersion || '3.6.3'),
+      appVersion: String(opts.appVersion || '3.7.0'),
       createdAt,
       deviceName: String(opts.deviceName || ''),
       sourcePrefix: normPrefix,
@@ -2274,23 +2623,26 @@ function createLibraryDb(getUserDataDir) {
       categoryCount: categories.length,
       categories,
       collections,
+      categoryLinks,
       aiHistory: includeHistory && Array.isArray(kv.aiHistory) ? kv.aiHistory.slice(0, 60) : [],
       aiSaved: includeHistory && Array.isArray(kv.aiSaved) ? kv.aiSaved.slice(0, 60) : [],
       items
     };
   }
 
-  /** 3.6.0 / 3.6.2 将移动硬盘便携档案无损合并到当前设备 SQLite（支持盘符变动自动重链 + 多机 A→B→C 按时间/版本防打架 + 清理空幽灵分类） */
+  /** 3.6.0 / 3.7.0 将移动硬盘便携档案无损合并到当前设备 SQLite（轻量预读降内存 85% + 完整还原 fav/tags/ucsCats/category_links） */
   function importDriveCatalog(catalog, mountPrefix, opts = {}) {
     if (!catalog || catalog.format !== 'soundbin-portable-catalog' || !Array.isArray(catalog.items)) {
       return { ok: false, error: 'invalid-catalog' };
     }
     const d = open();
-    let normMount = String(mountPrefix || '').replace(/\//g, '\\');
-    if (/^[A-Za-z]:$/.test(normMount)) normMount += '\\';
-    if (normMount && !normMount.endsWith('\\')) normMount += '\\';
-    if (/^[a-z]:\\/.test(normMount)) normMount = normMount[0].toUpperCase() + normMount.slice(1);
-    const loMount = normMount.toLowerCase();
+    const rawMount = String(mountPrefix || '').trim();
+    const isPosixMount = rawMount.startsWith('/');
+    let normMount = isPosixMount ? rawMount.replace(/\\/g, '/') : rawMount.replace(/\//g, '\\');
+    if (!isPosixMount && /^[A-Za-z]:$/.test(normMount)) normMount += '\\';
+    if (normMount && !normMount.endsWith('\\') && !normMount.endsWith('/')) normMount += (isPosixMount ? '/' : '\\');
+    if (!isPosixMount && /^[a-z]:\\/.test(normMount)) normMount = normMount[0].toUpperCase() + normMount.slice(1);
+    const loMount = normMount.replace(/\\/g, '/').toLowerCase();
 
     const kv = readAllKv(d);
     const curCats = Array.isArray(kv.categories) ? kv.categories.map((c) => ({ ...c })) : [];
@@ -2304,11 +2656,10 @@ function createLibraryDb(getUserDataDir) {
     const catalogCreatedAt = Number(catalog.createdAt) || Date.now();
     const prevDrive = driveUid && portableDrives[driveUid] ? portableDrives[driveUid] : null;
     const prevMount = prevDrive && typeof prevDrive.mountPrefix === 'string' ? prevDrive.mountPrefix : '';
-    const loPrevMount = prevMount ? prevMount.toLowerCase() : '';
+    const loPrevMount = prevMount ? prevMount.replace(/\\/g, '/').toLowerCase() : '';
     const prevCatIds = new Set(Array.isArray(prevDrive?.catIds) ? prevDrive.catIds : []);
     const isNewerRevision = !!(prevDrive && catalogRev > Number(prevDrive.lastRevision || 0));
 
-    // 按内置 pinned ID 优先 + 完整树路径（parentKey + name）合并分类，避免跨语言或多次往返产生重复分类
     const existingCatIds = new Set(curCats.map((c) => c.id));
     const pinnedCatById = new Map();
     const catByParentName = new Map();
@@ -2362,7 +2713,6 @@ function createLibraryDb(getUserDataDir) {
     };
     for (const sc of srcCats) ensureCat(sc.id, 0);
 
-    // 合并自定义资料库（collections）
     const existingColIds = new Set(curCols.map((c) => c.id));
     const colByName = new Map(curCols.map((c) => [String(c.name || '').toLowerCase(), c.id]));
     const colIdRemap = new Map();
@@ -2378,21 +2728,30 @@ function createLibraryDb(getUserDataDir) {
       colIdRemap.set(sc.id, newId);
     }
 
-    // 3.6.2 一次性建立大小写不敏感路径索引 + 同物理盘旧盘符相对路径索引（换盘符自动重链，彻底杜绝重复行）
+    // 3.7.0 仅预读轻量列（不读 payload_json），峰值内存直降 85%+；仅在冲突合并时单点读取 payload_json
     const existingByLoPath = new Map();
     const prevDriveByLoRel = new Map();
     const canRelinkPrev = !!(loPrevMount && loPrevMount !== loMount);
-    const stAllExist = d.prepare('SELECT id, path, category_id, updated_at, audio_sig, missing, payload_json FROM items');
+    const stAllExist = d.prepare('SELECT id, path, category_id, updated_at, audio_sig, missing FROM items');
     for (const row of stAllExist.iterate()) {
       const p = String(row.path || '');
       if (!p) continue;
-      const loP = p.replace(/\//g, '\\').toLowerCase();
-      existingByLoPath.set(loP, row);
+      const loP = p.replace(/\\/g, '/').toLowerCase();
+      const light = {
+        id: row.id,
+        path: p,
+        category_id: row.category_id,
+        updated_at: row.updated_at,
+        audio_sig: row.audio_sig,
+        missing: row.missing
+      };
+      existingByLoPath.set(loP, light);
       if (canRelinkPrev && loP.startsWith(loPrevMount)) {
-        const relLo = loP.slice(loPrevMount.length).replace(/^\\+/, '');
-        if (relLo && !prevDriveByLoRel.has(relLo)) prevDriveByLoRel.set(relLo, row);
+        const relLo = loP.slice(loPrevMount.length).replace(/^\/+/, '');
+        if (relLo && !prevDriveByLoRel.has(relLo)) prevDriveByLoRel.set(relLo, light);
       }
     }
+    const stGetPayload = d.prepare('SELECT payload_json FROM items WHERE id = ?');
 
     const validCatSet = new Set(curCats.map((c) => c.id));
     const mode = opts.mode === 'overwrite' ? 'overwrite' : 'merge';
@@ -2401,6 +2760,7 @@ function createLibraryDb(getUserDataDir) {
     const spectralRelinks = [];
     const seenCatalogLoPaths = new Set();
     const usedMappedCatIds = new Set();
+    const resolvedPathByRelLo = new Map();
     let inserted = 0;
     let updated = 0;
     let relinked = 0;
@@ -2408,10 +2768,12 @@ function createLibraryDb(getUserDataDir) {
 
     for (const raw of catalog.items) {
       if (!raw || !raw.rel) continue;
-      const relWin = String(raw.rel).replace(/\//g, '\\').replace(/^\\+/, '');
-      if (!relWin) continue;
-      const fullPath = normMount + relWin;
-      const loFull = fullPath.toLowerCase();
+      const relParts = String(raw.rel).replace(/\\/g, '/').split('/').filter((s) => s && s !== '.');
+      if (!relParts.length || relParts.some((s) => s === '..' || /^[A-Za-z]:/.test(s))) continue;
+      const relNative = isPosixMount ? relParts.join('/') : relParts.join('\\');
+      const fullPath = normMount + relNative;
+      const loFull = fullPath.replace(/\\/g, '/').toLowerCase();
+      const relLoKey = relParts.join('/').toLowerCase();
       if (seenCatalogLoPaths.has(loFull)) continue;
       seenCatalogLoPaths.add(loFull);
 
@@ -2424,7 +2786,7 @@ function createLibraryDb(getUserDataDir) {
       let ex = existingByLoPath.get(loFull) || null;
       let isRelink = false;
       if (!ex && canRelinkPrev) {
-        const prevRow = prevDriveByLoRel.get(relWin.toLowerCase());
+        const prevRow = prevDriveByLoRel.get(relLoKey);
         if (prevRow) {
           ex = prevRow;
           isRelink = true;
@@ -2432,8 +2794,9 @@ function createLibraryDb(getUserDataDir) {
       }
 
       if (ex && mode === 'merge') {
+        const payloadRow = stGetPayload.get(ex.id);
         let exObj = null;
-        try { exObj = JSON.parse(ex.payload_json); } catch { exObj = null; }
+        try { exObj = payloadRow ? JSON.parse(payloadRow.payload_json) : null; } catch { exObj = null; }
         if (exObj) {
           const exUpdatedAt = Number(ex.updated_at || exObj.updatedAt || exObj.addedAt) || 0;
           const incomingWins = (rawUpdatedAt > exUpdatedAt + 2000) || (isNewerRevision && rawUpdatedAt >= exUpdatedAt - 2000);
@@ -2447,10 +2810,10 @@ function createLibraryDb(getUserDataDir) {
             exObj.dir = path.dirname(fullPath);
             changed = true;
           } else {
-            // 保持原记录精确大小写路径，避免 SQLite UNIQUE 约束产生两条同文件记录
             exObj.path = ex.path;
             if (!exObj.dir) exObj.dir = path.dirname(ex.path);
           }
+          resolvedPathByRelLo.set(relLoKey, exObj.path);
 
           const exCatId = (ex.category_id && String(ex.category_id)) || exObj.categoryId || null;
           const exCatOrphan = !exCatId || !validCatSet.has(exCatId);
@@ -2467,6 +2830,21 @@ function createLibraryDb(getUserDataDir) {
           }
           if (raw.rating > 0 && (!exObj.rating || (incomingWins && exObj.rating !== raw.rating))) {
             exObj.rating = raw.rating; changed = true;
+          }
+          if (raw.fav && !exObj.fav) {
+            exObj.fav = true; changed = true;
+          } else if (incomingWins && raw.fav !== undefined && Boolean(raw.fav) !== Boolean(exObj.fav)) {
+            exObj.fav = !!raw.fav; changed = true;
+          }
+          if (Array.isArray(raw.tags) && raw.tags.length) {
+            const curT = Array.isArray(exObj.tags) ? exObj.tags : [];
+            const mergedT = [...new Set([...curT, ...raw.tags])];
+            if (mergedT.length !== curT.length) { exObj.tags = mergedT; changed = true; }
+          }
+          if (Array.isArray(raw.ucsCats) && raw.ucsCats.length) {
+            const curU = Array.isArray(exObj.ucsCats) ? exObj.ucsCats : [];
+            const mergedU = [...new Set([...curU, ...raw.ucsCats])];
+            if (mergedU.length !== curU.length) { exObj.ucsCats = mergedU; changed = true; }
           }
           if (raw.notes && (!exObj.notes || (incomingWins && exObj.notes !== raw.notes))) {
             exObj.notes = raw.notes; changed = true;
@@ -2511,6 +2889,7 @@ function createLibraryDb(getUserDataDir) {
         spectralRelinks.push({ oldPath: ex.path, newPath: fullPath });
       }
       const targetPath = (!isRelink && ex && ex.path) ? ex.path : fullPath;
+      resolvedPathByRelLo.set(relLoKey, targetPath);
       const itemObj = {
         path: targetPath,
         name: raw.name || path.basename(targetPath),
@@ -2524,6 +2903,7 @@ function createLibraryDb(getUserDataDir) {
         categoryId: mappedCat,
         ucsCatId: raw.ucsCatId || (raw.ucs && raw.ucs.catId) || null,
         ucsTags: Array.isArray(raw.ucsTags) && raw.ucsTags.length ? raw.ucsTags : null,
+        ucsCats: Array.isArray(raw.ucsCats) && raw.ucsCats.length ? raw.ucsCats : null,
         ucs: raw.ucs || null,
         trim: raw.trim || null,
         fade: raw.fade || null,
@@ -2533,6 +2913,8 @@ function createLibraryDb(getUserDataDir) {
         fpHash: raw.fpHash || null,
         audioSig: raw.audioSig || null,
         rating: Number(raw.rating) || 0,
+        fav: !!raw.fav,
+        tags: Array.isArray(raw.tags) && raw.tags.length ? raw.tags : [],
         notes: raw.notes || ''
       };
       if (mappedCat) usedMappedCatIds.add(mappedCat);
@@ -2542,7 +2924,23 @@ function createLibraryDb(getUserDataDir) {
       else inserted++;
     }
 
-    // 合并可选 AI 检索历史（按 id 或 query+mode 去重，避免多机往返重复堆叠）
+    // 3.7.0 还原跨分类挂载 category_links
+    const linkInserts = [];
+    if (Array.isArray(catalog.categoryLinks) && catalog.categoryLinks.length) {
+      for (const l of catalog.categoryLinks) {
+        if (!l || !l.rel || !l.categoryId) continue;
+        const relParts = String(l.rel).replace(/\\/g, '/').split('/').filter((s) => s && s !== '.');
+        if (!relParts.length || relParts.some((s) => s === '..' || /^[A-Za-z]:/.test(s))) continue;
+        const mappedCid = catIdRemap.get(l.categoryId) || (validCatSet.has(l.categoryId) ? l.categoryId : null);
+        if (!mappedCid) continue;
+        const relLoKey = relParts.join('/').toLowerCase();
+        const relNative = isPosixMount ? relParts.join('/') : relParts.join('\\');
+        const itemPath = resolvedPathByRelLo.get(relLoKey) || (normMount + relNative);
+        linkInserts.push({ categoryId: mappedCid, itemPath, addedAt: Number(l.addedAt) || Date.now() });
+        usedMappedCatIds.add(mappedCid);
+      }
+    }
+
     const includeHistory = opts.includeHistory === true;
     const nextKv = { collections: curCols };
     if (includeHistory && Array.isArray(catalog.aiHistory) && catalog.aiHistory.length) {
@@ -2580,12 +2978,17 @@ function createLibraryDb(getUserDataDir) {
       for (let i = 0; i < upserts.length; i += BATCH) {
         upsertBatch(d, upserts.slice(i, i + BATCH));
       }
+      if (linkInserts.length) {
+        const stInsLink = d.prepare('INSERT OR IGNORE INTO category_links(category_id, item_path, added_at) VALUES (?, ?, ?)');
+        for (const l of linkInserts) stInsLink.run(l.categoryId, l.itemPath, l.addedAt);
+        hasCatLinksCache = true;
+      }
 
-      // 3.6.2 落盘后统计真实有音频的分类子树，自动裁掉新引入或因远端重命名而变空的幽灵分类
       const nonEmptyRows = d.prepare("SELECT DISTINCT category_id FROM items WHERE category_id != ''").all();
+      const nonEmptyLinkRows = d.prepare("SELECT DISTINCT category_id FROM category_links WHERE category_id != ''").all();
       const catByIdNow = new Map(curCats.map((c) => [c.id, c]));
       const populatedCatIds = new Set();
-      for (const r of nonEmptyRows) {
+      for (const r of [...nonEmptyRows, ...nonEmptyLinkRows]) {
         let cur = String(r.category_id || '');
         let guard = 0;
         while (cur && !populatedCatIds.has(cur) && guard++ < 32) {
@@ -2612,6 +3015,8 @@ function createLibraryDb(getUserDataDir) {
           mountPrefix: normMount,
           lastRevision: Math.max(catalogRev, Number(prevDrive?.lastRevision) || 0),
           lastSyncAt: Date.now(),
+          fullLoaded: true,
+          loadedItemCount: Math.max(catalog.items.length, Number(prevDrive?.loadedItemCount) || 0),
           deviceName: String(catalog.deviceName || ''),
           catIds: trackedCats.slice(0, 4000)
         };
@@ -2636,6 +3041,7 @@ function createLibraryDb(getUserDataDir) {
       updated,
       relinked,
       skipped,
+      linksImported: linkInserts.length,
       categoriesAdded,
       prunedEmptyCats,
       total,
@@ -2721,27 +3127,34 @@ function createLibraryDb(getUserDataDir) {
     let affected = 0;
     d.exec('BEGIN');
     try {
+      let picked = [];
       if (type === 'purgeMissing') {
-        const r = d.prepare('DELETE FROM items WHERE id IN (SELECT id FROM items WHERE missing != 0 LIMIT ?)').run(lim);
-        affected = Number(r.changes) || 0;
+        picked = d.prepare('SELECT id, path FROM items WHERE missing != 0 LIMIT ?').all(lim);
       } else if (type === 'clearAllUserCategories') {
         const keepIds = Array.isArray(op.keepCatIds) ? op.keepCatIds.filter(Boolean) : [];
-        let r;
         if (keepIds.length) {
           const qs = keepIds.map(() => '?').join(',');
-          r = d.prepare(`DELETE FROM items WHERE id IN (SELECT id FROM items WHERE category_id != '' AND category_id NOT IN (${qs}) LIMIT ?)`).run(...keepIds, lim);
+          picked = d.prepare(`SELECT id, path FROM items WHERE category_id != '' AND category_id NOT IN (${qs}) LIMIT ?`).all(...keepIds, lim);
         } else {
-          r = d.prepare("DELETE FROM items WHERE id IN (SELECT id FROM items WHERE category_id != '' LIMIT ?)").run(lim);
+          picked = d.prepare("SELECT id, path FROM items WHERE category_id != '' LIMIT ?").all(lim);
         }
-        affected = Number(r.changes) || 0;
       } else if (type === 'deleteCategoryItems' || type === 'deleteByCategories') {
         const rawIds = Array.isArray(op.catIds) ? op.catIds : (Array.isArray(op.categoryIds) ? op.categoryIds : []);
         const ids = rawIds.filter(Boolean).slice(0, 900);
         if (ids.length) {
           const qs = ids.map(() => '?').join(',');
-          const r = d.prepare(`DELETE FROM items WHERE id IN (SELECT id FROM items WHERE category_id IN (${qs}) LIMIT ?)`).run(...ids, lim);
-          affected = Number(r.changes) || 0;
+          picked = d.prepare(`SELECT id, path FROM items WHERE category_id IN (${qs}) LIMIT ?`).all(...ids, lim);
         }
+      }
+      if (picked.length) {
+        const CHUNK = 500;
+        for (let i = 0; i < picked.length; i += CHUNK) {
+          const sl = picked.slice(i, i + CHUNK);
+          const qs = sl.map(() => '?').join(',');
+          const r = d.prepare(`DELETE FROM items WHERE id IN (${qs})`).run(...sl.map((x) => x.id));
+          affected += Number(r.changes) || 0;
+        }
+        cascadeDeletePaths(d, picked.map((x) => x.path));
       }
       d.exec('COMMIT');
     } catch (e) {
@@ -2824,6 +3237,8 @@ function createLibraryDb(getUserDataDir) {
     const targetSep = nb.norm.endsWith('\\') ? '\\' : '/';
     const existsNew = d.prepare('SELECT id FROM items WHERE path COLLATE NOCASE = ? LIMIT 1');
     const upd = d.prepare('UPDATE items SET path = ?, name = ?, dir = ?, missing = 0, payload_json = ?, updated_at = ? WHERE id = ?');
+    const delSearchFts = d.prepare('DELETE FROM items_search_fts WHERE rowid = ?');
+    const insSearchFts = d.prepare('INSERT INTO items_search_fts(rowid, txt) VALUES (?, ?)');
     const hasSpecNew = d.prepare('SELECT 1 FROM spectral_features WHERE path = ? LIMIT 1');
     const updSpec = d.prepare('UPDATE spectral_features SET path = ?, updated_at = ? WHERE path = ?');
     const delSpec = d.prepare('DELETE FROM spectral_features WHERE path = ?');
@@ -2854,12 +3269,19 @@ function createLibraryDb(getUserDataDir) {
           obj.missing = false;
           upd.run(newP, nName, nDir, JSON.stringify(obj), now, row.id);
           try {
+            delSearchFts.run(row.id);
+            insSearchFts.run(row.id, buildSearchIndexText(nName, nDir, String(obj.notes || ''), extractTagsText(obj)));
+          } catch { /* ignore */ }
+          try {
             if (hasSpecNew.get(newP)) delSpec.run(oldP);
             else updSpec.run(newP, now, oldP);
           } catch { /* ignore */ }
           try {
             if (hasArtNew.get(newP)) delArt.run(oldP);
             else updArt.run(newP, now, oldP);
+          } catch { /* ignore */ }
+          try {
+            d.prepare('UPDATE OR IGNORE subclips SET parent_path = ?, updated_at = ? WHERE parent_path = ?').run(newP, now, oldP);
           } catch { /* ignore */ }
           affected++;
         } catch {
@@ -3051,6 +3473,342 @@ function createLibraryDb(getUserDataDir) {
     return out;
   }
 
+  /** 3.7.0 局域网传音与开放共享仓库：极速统计分类子树 + 单条路径覆盖的在线音频数与总字节（< 2ms） */
+  function expandCategoryIdsWithDescendants(allCats, rootIds) {
+    const out = new Set();
+    const byParent = new Map();
+    for (const c of allCats) {
+      if (!c || !c.id) continue;
+      const p = c.parentId || null;
+      if (!byParent.has(p)) byParent.set(p, []);
+      byParent.get(p).push(c.id);
+    }
+    const queue = [];
+    for (const raw of (rootIds || [])) {
+      const id = String(raw || '').trim();
+      if (!id || out.has(id)) continue;
+      out.add(id);
+      queue.push(id);
+    }
+    while (queue.length) {
+      const cur = queue.shift();
+      const kids = byParent.get(cur) || [];
+      for (const k of kids) {
+        if (!out.has(k)) { out.add(k); queue.push(k); }
+      }
+    }
+    return [...out];
+  }
+
+  function loadCategoriesArray(d) {
+    try {
+      const row = d.prepare("SELECT val FROM kv WHERE key = 'categories'").get();
+      if (row && row.val) {
+        const arr = JSON.parse(row.val);
+        if (Array.isArray(arr)) return arr;
+      }
+    } catch { /* ignore */ }
+    return [];
+  }
+
+  function countLanScopeStats(opts = {}) {
+    const d = open();
+    const allCats = loadCategoriesArray(d);
+    const catIds = expandCategoryIdsWithDescendants(allCats, opts.categoryIds || []);
+    const paths = [...new Set((opts.paths || []).map((p) => String(p || '').trim()).filter(Boolean))];
+    if (!catIds.length && !paths.length) return { count: 0, totalBytes: 0 };
+
+    const catIdSet = new Set(catIds);
+    let count = 0;
+    let totalBytes = 0;
+
+    // 3.7.0 使用 +missing = 0 阻止 SQLite 误选 idx_items_miss_id 导致 20 万行全表扫描（2100ms → <15ms）
+    const CHUNK = 450;
+    const extraPaths = [...paths];
+    if (catIds.length && hasAnyCatLinks(d)) {
+      for (let i = 0; i < catIds.length; i += CHUNK) {
+        const sl = catIds.slice(i, i + CHUNK);
+        const qs = sl.map(() => '?').join(',');
+        const lrows = d.prepare(`SELECT item_path FROM category_links WHERE category_id IN (${qs})`).all(...sl);
+        for (const lr of lrows) if (lr && lr.item_path) extraPaths.push(String(lr.item_path));
+      }
+    }
+    for (let i = 0; i < catIds.length; i += CHUNK) {
+      const sl = catIds.slice(i, i + CHUNK);
+      const qs = sl.map(() => '?').join(',');
+      const row = d.prepare(`SELECT COUNT(*) AS c, COALESCE(SUM(size), 0) AS b FROM items WHERE +missing = 0 AND category_id IN (${qs})`).get(...sl);
+      if (row) {
+        count += Number(row.c) || 0;
+        totalBytes += Number(row.b) || 0;
+      }
+    }
+    if (extraPaths.length) {
+      const uniqExtra = [...new Set(extraPaths)];
+      const seenPaths = new Set();
+      for (let i = 0; i < uniqExtra.length; i += CHUNK) {
+        const sl = uniqExtra.slice(i, i + CHUNK);
+        const qs = sl.map(() => '?').join(',');
+        const rows = d.prepare(`SELECT path, size, category_id FROM items WHERE +missing = 0 AND path IN (${qs})`).all(...sl);
+        for (const r of rows) {
+          const cid = r.category_id ? String(r.category_id) : '';
+          if (cid && catIdSet.has(cid)) continue;
+          const key = String(r.path || '').toLowerCase();
+          if (!key || seenPaths.has(key)) continue;
+          seenPaths.add(key);
+          count++;
+          totalBytes += Number(r.size) || 0;
+        }
+      }
+    }
+    return { count, totalBytes };
+  }
+
+  /** 3.7.0 局域网传音与开放仓库：按分类子树 + 单条路径提取规范元数据条目（支持 14 万大库，零全库加载） */
+  function listLanScopeItems(opts = {}) {
+    const d = open();
+    const allCats = loadCategoriesArray(d);
+    const catIds = expandCategoryIdsWithDescendants(allCats, opts.categoryIds || []);
+    const paths = [...new Set((opts.paths || []).map((p) => String(p || '').trim()).filter(Boolean))];
+    const includeMissing = !!opts.includeMissing;
+    if (!catIds.length && !paths.length) return { categories: allCats, items: [] };
+
+    const seen = new Set();
+    const items = [];
+    // +missing = 0 确保命中 category_id / path 索引而非全表扫 idx_items_miss_id
+    const missClause = includeMissing ? '' : '+missing = 0 AND ';
+    const cols = 'path, name, dir, ext, size, duration, sr, ch, bits, category_id, rating, notes, tags_text, ucs_cat_id, ucs_cat, audio_sig';
+
+    const pushRows = (rows, overrideCatId = null) => {
+      for (const r of rows) {
+        const p = String(r.path || '');
+        const key = p.toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        items.push({
+          path: p,
+          name: String(r.name || ''),
+          dir: String(r.dir || ''),
+          ext: String(r.ext || ''),
+          size: Number(r.size) || 0,
+          duration: Number(r.duration) || 0,
+          sr: Number(r.sr) || 0,
+          ch: Number(r.ch) || 0,
+          bits: Number(r.bits) || 0,
+          categoryId: overrideCatId || (r.category_id ? String(r.category_id) : null),
+          rating: Number(r.rating) || 0,
+          notes: String(r.notes || ''),
+          tags: String(r.tags_text || '').split(/\s+/).filter(Boolean),
+          ucsCatId: String(r.ucs_cat_id || ''),
+          ucsCat: String(r.ucs_cat || ''),
+          audioSig: String(r.audio_sig || '')
+        });
+      }
+    };
+
+    const CHUNK = 450;
+    for (let i = 0; i < catIds.length; i += CHUNK) {
+      const sl = catIds.slice(i, i + CHUNK);
+      const qs = sl.map(() => '?').join(',');
+      pushRows(d.prepare(`SELECT ${cols} FROM items WHERE ${missClause}category_id IN (${qs}) ORDER BY name COLLATE NOCASE ASC`).all(...sl));
+    }
+    if (catIds.length && hasAnyCatLinks(d)) {
+      const linkByPath = new Map();
+      for (let i = 0; i < catIds.length; i += CHUNK) {
+        const sl = catIds.slice(i, i + CHUNK);
+        const qs = sl.map(() => '?').join(',');
+        const lrows = d.prepare(`SELECT category_id, item_path FROM category_links WHERE category_id IN (${qs})`).all(...sl);
+        for (const lr of lrows) {
+          const p = String(lr.item_path || '');
+          if (p && !seen.has(p.toLowerCase()) && !linkByPath.has(p)) linkByPath.set(p, String(lr.category_id || ''));
+        }
+      }
+      const lPaths = [...linkByPath.keys()];
+      for (let i = 0; i < lPaths.length; i += CHUNK) {
+        const sl = lPaths.slice(i, i + CHUNK);
+        const qs = sl.map(() => '?').join(',');
+        const rows = d.prepare(`SELECT ${cols} FROM items WHERE ${missClause}path IN (${qs}) ORDER BY name COLLATE NOCASE ASC`).all(...sl);
+        for (const r of rows) pushRows([r], linkByPath.get(String(r.path || '')) || null);
+      }
+    }
+    for (let i = 0; i < paths.length; i += CHUNK) {
+      const sl = paths.slice(i, i + CHUNK);
+      const qs = sl.map(() => '?').join(',');
+      pushRows(d.prepare(`SELECT ${cols} FROM items WHERE ${missClause}path IN (${qs}) ORDER BY name COLLATE NOCASE ASC`).all(...sl));
+    }
+    return { categories: allCats, items };
+  }
+
+  // -------------------------------------------------------------------------
+  // 3.7.0 Phase 3: 长录音多事件虚拟子片段（Subclips）持久化与独立打星/命名
+  // -------------------------------------------------------------------------
+  function getSubclipCounts() {
+    const d = open();
+    const out = Object.create(null);
+    const rows = d.prepare('SELECT parent_path, COUNT(*) AS cnt FROM subclips GROUP BY parent_path').all();
+    for (const r of rows) {
+      if (r.parent_path && r.cnt > 0) out[r.parent_path] = Number(r.cnt) || 0;
+    }
+    return out;
+  }
+
+  function getSubclipsForParents(paths) {
+    const d = open();
+    const list = [...new Set((Array.isArray(paths) ? paths : [paths]).filter((p) => typeof p === 'string' && p))];
+    const out = Object.create(null);
+    if (!list.length) return out;
+    const CHUNK = 400;
+    for (let i = 0; i < list.length; i += CHUNK) {
+      const sl = list.slice(i, i + CHUNK);
+      const qs = sl.map(() => '?').join(',');
+      const rows = d.prepare(`
+        SELECT id, parent_path, sub_index, start_sec, end_sec, label, rating, notes, source, sync_offset, peak_db, updated_at
+        FROM subclips
+        WHERE parent_path IN (${qs})
+        ORDER BY parent_path ASC, sub_index ASC
+      `).all(...sl);
+      for (const r of rows) {
+        const pp = r.parent_path;
+        if (!out[pp]) out[pp] = [];
+        out[pp].push({
+          id: Number(r.id) || 0,
+          parentPath: pp,
+          subIndex: Number(r.sub_index) || 1,
+          startSec: Number(r.start_sec) || 0,
+          endSec: Number(r.end_sec) || 0,
+          label: String(r.label || ''),
+          rating: Math.max(0, Math.min(5, Number(r.rating) || 0)),
+          notes: String(r.notes || ''),
+          source: String(r.source || 'auto'),
+          syncOffset: r.sync_offset != null ? Number(r.sync_offset) : null,
+          peakDb: r.peak_db != null ? Number(r.peak_db) : null,
+          updatedAt: Number(r.updated_at) || 0
+        });
+      }
+    }
+    return out;
+  }
+
+  function replaceSubclips(parentPath, segments, source = 'auto') {
+    const pp = String(parentPath || '');
+    if (!pp) return [];
+    const d = open();
+    const prev = (getSubclipsForParents([pp])[pp] || []);
+    const usedPrev = new Set();
+    const clean = (Array.isArray(segments) ? segments : [])
+      .filter((s) => s && Number(s.endSec) > Number(s.startSec) + 0.002)
+      .sort((a, b) => Number(a.startSec) - Number(b.startSec));
+
+    const now = Date.now();
+    const rows = clean.map((s, idx) => {
+      const subIndex = idx + 1;
+      const startSec = Math.max(0, Number(s.startSec) || 0);
+      const endSec = Math.max(startSec + 0.002, Number(s.endSec) || 0);
+      // 重新调整阈值拆条时，按时间区间 IoU >= 0.45 自动继承既有星级评分、备注与用户自定义命名
+      let matched = null;
+      let bestIou = 0.45;
+      for (let j = 0; j < prev.length; j++) {
+        if (usedPrev.has(j)) continue;
+        const p = prev[j];
+        const inter = Math.max(0, Math.min(endSec, p.endSec) - Math.max(startSec, p.startSec));
+        if (inter <= 0) continue;
+        const union = Math.max(endSec, p.endSec) - Math.min(startSec, p.startSec);
+        const iou = union > 0 ? inter / union : 0;
+        if (iou >= bestIou) {
+          bestIou = iou;
+          matched = { p, j };
+        }
+      }
+      if (matched) usedPrev.add(matched.j);
+      const defaultLbl = `#${String(subIndex).padStart(2, '0')}`;
+      const prevCustomLbl = matched && matched.p.label && !/^#\d+$/.test(matched.p.label) ? matched.p.label : '';
+      const rawLbl = String(s.label || '').trim();
+      const label = (rawLbl && !/^#\d+$/.test(rawLbl)) ? rawLbl : (prevCustomLbl || rawLbl || defaultLbl);
+      const rating = s.rating != null ? Math.max(0, Math.min(5, Number(s.rating) || 0)) : (matched ? matched.p.rating : 0);
+      const notes = s.notes != null ? String(s.notes) : (matched ? matched.p.notes : '');
+      const syncOffset = s.syncOffset != null ? Number(s.syncOffset) : (matched && matched.p.syncOffset != null ? matched.p.syncOffset : null);
+      const peakDb = s.peakDb != null && Number.isFinite(Number(s.peakDb)) ? Number(s.peakDb) : null;
+      return {
+        parentPath: pp,
+        subIndex,
+        startSec,
+        endSec,
+        label,
+        rating,
+        notes,
+        source: String(s.source || source || 'auto'),
+        syncOffset,
+        peakDb,
+        updatedAt: now
+      };
+    });
+
+    const del = d.prepare('DELETE FROM subclips WHERE parent_path = ?');
+    const ins = d.prepare(`
+      INSERT INTO subclips (parent_path, sub_index, start_sec, end_sec, label, rating, notes, source, sync_offset, peak_db, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    d.exec('BEGIN');
+    try {
+      del.run(pp);
+      for (const r of rows) {
+        ins.run(r.parentPath, r.subIndex, r.startSec, r.endSec, r.label, r.rating, r.notes, r.source, r.syncOffset, r.peakDb, r.updatedAt);
+      }
+      d.exec('COMMIT');
+    } catch (e) {
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw e;
+    }
+    return getSubclipsForParents([pp])[pp] || [];
+  }
+
+  function updateSubclipMeta(parentPath, subIndex, patch = {}) {
+    const pp = String(parentPath || '');
+    const idx = Number(subIndex) || 0;
+    if (!pp || idx <= 0) return null;
+    const d = open();
+    const cur = d.prepare('SELECT * FROM subclips WHERE parent_path = ? AND sub_index = ?').get(pp, idx);
+    if (!cur) return null;
+    const rating = patch.rating != null ? Math.max(0, Math.min(5, Math.round(Number(patch.rating) || 0))) : (Number(cur.rating) || 0);
+    const label = patch.label != null ? String(patch.label).trim() : String(cur.label || '');
+    const notes = patch.notes != null ? String(patch.notes) : String(cur.notes || '');
+    const startSec = patch.startSec != null ? Math.max(0, Number(patch.startSec)) : Number(cur.start_sec);
+    const endSec = patch.endSec != null ? Math.max(startSec + 0.002, Number(patch.endSec)) : Number(cur.end_sec);
+    const syncOffset = patch.syncOffset !== undefined ? (patch.syncOffset == null ? null : Number(patch.syncOffset)) : cur.sync_offset;
+    const now = Date.now();
+    d.prepare(`
+      UPDATE subclips
+      SET start_sec = ?, end_sec = ?, label = ?, rating = ?, notes = ?, sync_offset = ?, updated_at = ?
+      WHERE parent_path = ? AND sub_index = ?
+    `).run(startSec, endSec, label, rating, notes, syncOffset, now, pp, idx);
+    const list = getSubclipsForParents([pp])[pp] || [];
+    return list.find((x) => x.subIndex === idx) || null;
+  }
+
+  function deleteSubclips(parentPath, subIndices = null) {
+    const pp = String(parentPath || '');
+    if (!pp) return 0;
+    const d = open();
+    if (!Array.isArray(subIndices) || !subIndices.length) {
+      const r = d.prepare('DELETE FROM subclips WHERE parent_path = ?').run(pp);
+      return Number(r.changes) || 0;
+    }
+    const clean = subIndices.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0);
+    if (!clean.length) return 0;
+    const qs = clean.map(() => '?').join(',');
+    const r = d.prepare(`DELETE FROM subclips WHERE parent_path = ? AND sub_index IN (${qs})`).run(pp, ...clean);
+    // 重新连续编号剩余子片段
+    const rem = d.prepare('SELECT id FROM subclips WHERE parent_path = ? ORDER BY start_sec ASC, sub_index ASC').all(pp);
+    const upd = d.prepare('UPDATE subclips SET sub_index = ? WHERE id = ?');
+    d.exec('BEGIN');
+    try {
+      for (let i = 0; i < rem.length; i++) upd.run(i + 1, rem[i].id);
+      d.exec('COMMIT');
+    } catch {
+      try { d.exec('ROLLBACK'); } catch { /* ignore */ }
+    }
+    return Number(r.changes) || 0;
+  }
+
   function close() {
     if (db) {
       try {
@@ -3065,8 +3823,9 @@ function createLibraryDb(getUserDataDir) {
   }
 
   return {
-    open, migrateFromLegacyJsonIfNeeded, loadRawJson, loadMeta, loadChunk,
-    getByPaths, getItemDetail, getSidebarStats, queryPage,
+    open, getWriteGen, getDbFile, backfillSearchFtsStep, rebuildSearchFtsSync,
+    migrateFromLegacyJsonIfNeeded, loadRawJson, loadMeta, loadChunk,
+    getByPaths, getItemDetail, getSidebarStats, queryPage, queryAllPaths,
     aiCandidates, sampleCatalog, sampleItems, getUnindexedSpectralPaths, getMissingItems, getMissingItemsPage, getMissingPathsPage, getMissingSamplePaths, getMissingLightPage,
     batchOp, batchDeleteStep, countMissingByPrefix, relinkPrefixStep, rewriteKvPathsByPrefix, rewriteKvPathsByPairs, resolvePathsSmart, invalidateQueryCache,
     saveDelta, saveFullFromJson,
@@ -3074,8 +3833,11 @@ function createLibraryDb(getUserDataDir) {
     saveSpectralBatch, getSpectral, getSpectralPathSet, spectralStats,
     searchSpectralSimilar, searchSpectralBlend, matchSpectralProfile, relinkSpectralPaths,
     getUnanalyzedPaths, updateAudioSigs, findByAudioSigs, hasAnyAudioSig, findDuplicateAudioSigGroups,
-    listDrivesSummary, listDriveRootsForSync, syncDriveMissingStep, countMissing, syncDriveMissingState, exportDriveCatalog, importDriveCatalog,
-    getArtBatch, upsertArtBatch, clearArtIndex
+    listDrivesSummary, listDriveRootsForSync, syncDriveMissingStep, countMissing, syncDriveMissingState,
+    exportDriveCatalog, importDriveCatalog, hasLoadedDriveUid, mergeCatalogDocs,
+    countLanScopeStats, listLanScopeItems,
+    getArtBatch, upsertArtBatch, clearArtIndex,
+    getSubclipCounts, getSubclipsForParents, replaceSubclips, updateSubclipMeta, deleteSubclips
   };
 }
 

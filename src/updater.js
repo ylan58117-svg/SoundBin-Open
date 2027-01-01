@@ -17,14 +17,68 @@ const { spawn, execFile } = require('node:child_process');
 const RELEASE_API = 'https://api.github.com/repos/ylan58117-svg/SoundBin-Open/releases/latest';
 const RELEASES_URL = 'https://github.com/ylan58117-svg/SoundBin-Open/releases';
 const RAW_PKG_URL = 'https://raw.githubusercontent.com/ylan58117-svg/SoundBin-Open/main/package.json';
+const ALLOWED_PATCH_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com'
+]);
 
-// 3.6.2 内置多镜像源（均为前缀透传代理；所有下载均强制校验 SHA-256 与 ZIP 文件头，异常自动无缝回退下一线路）
+// 3.7.0 项目专属 Ed25519 发版验签公钥（私钥仅离线保存，配合 scripts/sign_release.js 签发 SHA256.txt.sig）
+const RELEASE_PUBLIC_KEY_PEM = [
+  '-----BEGIN PUBLIC KEY-----',
+  'MCowBQYDK2VwAyEADqbAHfkj3hemlzXt7YJNQuBndxg4NWV9RH2A63OQu9k=',
+  '-----END PUBLIC KEY-----'
+].join('\n');
+
+// 3.6.2 内置多镜像源（均为前缀透传代理；所有下载均强制校验 Ed25519 签名、SHA-256 与 ZIP 文件头，异常自动无缝回退下一线路）
 const BUILT_IN_MIRRORS = [
   { id: 'gh-proxy-org', label: '内置镜像 1 (gh-proxy.org)', base: 'https://gh-proxy.org/' },
   { id: 'wget-la', label: '内置镜像 2 (wget.la)', base: 'https://wget.la/' },
   { id: 'gh-proxy-com', label: '内置镜像 3 (gh-proxy.com)', base: 'https://gh-proxy.com/' },
   { id: 'hk-gh-proxy', label: '内置镜像 4 (hk.gh-proxy.org)', base: 'https://hk.gh-proxy.org/' }
 ];
+
+/** 校验 patchUrl 是否属于官方 GitHub Releases 域名白名单 */
+function isAllowedPatchUrl(rawUrl, allowLocalTest = false) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  let u;
+  try { u = new URL(s); } catch { return false; }
+  const host = String(u.hostname || '').toLowerCase();
+  if (allowLocalTest && (u.protocol === 'http:' || u.protocol === 'https:') && (host === '127.0.0.1' || host === 'localhost')) {
+    return true;
+  }
+  if (u.protocol !== 'https:') return false;
+  if (!ALLOWED_PATCH_HOSTS.has(host)) return false;
+  if (host === 'github.com') {
+    return /^\/ylan58117-svg\/SoundBin-Open\/releases\/download\//i.test(u.pathname);
+  }
+  return true;
+}
+
+/** Node 原生 Ed25519 验签（零第三方依赖），兼容原始 64B 签名与 Base64 文本签名 */
+function verifySha256Signature(shaBytes, sigRaw, publicKeyPem = RELEASE_PUBLIC_KEY_PEM) {
+  if (!shaBytes || !sigRaw || !publicKeyPem) return false;
+  try {
+    const dataBuf = Buffer.isBuffer(shaBytes) ? shaBytes : Buffer.from(String(shaBytes), 'utf8');
+    let sigBuf;
+    if (Buffer.isBuffer(sigRaw) && sigRaw.length === 64) {
+      sigBuf = sigRaw;
+    } else {
+      const cleaned = Buffer.isBuffer(sigRaw)
+        ? sigRaw.toString('utf8').replace(/\s+/g, '')
+        : String(sigRaw).replace(/\s+/g, '');
+      if (!cleaned) return false;
+      sigBuf = Buffer.from(cleaned, 'base64');
+      if (sigBuf.length !== 64) return false;
+    }
+    const pubKey = crypto.createPublicKey(publicKeyPem);
+    return crypto.verify(null, dataBuf, pubKey, sigBuf);
+  } catch {
+    return false;
+  }
+}
 
 function compareSemver(a, b) {
   const pa = String(a || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
@@ -80,7 +134,7 @@ function execFileAsync(cmd, args, opts = {}) {
   });
 }
 
-function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
+function createHotUpdater({ app, cloudFetch, getUserDataDir, publicKeyPem = RELEASE_PUBLIC_KEY_PEM }) {
   let stagedInfo = null;
 
   function configPath() {
@@ -140,13 +194,16 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
   }
 
   function canHotUpdate() {
+    // 3.7.0 修复 macOS 下误返 true 导致下完整个包才提示手动更新的问题
+    if (process.platform !== 'win32') return false;
     const appPath = app.getAppPath();
     const norm = path.normalize(appPath).toLowerCase();
     return norm.endsWith(path.join('resources', 'app').toLowerCase());
   }
 
-  async function fetchExpectedSha(shaUrl, wantName, preferredBase = '', timeoutMs = 8000) {
-    if (!shaUrl || !wantName) return { sha: '', status: 0 };
+  async function fetchExpectedSha(shaUrl, wantName, preferredBase = '', timeoutMs = 8000, sigUrl = '') {
+    if (!shaUrl || !wantName) return { sha: '', sigVerified: false, status: 0, error: 'missing-sha-url' };
+    const effectiveSigUrl = sigUrl || `${shaUrl}.sig`;
     const current = app.getVersion();
     const tryBases = [];
     if (preferredBase !== null && preferredBase !== undefined) tryBases.push(preferredBase);
@@ -155,6 +212,7 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
       if (!tryBases.includes(m.base)) tryBases.push(m.base);
     }
     let lastStatus = 0;
+    let lastErr = '';
     for (const b of tryBases) {
       try {
         const sr = await cloudFetch(applyMirrorUrl(shaUrl, b), {
@@ -162,14 +220,31 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
           signal: AbortSignal.timeout(timeoutMs)
         });
         lastStatus = sr.status;
-        if (sr.status === 404 && b === '') return { sha: '', status: 404 };
+        if (sr.status === 404 && b === '') return { sha: '', sigVerified: false, status: 404, error: 'sha-not-found' };
         if (!sr.ok) continue;
-        const txt = await sr.text();
+        const shaBytes = Buffer.from(await sr.arrayBuffer());
+        const txt = shaBytes.toString('utf8');
         const sha = parseSha256Text(txt, wantName);
-        if (sha) return { sha, status: 200 };
+        if (!sha) { lastErr = 'sha-entry-missing'; continue; }
+
+        // 3.7.0 强制拉取并校验 SHA256.txt.sig Ed25519 非对称签名
+        const sigResp = await cloudFetch(applyMirrorUrl(effectiveSigUrl, b), {
+          headers: { 'User-Agent': `SoundBin/${current}` },
+          signal: AbortSignal.timeout(timeoutMs)
+        }).catch(() => null);
+        if (!sigResp || !sigResp.ok) {
+          lastErr = 'signature-missing';
+          continue;
+        }
+        const sigRaw = Buffer.from(await sigResp.arrayBuffer());
+        if (!verifySha256Signature(shaBytes, sigRaw, publicKeyPem)) {
+          lastErr = 'signature-invalid';
+          continue;
+        }
+        return { sha, sigVerified: true, status: 200, error: '' };
       } catch { /* try next mirror */ }
     }
-    return { sha: '', status: lastStatus };
+    return { sha: '', sigVerified: false, status: lastStatus, error: lastErr || 'sha-verify-failed' };
   }
 
   async function checkViaGithubOfficial(current) {
@@ -179,7 +254,7 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
     }).catch(() => null);
 
     if (resp && resp.status === 404) {
-      return { ok: true, latest: current, hasUpdate: false, patchUrl: '', patchName: '', patchSize: 0, expectedSha256: '', releaseUrl: RELEASES_URL, notes: '' };
+      return { ok: true, latest: current, hasUpdate: false, patchUrl: '', patchName: '', patchSize: 0, expectedSha256: '', sigVerified: false, releaseUrl: RELEASES_URL, notes: '' };
     }
 
     if (resp && resp.ok) {
@@ -190,14 +265,29 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
         assets.find((a) => /AppPatch\.zip$/i.test(String(a?.name || ''))) ||
         assets.find((a) => /Source\.zip$/i.test(String(a?.name || '')));
       const shaAsset = assets.find((a) => /SHA256\.txt$/i.test(String(a?.name || '')));
+      const sigAsset = assets.find((a) => /SHA256\.txt\.sig$/i.test(String(a?.name || '')));
       const patchUrl = patchAsset ? patchAsset.browser_download_url : '';
       const patchName = patchAsset ? patchAsset.name : '';
       const patchSize = patchAsset ? (Number(patchAsset.size) || 0) : 0;
       const shaUrl = shaAsset ? shaAsset.browser_download_url : '';
+      const sigUrl = sigAsset ? sigAsset.browser_download_url : (shaUrl ? `${shaUrl}.sig` : '');
       const releaseUrl = data?.html_url || RELEASES_URL;
       const notes = String(data?.body || '').slice(0, 600);
-      const { sha } = await fetchExpectedSha(shaUrl, patchName, '');
-      return { ok: true, latest, hasUpdate: compareSemver(latest, current) > 0, patchUrl, patchName, patchSize, expectedSha256: sha, releaseUrl, notes };
+      const hasUpdate = compareSemver(latest, current) > 0;
+      const verified = hasUpdate ? await fetchExpectedSha(shaUrl, patchName, '', 8000, sigUrl) : { sha: '', sigVerified: false };
+      return {
+        ok: true,
+        latest,
+        hasUpdate,
+        patchUrl: verified.sigVerified ? patchUrl : '',
+        patchName,
+        patchSize,
+        expectedSha256: verified.sigVerified ? verified.sha : '',
+        sigVerified: !!verified.sigVerified,
+        sigError: verified.sigVerified ? '' : (verified.error || ''),
+        releaseUrl,
+        notes
+      };
     }
 
     // 共享代理 IP 容易触发 GitHub API 60次/h HTTP 403 限流，回退免限流的 releases/latest 跳转页
@@ -225,8 +315,21 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
     const patchUrl = `${RELEASES_URL}/download/${tag}/${patchName}`;
     const shaUrl = `${RELEASES_URL}/download/${tag}/SoundBin-${latest}-SHA256.txt`;
     const releaseUrl = `${RELEASES_URL}/tag/${tag}`;
-    const { sha } = await fetchExpectedSha(shaUrl, patchName, '');
-    return { ok: true, latest, hasUpdate: compareSemver(latest, current) > 0, patchUrl, patchName, patchSize: 0, expectedSha256: sha, releaseUrl, notes: '' };
+    const hasUpdate = compareSemver(latest, current) > 0;
+    const verified = hasUpdate ? await fetchExpectedSha(shaUrl, patchName, '') : { sha: '', sigVerified: false };
+    return {
+      ok: true,
+      latest,
+      hasUpdate,
+      patchUrl: verified.sigVerified ? patchUrl : '',
+      patchName,
+      patchSize: 0,
+      expectedSha256: verified.sigVerified ? verified.sha : '',
+      sigVerified: !!verified.sigVerified,
+      sigError: verified.sigVerified ? '' : (verified.error || ''),
+      releaseUrl,
+      notes: ''
+    };
   }
 
   async function checkViaMirror(src, current) {
@@ -289,45 +392,21 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
 
     const isNewer = compareSemver(latest, current) > 0;
     let expectedSha256 = '';
-    // 拉取对应 Release 的 SHA256.txt，同时校验该 Release 资产确实已发布且拿到加密校验值
-    const sr = await cloudFetch(applyMirrorUrl(shaUrl, src.base), {
-      headers: { 'User-Agent': `SoundBin/${current}` },
-      signal: AbortSignal.timeout(7000)
-    }).catch(() => null);
-    if (sr && sr.ok) {
-      expectedSha256 = parseSha256Text(await sr.text().catch(() => ''), patchName);
-    } else if (isNewer && sr && sr.status === 404) {
-      // main 分支版本号已升但 Release 资产尚未发布，不误报更新
-      return { ok: true, latest: current, hasUpdate: false, patchUrl: '', patchName: '', patchSize: 0, expectedSha256: '', releaseUrl: RELEASES_URL, notes: '' };
-    }
-    if (isNewer && !expectedSha256) {
-      const fb = await fetchExpectedSha(shaUrl, patchName, src.base, 6000);
-      expectedSha256 = fb.sha;
-      if (!expectedSha256 && fb.status === 404) {
-        return { ok: true, latest: current, hasUpdate: false, patchUrl: '', patchName: '', patchSize: 0, expectedSha256: '', releaseUrl: RELEASES_URL, notes: '' };
+    let sigVerified = false;
+    if (isNewer) {
+      // 3.7.0 镜像拉取 SHA256.txt + SHA256.txt.sig 并强制通过内置 Ed25519 公钥验签
+      const verified = await fetchExpectedSha(shaUrl, patchName, src.base, 7000);
+      if (!verified.sigVerified && verified.status === 404) {
+        return { ok: true, latest: current, hasUpdate: false, patchUrl: '', patchName: '', patchSize: 0, expectedSha256: '', sigVerified: false, releaseUrl: RELEASES_URL, notes: '' };
       }
-      if (!expectedSha256) throw new Error('mirror-sha256-missing');
+      if (!verified.sigVerified || !verified.sha) {
+        throw new Error(verified.error || 'mirror-signature-verify-failed');
+      }
+      expectedSha256 = verified.sha;
+      sigVerified = true;
     }
 
-    // 最佳努力交叉校验：若官方 GitHub 短超时内可达且返回的 SHA-256 与镜像不一致，立即拒绝该镜像防篡改
-    if (expectedSha256) {
-      try {
-        const offResp = await cloudFetch(shaUrl, {
-          headers: { 'User-Agent': `SoundBin/${current}` },
-          signal: AbortSignal.timeout(2200)
-        });
-        if (offResp && offResp.ok) {
-          const offSha = parseSha256Text(await offResp.text().catch(() => ''), patchName);
-          if (offSha && offSha !== expectedSha256) {
-            throw new Error('mirror-sha256-mismatch-with-official');
-          }
-        }
-      } catch (e) {
-        if (String(e?.message || '').includes('mismatch')) throw e;
-      }
-    }
-
-    return { ok: true, latest, hasUpdate: isNewer, patchUrl, patchName, patchSize, expectedSha256, releaseUrl, notes };
+    return { ok: true, latest, hasUpdate: isNewer, patchUrl, patchName, patchSize, expectedSha256, sigVerified, releaseUrl, notes };
   }
 
   async function checkUpdate(opts = {}) {
@@ -367,8 +446,12 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
     const canonicalUrl = String(opts?.patchUrl || '');
     const version = String(opts?.version || 'latest').replace(/[^0-9A-Za-z._-]/g, '');
     const expectedSha256 = String(opts?.expectedSha256 || '').trim().toUpperCase();
-    const allowedUrl = /^https:\/\//i.test(canonicalUrl) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(canonicalUrl);
-    if (!canonicalUrl || !allowedUrl) return { ok: false, error: '无效的更新包地址' };
+    if (!isAllowedPatchUrl(canonicalUrl, !!opts?.allowLocalTest)) {
+      return { ok: false, error: '更新包地址不在官方域名白名单内，已拒绝下载' };
+    }
+    if (!/^[A-F0-9]{64}$/.test(expectedSha256)) {
+      return { ok: false, error: '缺少或无效的 SHA-256 校验值，已拒绝下载未签名更新包' };
+    }
 
     const skipSet = new Set(Array.isArray(opts?.skipSources) ? opts.skipSources : []);
     const sources = buildSourceOrder(opts?.preferredSourceId || '').filter((s) => !skipSet.has(s.id));
@@ -460,10 +543,7 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
 
         if (received < 128) throw new Error('更新包体积异常');
         const actualSha = hash.digest('hex').toUpperCase();
-        if (!expectedSha256 && src.id !== 'github') {
-          throw new Error('缺少 SHA-256 校验值，拒绝从第三方镜像安装');
-        }
-        if (expectedSha256 && actualSha !== expectedSha256) {
+        if (actualSha !== expectedSha256) {
           throw new Error('SHA-256 校验不匹配');
         }
 
@@ -664,4 +744,12 @@ function createHotUpdater({ app, cloudFetch, getUserDataDir }) {
   return { checkUpdate, downloadPatch, applyAndRestart, canHotUpdate, getConfig, setConfig };
 }
 
-module.exports = { createHotUpdater, BUILT_IN_MIRRORS, normalizeMirrorBase, applyMirrorUrl };
+module.exports = {
+  createHotUpdater,
+  BUILT_IN_MIRRORS,
+  RELEASE_PUBLIC_KEY_PEM,
+  normalizeMirrorBase,
+  applyMirrorUrl,
+  isAllowedPatchUrl,
+  verifySha256Signature
+};

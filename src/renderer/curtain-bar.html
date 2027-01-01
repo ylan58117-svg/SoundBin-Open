@@ -25,25 +25,71 @@
   .dot { width: 6px; height: 6px; border-radius: 50%; background: #34d399; box-shadow: 0 0 8px rgba(52, 211, 153, 0.85); pointer-events: none; }
   .hint { color: #67b6ff; font-size: 11px; font-weight: 600; pointer-events: none; }
   .brand { pointer-events: none; }
+  body.light .bar {
+    border-color: rgba(37, 99, 235, 0.38);
+    background: linear-gradient(180deg, rgba(248, 250, 252, 0.97), rgba(238, 244, 251, 0.99));
+    color: #0f172a;
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
+  }
+  body.light .bar:hover {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.99), rgba(226, 238, 252, 0.99));
+    border-color: #2563eb;
+  }
+  body.light .bar.dragging {
+    border-color: #059669;
+    background: linear-gradient(180deg, rgba(236, 253, 245, 0.98), rgba(209, 250, 229, 0.99));
+  }
+  body.light .hint { color: #1d4ed8; }
+  body.light .dot { background: #10b981; box-shadow: 0 0 6px rgba(16, 185, 129, 0.65); }
+  .wrap { width: 100%; height: 100%; display: flex; align-items: stretch; }
+  .wrap.vert { flex-direction: column; }
+  .bar { flex: 1 1 auto; min-width: 0; }
+  .spot-btn {
+    flex: 0 0 auto; width: 32px; border: 1px solid rgba(78, 163, 255, 0.58); border-left: 0;
+    background: linear-gradient(180deg, rgba(22, 46, 78, 0.96), rgba(14, 28, 48, 0.98));
+    color: #fde047; font-size: 13px; font-weight: 700; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; padding: 0;
+    transition: background .14s, color .14s;
+  }
+  .spot-btn:hover { background: linear-gradient(180deg, rgba(37, 99, 235, 0.96), rgba(29, 78, 216, 0.98)); color: #fff; }
+  .spot-btn.edge-top { border-top: 0; border-radius: 0 0 12px 0; }
+  .spot-btn.edge-bottom { border-bottom: 0; border-radius: 0 12px 0 0; }
+  .spot-btn.edge-left { width: 100%; height: 30px; border-left: 0; border-top: 0; border-radius: 0 0 12px 0; }
+  .spot-btn.edge-right { width: 100%; height: 30px; border-right: 0; border-top: 0; border-radius: 0 0 0 12px; }
+  .bar.has-spot.edge-top { border-radius: 0 0 0 12px; }
+  .bar.has-spot.edge-bottom { border-radius: 12px 0 0 0; }
+  .bar.has-spot.edge-left { border-radius: 0 12px 0 0; border-bottom: 0; }
+  .bar.has-spot.edge-right { border-radius: 12px 0 0 0; border-bottom: 0; }
+  body.light .spot-btn {
+    border-color: rgba(37, 99, 235, 0.38);
+    background: linear-gradient(180deg, rgba(239, 246, 255, 0.98), rgba(219, 234, 254, 0.99));
+    color: #d97706;
+  }
+  body.light .spot-btn:hover { background: #2563eb; color: #fff; }
 </style>
 </head>
 <body>
-  <button type="button" class="bar edge-top" id="pullBtn">
-    <img class="ico" id="barIco" src="../assets/icons/tech-blue--standard.png" alt="" />
-    <span class="dot"></span>
-    <span class="brand">SoundBin</span>
-    <span class="hint" id="barHint">▾ Expand</span>
-  </button>
+  <div class="wrap" id="barWrap">
+    <button type="button" class="bar has-spot edge-top" id="pullBtn">
+      <img class="ico" id="barIco" src="../assets/icons/tech-blue--standard.png" alt="" />
+      <span class="dot"></span>
+      <span class="brand">SoundBin</span>
+      <span class="hint" id="barHint">▾ Expand</span>
+    </button>
+    <button type="button" class="spot-btn edge-top" id="spotBtn" title="⚡ Quick Spot to DAW cursor (F9 / Alt+Shift+V)">⚡</button>
+  </div>
   <script>
+    const wrap = document.getElementById('barWrap');
     const btn = document.getElementById('pullBtn');
+    const spotBtn = document.getElementById('spotBtn');
     const ico = document.getElementById('barIco');
     const hint = document.getElementById('barHint');
     const I18N = {
-      'en-US': { expand: 'Expand', tip: 'Drag to snap to any screen edge · Click to expand (Ctrl+Alt+C)' },
-      'zh-CN': { expand: '展开', tip: '拖动可吸附至屏幕上下左右边缘 · 点击展开 (Ctrl+Alt+C)' },
-      'zh-TW': { expand: '展開', tip: '拖曳可吸附至螢幕上下左右邊緣 · 點擊展開 (Ctrl+Alt+C)' },
-      'ja-JP': { expand: '展開', tip: 'ドラッグで画面の上下左右にスナップ · クリックで展開 (Ctrl+Alt+C)' },
-      'ko-KR': { expand: '펼치기', tip: '드래그하여 화면 상하좌우 가장자리에 스냅 · 클릭하여 펼치기 (Ctrl+Alt+C)' }
+      'en-US': { expand: 'Expand', tip: 'Drag to snap to any screen edge · Click to expand (Ctrl+Alt+C)', spotTip: '⚡ Spot selected audio directly to DAW cursor without expanding (Global hotkey: F9)' },
+      'zh-CN': { expand: '展开', tip: '拖动可吸附至屏幕上下左右边缘 · 点击展开 (Ctrl+Alt+C)', spotTip: '⚡ 不展开窗口直接投递选中音频到 DAW 光标轨（全局热键 F9）' },
+      'zh-TW': { expand: '展開', tip: '拖曳可吸附至螢幕上下左右邊緣 · 點擊展開 (Ctrl+Alt+C)', spotTip: '⚡ 不展開視窗直接投遞選中音訊到 DAW 游標軌（全域熱鍵 F9）' },
+      'ja-JP': { expand: '展開', tip: 'ドラッグで画面の上下左右にスナップ · クリックで展開 (Ctrl+Alt+C)', spotTip: '⚡ ウィンドウを展開せず DAW カーソルへ直接送出（グローバル F9）' },
+      'ko-KR': { expand: '펼치기', tip: '드래그하여 화면 상하좌우 가장자리에 스냅 · 클릭하여 펼치기 (Ctrl+Alt+C)', spotTip: '⚡ 창을 펼치지 않고 DAW 커서 트랙으로 즉시 전송 (전역 단축키 F9)' }
     };
     const ARROWS = { top: '▾', bottom: '▴', left: '▸', right: '◂' };
     let curLang = 'en-US';
@@ -51,12 +97,22 @@
     function renderBar() {
       const pack = I18N[curLang] || I18N['en-US'];
       document.documentElement.lang = curLang;
+      const isVert = curEdge === 'left' || curEdge === 'right';
+      wrap.classList.toggle('vert', isVert);
       btn.classList.remove('edge-top', 'edge-bottom', 'edge-left', 'edge-right');
       btn.classList.add('edge-' + curEdge);
+      spotBtn.classList.remove('edge-top', 'edge-bottom', 'edge-left', 'edge-right');
+      spotBtn.classList.add('edge-' + curEdge);
       btn.title = pack.tip;
+      spotBtn.title = pack.spotTip;
       const arrow = ARROWS[curEdge] || '▾';
-      hint.textContent = (curEdge === 'left' || curEdge === 'right') ? arrow : (arrow + ' ' + pack.expand);
+      hint.textContent = isVert ? arrow : (arrow + ' ' + pack.expand);
     }
+    spotBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    spotBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (window.sb) window.sb.invoke('daw:quick-deliver').catch(() => {});
+    });
     function applyLang(lang) {
       const s = String(lang || 'en-US');
       curLang = I18N[s] ? s : (s.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en-US');
@@ -64,6 +120,9 @@
     }
     function applyEdge(edge) {
       if (ARROWS[edge]) { curEdge = edge; renderBar(); }
+    }
+    function applyTheme(isLight) {
+      document.body.classList.toggle('light', !!isLight);
     }
     let down = false, dragging = false, sx = 0, sy = 0, raf = 0;
     btn.addEventListener('pointerdown', (e) => {
@@ -107,9 +166,15 @@
     if (window.sb) {
       window.sb.invoke('window:get-icon').then((r) => { if (r && r.skin) ico.src = `../assets/icons/${r.skin}.png`; }).catch(() => {});
       window.sb.invoke('app:get-lang').then((r) => { if (r && r.lang) applyLang(r.lang); }).catch(() => {});
-      window.sb.invoke('window:curtain-state').then((r) => { if (r && r.edge) applyEdge(r.edge); }).catch(() => {});
+      window.sb.invoke('window:curtain-state').then((r) => {
+        if (r && r.edge) applyEdge(r.edge);
+        if (r && typeof r.light === 'boolean') applyTheme(r.light);
+      }).catch(() => {});
       window.sb.on('app:lang-changed', (p) => applyLang(typeof p === 'string' ? p : p?.lang));
-      window.sb.on('curtain:mode', (m) => { if (m && m.edge) applyEdge(m.edge); });
+      window.sb.on('curtain:mode', (m) => {
+        if (m && m.edge) applyEdge(m.edge);
+        if (m && typeof m.light === 'boolean') applyTheme(m.light);
+      });
     }
   </script>
 </body>

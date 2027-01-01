@@ -191,7 +191,7 @@ export const CONCEPTS = [
 ];
 
 // 否定词：出现在概念前一小段里，就当成"要避开这个"
-const NEG = ['不要', '不能', '没有', '不用', '无需', '避免', '别', '无', '去掉', '减去', '不'];
+const NEG = ['不要', '不能', '没有', '不用', '无需', '避免', '别', '无', '去掉', '减去', '不', 'without', 'no', 'avoid', 'exclude', 'excluding', 'not', 'minus'];
 
 // 字段权重：名字最可信，标签和路径次之
 const FIELD_W = [1.0, 0.7, 0.6, 0.35];
@@ -237,11 +237,15 @@ function tagText(it) {
 /** 一个条目的检索文档：保留原文（给中文子串用）和 token 集合（给英文词根用）。 */
 function docFor(it) {
   if (it._aiDoc) return it._aiDoc;
-  const ucs = it.ucs ? [it.ucs.category, it.ucs.sub, it.ucs.desc].filter(Boolean).join(' ') : '';
+  const ucs = [
+    it.ucsCatId || '',
+    it.ucs ? [it.ucs.catId, it.ucs.category, it.ucs.sub, it.ucs.fxName, it.ucs.desc].filter(Boolean).join(' ') : ''
+  ].filter(Boolean).join(' ');
+  const tagAndNotes = [tagText(it), it.notes || ''].filter(Boolean).join(' ');
   const texts = [
     (it.name || '').replace(/\.[^.]+$/, ''),
     ucs,
-    tagText(it),
+    tagAndNotes,
     it.dir || ''
   ].map((s) => String(s).toLowerCase());
   const fields = texts.map((text, i) => ({ text, tokens: tokensOf(text), w: FIELD_W[i] }));
@@ -335,7 +339,7 @@ export function parseQuery(query) {
   while ((m = re.exec(q))) {
     const t = m[0];
     if (known.has(t)) continue;
-    if (NEG.some((n) => /[a-z]/.test(n) && q.slice(Math.max(0, m.index - 10), m.index).includes(n))) continue;
+    if (isNegated(q, m.index)) continue;
     if (!literals.includes(t)) literals.push(t);
   }
 
@@ -346,6 +350,46 @@ export function parseQuery(query) {
     negative: items.filter((i) => i.neg),
     labels: items.map((i) => (i.neg ? '避开 ' : '') + i.concept.label)
   };
+}
+
+/** 3.7.0 从自然语言检索句中解析用户明确指定的条数（如「找5个铁门声」「评分前8」「top 10 sounds」），避开 Hz/dB/秒/星/bit 等技术单位 */
+export function extractRequestedCount(query) {
+  const q = String(query || '').trim();
+  if (!q) return 0;
+  const zhNumToInt = (raw) => {
+    const s = String(raw || '').trim();
+    if (/^\d+$/.test(s)) return parseInt(s, 10);
+    const map = { '零': 0, '一': 1, '二': 2, '两': 2, '兩': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+    if (s === '十') return 10;
+    if (s.includes('十')) {
+      const [a, b] = s.split('十');
+      const tens = a ? (map[a] ?? 0) : 1;
+      const ones = b ? (map[b] ?? 0) : 0;
+      return tens * 10 + ones;
+    }
+    if (s === '百' || s === '一百') return 100;
+    return map[s] ?? 0;
+  };
+  const clampN = (n) => (Number.isFinite(n) && n >= 1 && n <= 100) ? Math.floor(n) : 0;
+  // 先剔除明确技术参数，避免「4星」「5秒」「100Hz」「24bit」「4 star」误触发
+  const clean = q
+    .replace(/\b\d+(?:\.\d+)?\s*(?:k?hz|db|ms|sec|secs|seconds?|bits?|bpm|ch|channels?|stars?|k)\b/gi, ' ')
+    .replace(/\d+(?:\.\d+)?\s*(?:赫兹|千赫|分贝|毫秒|秒钟|秒|分钟|小时|星以上|星以下|星|位|声道|比特|千字节|兆)/g, ' ');
+
+  const patterns = [
+    /(?:排名前|评分前|高分前|最像的?前|最匹配的?前|只要前|前)\s*([1-9]\d{0,2}|[一二两兩三四五六七八九十]{1,3})\s*(?:个|条|段|首|款|份|声|组|位|名|支)?/,
+    /(?:找(?:出)?|挑(?:选|出)?|选(?:出)?|给(?:我)?|来|列(?:出)?|搜(?:索|出)?|筛(?:选|出)?|只要|最多|返回|输出|要)\s*(?:最[好佳匹配高分相似]*的?\s*)?(?:大约|大概|约)?\s*([1-9]\d{0,2}|[一二两兩三四五六七八九十]{1,3})\s*(?:个|条|段|首|款|份|声|组|支)/,
+    /\b(?:top|best|first)\s+([1-9]\d{0,2})\b/i,
+    /\b(?:find|give\s+me|show(?:\s+me)?|pick|return|list|get)\s+(?:me\s+)?(?:the\s+)?(?:top\s+|best\s+)?([1-9]\d{0,2})\s+[a-z][a-z0-9-]*/i
+  ];
+  for (const re of patterns) {
+    const hit = clean.match(re);
+    if (hit && hit[1]) {
+      const n = clampN(zhNumToInt(hit[1]));
+      if (n > 0) return n;
+    }
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -468,21 +512,30 @@ function termWeight(doc, term) {
   if (isLatin) {
     const parts = t.split(/[^a-z0-9]+/).filter(Boolean);
     if (!parts.length) return 0;
+    const latinHit = (f, p) => {
+      // 短拉丁词（如 car / ice / gun / dog）强制按词边界或词根前缀命中，杜绝 scar/carpet/voice 误召回
+      if (p.length <= 4) {
+        for (const tok of f.tokens) {
+          if (tok === p || (p.length >= 3 && tok.startsWith(p))) return true;
+        }
+        return false;
+      }
+      if (f.text.includes(p)) return true;
+      for (const tok of f.tokens) {
+        if (tok.startsWith(p)) return true;
+      }
+      return false;
+    };
     for (const f of doc.fields) {
       if (parts.length === 1) {
-        const p = parts[0];
-        if (f.text.includes(p)) { best = Math.max(best, f.w); continue; }
-        for (const tok of f.tokens) {
-          if (tok.includes(p)) { best = Math.max(best, f.w); break; }
-        }
+        if (latinHit(f, parts[0])) best = Math.max(best, f.w);
       } else {
         // 多词短语（如 "night street" / "door open"）：所有词都出现在同一字段内即命中，跨字段部分命中给 0.65 权重
-        if (parts.every((p) => f.text.includes(p))) best = Math.max(best, f.w);
+        if (parts.every((p) => latinHit(f, p))) best = Math.max(best, f.w);
       }
     }
     if (!best && parts.length > 1) {
-      const allText = doc.fields.map((f) => f.text).join(' ');
-      if (parts.every((p) => allText.includes(p))) best = 0.65;
+      if (parts.every((p) => doc.fields.some((f) => latinHit(f, p)))) best = 0.65;
     }
     return best;
   }
@@ -537,7 +590,8 @@ export function buildStreamRankMessages(query, rows, opts = {}) {
   const target = opts.target ? `\n当前选中的素材：${opts.target}` : '';
   const ucsHint = Array.isArray(opts.ucsCatIds) && opts.ucsCatIds.length ? `\n匹配到的官方 UCS v8.2.1 分类：${opts.ucsCatIds.join(', ')}` : '';
   const outLang = aiLangName(opts.lang);
-  const maxPicks = Math.max(12, Math.min(100, Number(opts.maxPicks) || 36));
+  const maxPicks = Math.max(1, Math.min(100, Number(opts.maxPicks) || 36));
+  const exactCount = !!opts.exactCount;
   const hasVision = !!(opts.vision && (opts.vision.scene || (opts.vision.sounds && opts.vision.sounds.length)));
   const compactRows = rows.map((r, idx) => [
     idx,
@@ -554,7 +608,9 @@ export function buildStreamRankMessages(query, rows, opts = {}) {
     'The user provides a query and indexed candidates [i, name, ucs, desc, durSec, sr, ch, hints].',
     'Pick ONLY matching candidates by their integer index i (0-based). Never invent indices.',
     'Strictly exclude candidates matching anything the user asked to avoid/exclude.',
-    `Include ALL genuinely relevant matches (up to ${maxPicks}) rather than stopping early at 10-12 when more strong matches exist.`
+    exactCount
+      ? `STRICT COUNT: The user specifically requested ${maxPicks} match(es). Output at most ${maxPicks} best matches, ranked best-first.`
+      : `Include ALL genuinely relevant matches (up to ${maxPicks}) rather than stopping early at 10-12 when more strong matches exist.`
   ];
   if (hasVision) {
     systemLines.push(
@@ -625,7 +681,7 @@ export function buildAgentMessages(query, rows, opts = {}) {
   const target = opts.target ? `\n当前选中的素材：${opts.target}` : '';
   const ucsHint = Array.isArray(opts.ucsCatIds) && opts.ucsCatIds.length ? `\n匹配到的官方 UCS v8.2.1 分类：${opts.ucsCatIds.join(', ')}` : '';
   const outLang = aiLangName(opts.lang);
-  const maxPicks = Math.max(12, Math.min(100, Number(opts.maxPicks) || 36));
+  const maxPicks = Math.max(1, Math.min(100, Number(opts.maxPicks) || 36));
   const hasVision = !!(opts.vision && (opts.vision.scene || (opts.vision.sounds && opts.vision.sounds.length)));
   const systemLines = [
     'You are a film/game sound design SFX library search assistant.',
@@ -937,6 +993,7 @@ export function buildScanMessages(query, items, opts = {}) {
   const slice = pool.slice(start, start + count);
   const rows = slice.map((it, i) => scanRow(it, i));
   const outLang = aiLangName(opts.lang);
+  const maxPicks = Math.max(1, Math.min(100, Number(opts.maxPicks) || 20));
   const hasVision = !!(opts.vision && (opts.vision.scene || (opts.vision.sounds && opts.vision.sounds.length)));
   const systemLines = [
     'You are a film/game sound design SFX library search assistant.',
@@ -949,7 +1006,7 @@ export function buildScanMessages(query, items, opts = {}) {
   systemLines.push(
     `Write each "r" (short reason) and optional "note" in ${outLang}. Output strict JSON only:`,
     `{"picks":[{"i":sliceIndex,"s":0-100,"r":"short reason in ${outLang}"}],"note":"optional summary in ${outLang}"}`,
-    'Max 20 picks sorted descending by relevance; return {"picks":[]} if none match.'
+    `Max ${maxPicks} picks sorted descending by relevance; return {"picks":[]} if none match.`
   );
   const system = systemLines.join('\n');
   const user = [

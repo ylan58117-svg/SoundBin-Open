@@ -170,17 +170,19 @@ export function clampFx(p) {
   };
 }
 
-/** 混响用的脉冲响应：指数衰减噪声 + 一阶低通做高频阻尼，听感比纯噪声自然。 */
-function makeImpulse(ctx, seconds, dampHz) {
+/** 混响用的脉冲响应：指数衰减噪声 + 一阶低通做高频阻尼，听感比纯噪声自然。seedOffset 用于多声道分组去相关。 */
+function makeImpulse(ctx, seconds, dampHz, seedOffset = 0) {
   const sr = ctx.sampleRate;
   const len = Math.max(1, Math.floor(sr * seconds));
   const buf = ctx.createBuffer(2, len, sr);
   const damp = Math.max(0.02, Math.min(1, (dampHz || 5000) / (sr / 2)));
+  const salt = (Math.imul(Number(seedOffset) || 0, 0x27d4eb2d) >>> 0);
   for (let ch = 0; ch < 2; ch++) {
     const d = buf.getChannelData(ch);
     let z = 0;
     // 前后两段不同的随机种子，左右声道去相关，声像才不会挤在中间
-    let seed = (ch ? 0x9e3779b1 : 0x85ebca6b) >>> 0;
+    let seed = ((ch ? 0x9e3779b1 : 0x85ebca6b) ^ salt) >>> 0;
+    if (seed === 0) seed = 0x85ebca6b;
     for (let i = 0; i < len; i++) {
       seed ^= seed << 13; seed >>>= 0;
       seed ^= seed >> 17;
@@ -229,7 +231,7 @@ function makeCrushCurve(amount) {
  * 建立一条效果链。返回 input/output 两个 GainNode，外部只管两头。
  * update() 是幂等的：实时试听时拖动滑杆会反复调用。
  */
-export function createFxChain(ctx, params) {
+export function createFxChain(ctx, params, { impulseSeed = 0 } = {}) {
   const p0 = clampFx(params);
 
   const input = ctx.createGain();
@@ -266,7 +268,7 @@ export function createFxChain(ctx, params) {
   const wet = ctx.createGain();
   const conv = ctx.createConvolver();
   conv.normalize = true;
-  conv.buffer = makeImpulse(ctx, p0.revTime, p0.revDamp);
+  conv.buffer = makeImpulse(ctx, p0.revTime, p0.revDamp, impulseSeed);
 
   // 1.9.7 延时：comp → delay → 湿声 → output；delay → 低通阻尼 → feedback → delay
   // 反馈环里放一个低通，重复几次会越来越暗，听感像空间里的回声而不是机械叠响。
@@ -662,22 +664,126 @@ export function evalEqResponseDb(params, freqs, sampleRate = 48000) {
   return evalCoeffsDb(coeffs, freqs, sr);
 }
 
+/** 3.7.0 Phase 2 (2.2): 无损时间轴倒放（完整保留全部声道，用于 Whoosh / Riser 等高频声音设计）。 */
+export function reverseAudioBuffer(buffer) {
+  if (!buffer) return buffer;
+  const ch = Math.max(1, buffer.numberOfChannels);
+  const len = buffer.length;
+  const sr = buffer.sampleRate;
+  const out = new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: sr });
+  for (let c = 0; c < ch; c++) {
+    const src = buffer.getChannelData(c);
+    const dst = out.getChannelData(c);
+    for (let i = 0, j = len - 1; i < len; i++, j--) {
+      dst[i] = src[j];
+    }
+  }
+  return out;
+}
+
+/** 计算混响/延时所需的尾音帧数（追加于干声之后，不截断尾音）。 */
+function fxTailFrames(fx, sampleRate) {
+  if (!fx || !fx.enabled) return 0;
+  const tailSec = (fx.revOn ? Math.min(2.5, Number(fx.revTime) || 0.8) : 0)
+    + (fx.delayOn ? Math.min(1.5, (Number(fx.delayTime) || 0.25) * 2.5) : 0);
+  return Math.round(Math.min(3.5, tailSec) * sampleRate);
+}
+
 /**
- * 离线跑一遍效果链，返回处理后的 AudioBuffer。
- * 只取前两个声道（SoundBin 的试听和修剪都是立体声语义），多声道素材会在 UI 上提示。
+ * 3.7.0 Phase 2 (2.2): 多声道无损分组内置 DSP 渲染器。
+ * - 移除旧版 Math.min(2, ch) 硬截断，完整保留 5.0 / 5.1 / 7.1 / Ambisonics 原始声道数；
+ * - 5.1 (6ch) / 7.1 (8ch) 将 L/R、Ls/Rs、Lrs/Rrs 按立体声对渲染，C 与 LFE 独立单轨渲染避免串音；
+ * - 混响与延时尾音按声道完整保留并追加在干声末端。
+ */
+export async function renderFxMultichannel(buffer, params, { includeTail = true } = {}) {
+  const ch = Math.max(1, buffer.numberOfChannels);
+  const sr = buffer.sampleRate;
+  const fx = clampFx(params);
+  const tail = includeTail ? fxTailFrames(fx, sr) : 0;
+  const totalLen = buffer.length + tail;
+
+  if (ch <= 2) {
+    // 单声道时 width 矩阵需 2ch 内部通道，渲染后还原单声道；立体声直通 2ch
+    const renderCh = ch === 1 && !fx.widthOn && !fx.revOn && !fx.modOn ? 1 : 2;
+    const off = new OfflineAudioContext(renderCh, totalLen, sr);
+    const chain = createFxChain(off, ch === 1 ? { ...fx, widthOn: false } : fx);
+    const src = off.createBufferSource();
+    if (ch === 1 && renderCh === 2) {
+      const dup = new AudioBuffer({ numberOfChannels: 2, length: buffer.length, sampleRate: sr });
+      const d0 = buffer.getChannelData(0);
+      dup.getChannelData(0).set(d0);
+      dup.getChannelData(1).set(d0);
+      src.buffer = dup;
+    } else {
+      src.buffer = buffer;
+    }
+    src.connect(chain.input);
+    chain.output.connect(off.destination);
+    src.start(0);
+    const rendered = await off.startRendering();
+    if (ch === 1 && rendered.numberOfChannels > 1) {
+      const mono = new AudioBuffer({ numberOfChannels: 1, length: rendered.length, sampleRate: sr });
+      const l = rendered.getChannelData(0);
+      const r = rendered.getChannelData(1);
+      const dst = mono.getChannelData(0);
+      for (let i = 0; i < rendered.length; i++) dst[i] = 0.5 * (l[i] + r[i]);
+      return mono;
+    }
+    return rendered;
+  }
+
+  // 多声道分组策略：5.1 (L,R,C,LFE,Ls,Rs) & 7.1 (L,R,C,LFE,Ls,Rs,Lrs,Rrs) 隔离中置与低音炮防串音
+  let groups;
+  if (ch === 6) groups = [[0, 1], [2], [3], [4, 5]];
+  else if (ch === 8) groups = [[0, 1], [2], [3], [4, 5], [6, 7]];
+  else {
+    groups = [];
+    for (let i = 0; i < ch; i += 2) {
+      if (i + 1 < ch) groups.push([i, i + 1]);
+      else groups.push([i]);
+    }
+  }
+
+  const out = new AudioBuffer({ numberOfChannels: ch, length: totalLen, sampleRate: sr });
+  for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+    const grp = groups[gIdx];
+    const isMonoGrp = grp.length === 1;
+    const subIn = new AudioBuffer({ numberOfChannels: 2, length: buffer.length, sampleRate: sr });
+    if (isMonoGrp) {
+      const monoData = buffer.getChannelData(grp[0]);
+      subIn.getChannelData(0).set(monoData);
+      subIn.getChannelData(1).set(monoData);
+    } else {
+      subIn.getChannelData(0).set(buffer.getChannelData(grp[0]));
+      subIn.getChannelData(1).set(buffer.getChannelData(grp[1]));
+    }
+    const off = new OfflineAudioContext(2, totalLen, sr);
+    const subFx = isMonoGrp ? { ...fx, widthOn: false, width: 1.0 } : fx;
+    const chain = createFxChain(off, subFx, { impulseSeed: gIdx + 1 });
+    const src = off.createBufferSource();
+    src.buffer = subIn;
+    src.connect(chain.input);
+    chain.output.connect(off.destination);
+    src.start(0);
+    const rendered = await off.startRendering();
+    if (isMonoGrp) {
+      const l = rendered.getChannelData(0);
+      const r = rendered.getChannelData(1);
+      const dst = out.getChannelData(grp[0]);
+      for (let i = 0; i < totalLen; i++) dst[i] = 0.5 * (l[i] + r[i]);
+    } else {
+      out.getChannelData(grp[0]).set(rendered.getChannelData(0));
+      out.getChannelData(grp[1]).set(rendered.getChannelData(1));
+    }
+  }
+  return out;
+}
+
+/**
+ * 离线跑一遍效果链，返回处理后的 AudioBuffer（完整保留全部声道与混响/延时尾音）。
  */
 export async function renderOffline(buffer, params) {
-  const ch = Math.min(2, buffer.numberOfChannels);
-  const off = new OfflineAudioContext(ch, buffer.length, buffer.sampleRate);
-  const chain = createFxChain(off, params);
-
-  const src = off.createBufferSource();
-  src.buffer = buffer;
-  src.connect(chain.input);
-  chain.output.connect(off.destination);
-  src.start(0);
-
-  return await off.startRendering();
+  return await renderFxMultichannel(buffer, params, { includeTail: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -878,30 +984,89 @@ export function encodeAudioFormat(buffer, fmtId = 'wav24') {
 }
 
 /**
- * 3.2.0 统一单次离线烘焙管线：先裁剪 → 再一次性跑效果链 → 淡入淡出 → 变调变速
- * 相比旧版“先整条跑 FX 写盘 → 再读回解码裁剪写盘”，长文件裁短段快 5–20 倍！
+ * 3.7.0 Phase 2 (2.2) 统一所听即所得离线烘焙管线：
+ * 严格与实时试听声学顺序 100% 一致：
+ *   Trim 裁剪 → Reverse 倒放 → 干声 Fade 包络 → Varispeed 变调变速
+ *   → 多声道直通/分组内置 DSP（EQ/压缩/混响/延时/质感，尾音在干声淡出后自然延展）
+ *   → 可选目标工程采样率重采样。
  */
-export async function renderUnifiedOffline(buffer, { clip = null, fx = null, fade = null, pitchSt = 0 } = {}) {
+export async function renderUnifiedOffline(buffer, {
+  clip = null,
+  fx = null,
+  fade = null,
+  pitchSt = 0,
+  reverse = false,
+  targetSampleRate = 0
+} = {}) {
   let work = clip ? sliceAudioBuffer(buffer, clip.start, clip.end) : buffer;
-  const useFx = !!(fx && fx.enabled);
-  if (useFx) {
-    const ch = Math.min(2, work.numberOfChannels);
-    // 混响/延时开启时留出适量自然尾音余量（上限 3 秒，避免爆长）
-    const tailSec = (fx.revOn ? Math.min(2.5, Number(fx.revTime) || 0.8) : 0)
-      + (fx.delayOn ? Math.min(1.2, (Number(fx.delayTime) || 0.25) * 2) : 0);
-    const tailFrames = Math.round(Math.min(3, tailSec) * work.sampleRate);
-    const off = new OfflineAudioContext(ch, work.length + tailFrames, work.sampleRate);
-    const chain = createFxChain(off, fx);
-    const src = off.createBufferSource();
-    src.buffer = work;
-    src.connect(chain.input);
-    chain.output.connect(off.destination);
-    src.start(0);
-    work = await off.startRendering();
-  }
+  if (reverse) work = reverseAudioBuffer(work);
   if (hasFade(fade)) work = applyFadeToBuffer(work, fade);
   if (hasPitch(pitchSt)) work = await renderVarispeedBuffer(work, pitchSt);
+  const useFx = !!(fx && fx.enabled);
+  if (useFx) {
+    work = await renderFxMultichannel(work, fx, { includeTail: true });
+  }
+  const sr = Math.round(Number(targetSampleRate) || 0);
+  if (sr > 0 && sr !== work.sampleRate) {
+    work = await resampleAudioBuffer(work, sr);
+  }
   return work;
+}
+
+/**
+ * 3.7.0 Phase 2 (2.2) 干净 DAW 交付命名模板渲染（不含任何随机缓存哈希乱码）。
+ * 支持占位符：{ucs} {name} {fx} {pitch} {rev} {trim} {sr} {bd} {ch}
+ */
+export function formatBakeFileName(it, {
+  clip = null,
+  fade = null,
+  pitchSt = 0,
+  reverse = false,
+  fx = null,
+  vstName = '',
+  chLabel = '',
+  sampleRate = 0,
+  bitDepth = 24,
+  template = '{name}{fx}'
+} = {}) {
+  const rawName = String((it && it.name) || 'audio').replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]/g, '_').trim() || 'audio';
+  const ucsId = String((it && (it.ucsCatId || (it.ucs && it.ucs.catId))) || '').replace(/[^A-Za-z0-9_-]/g, '');
+  const pSt = clampPitchSt(pitchSt);
+  const pitchTag = hasPitch(pSt) ? `Pitch${pSt > 0 ? '+' : ''}${pSt % 1 === 0 ? pSt.toFixed(0) : pSt.toFixed(1)}st` : '';
+  const revTag = reverse ? 'Rev' : '';
+  const trimTag = clip ? 'Trim' : '';
+  const fxParts = [];
+  if (chLabel) fxParts.push(String(chLabel).replace(/[^A-Za-z0-9_-]/g, ''));
+  if (trimTag) fxParts.push(trimTag);
+  if (revTag) fxParts.push(revTag);
+  if (pitchTag) fxParts.push(pitchTag);
+  if (hasFade(fade)) fxParts.push('Fade');
+  if (fx && fx.enabled) fxParts.push('FX');
+  if (vstName) {
+    const cleanVst = String(vstName).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 18);
+    if (cleanVst) fxParts.push(cleanVst);
+  }
+  const fxJoined = fxParts.length ? '_' + fxParts.join('_') : '';
+  const srVal = Number(sampleRate) || (it && it.meta && Number(it.meta.sampleRate)) || 48000;
+  const srTag = srVal >= 1000 ? `${Math.round(srVal / 100) / 10}k`.replace(/\.0k$/, 'k') : `${srVal}Hz`;
+  const bdTag = bitDepth === 32 ? '32f' : `${bitDepth || 24}b`;
+  const tpl = String(template || '{name}{fx}').trim() || '{name}{fx}';
+  let out = tpl
+    .replace(/\{ucs\}/gi, ucsId)
+    .replace(/\{name\}/gi, rawName)
+    .replace(/\{fx\}/gi, fxJoined)
+    .replace(/\{pitch\}/gi, pitchTag)
+    .replace(/\{rev\}/gi, revTag)
+    .replace(/\{trim\}/gi, trimTag)
+    .replace(/\{sr\}/gi, srTag)
+    .replace(/\{bd\}/gi, bdTag)
+    .replace(/\{ch\}/gi, chLabel || '');
+  out = out
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/__+/g, '_')
+    .replace(/^[_.\-\s]+|[_.\-\s]+$/g, '')
+    .slice(0, 110);
+  return out || rawName;
 }
 
 /** 峰值电平（dBFS），导出后提示用。 */

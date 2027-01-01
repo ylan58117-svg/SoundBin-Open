@@ -47,7 +47,7 @@ export function modelBrandKey(modelId, providerHint = '') {
   if (/qwen|dashscope|tongyi/.test(s)) return 'qwen';
   if (/claude|anthropic|sonnet|opus|haiku/.test(s)) return 'claude';
   if (/gpt|openai|codex|\bo[134]\b|o[134]-/.test(s)) return 'openai';
-  if (/gemini|google/.test(s)) return 'gemini';
+  if (/gemini|google|antigravity|\bagy\b|helium|orchestrator/.test(s)) return 'gemini';
   if (/step-?\d|stepfun/.test(s)) return 'stepfun';
   if (/mimo|xiaomi/.test(s)) return 'xiaomi';
   if (/doubao|volc|ark|bytedance/.test(s)) return 'doubao';

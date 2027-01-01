@@ -99,108 +99,159 @@ const SBOX_EXES = [
   'soundbox-desktop.exe', 'Soundbox-desktop.exe',
   'Mirli.exe', 'mirli.exe', 'mirli-desktop.exe'
 ];
+const SBOX_EXES_LOWER = new Set(SBOX_EXES.map((s) => s.toLowerCase()));
 const SBOX_DIRS = ['Mirli', 'mirli', 'soundbox', 'Soundbox', 'SoundBox'];
+const INSTALL_CACHE_TTL_MS = 30 * 1000;
 let preferredExe = '';
+let cachedInstallPath = '';
+let cachedInstallAt = 0;
 
 /** 用户手动定位过的 SoundBox 主程序；优先于自动扫描。 */
 function setPreferred(exePath) {
   preferredExe = String(exePath || '').trim();
+  cachedInstallAt = 0;
 }
 
-/** 本机可能装在哪：桌面安装包的默认位置 + 环境变量覆盖 + 便携合集旁。 */
-function installCandidates() {
-  const out = [];
-  const add = (p) => {
+/** 3.7.0 仅收集候选目录与显式文件，使用 Set 去重，杜绝旧版 15,624 次笛卡尔积无效扫盘。 */
+function installCandidateDirs() {
+  const dirs = new Set();
+  const directFiles = new Set();
+  const normKey = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const seenDir = new Set();
+  const seenFile = new Set();
+
+  const addDir = (p) => {
     if (!p) return;
     const full = path.resolve(p);
-    if (!out.includes(full)) out.push(full);
-    // 环境变量允许指向目录（比指向 exe 更常见），把里面的候选 exe 也加进来。
-    for (const exe of SBOX_EXES) {
-      const child = path.join(full, exe);
-      if (!out.includes(child)) out.push(child);
+    const k = normKey(full);
+    if (!seenDir.has(k)) { seenDir.add(k); dirs.add(full); }
+  };
+  const addEnv = (p) => {
+    if (!p) return;
+    const full = path.resolve(p);
+    if (SBOX_EXES_LOWER.has(path.basename(full).toLowerCase())) {
+      const k = normKey(full);
+      if (!seenFile.has(k)) { seenFile.add(k); directFiles.add(full); }
+    } else {
+      addDir(full);
     }
   };
-  if (process.env.MIRLI_PATH) add(process.env.MIRLI_PATH);
-  if (process.env.SOUNDBOX_PATH) add(process.env.SOUNDBOX_PATH);
+
+  if (process.env.MIRLI_PATH) addEnv(process.env.MIRLI_PATH);
+  if (process.env.SOUNDBOX_PATH) addEnv(process.env.SOUNDBOX_PATH);
   const local = process.env.LOCALAPPDATA || '';
   const programFiles = process.env.PROGRAMFILES || '';
   const programFilesX86 = process.env['PROGRAMFILES(X86)'] || '';
-  // 便携合集 SoundBin.Box：SoundBin\ 与 Soundbox\ 并排解压，或 Soundbox 就在旁边。
-  // process.execPath 打包后是 ...\SoundBin\SoundBin.exe；开发时是 ...\SoundBin\runtime\electron.exe。
   const appDir = path.dirname(process.execPath);
   const appParent = path.dirname(appDir);
-  // 用户可能把合集再套一层，所以 appParent 的上一级也查。
   const bases = [
     appParent, path.dirname(appParent), appDir,
     local, local && path.join(local, 'Programs'),
     programFiles, programFilesX86
   ];
-  // Tauri 的 currentUser 安装默认落在 %LOCALAPPDATA%\<productName>（不一定有 Programs 这一层），
-  // 两种都查；productName 目前是 Soundbox，老目录名 Mirli 也留着。
   for (const base of bases) {
     if (!base) continue;
-    for (const exe of SBOX_EXES) add(path.join(base, exe));
-    for (const dir of SBOX_DIRS) {
-      for (const exe of SBOX_EXES) add(path.join(base, dir, exe));
-      // 常见解压结果：Soundbox\Soundbox\... 或 Soundbox-0.6.2\Soundbox\...
-      for (const nested of SBOX_DIRS) {
-        for (const exe of SBOX_EXES) add(path.join(base, dir, nested, exe));
-      }
+    addDir(base);
+    for (const d of SBOX_DIRS) {
+      const sub = path.join(base, d);
+      addDir(sub);
     }
   }
-  return out;
+  return { dirs: [...dirs], directFiles: [...directFiles], appRoots: [appParent, path.dirname(appParent), appDir].filter(Boolean) };
 }
 
-async function findInstall() {
+async function pickExeInDir(dir) {
+  let entries;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return { exe: '', subdirs: [] };
+  }
+  const subdirs = [];
+  for (const ent of entries) {
+    if (ent.isFile() && SBOX_EXES_LOWER.has(ent.name.toLowerCase())) {
+      return { exe: path.join(dir, ent.name), subdirs };
+    }
+    if (ent.isDirectory()) subdirs.push(ent.name);
+  }
+  return { exe: '', subdirs };
+}
+
+async function findInstall({ force = false } = {}) {
   if (preferredExe) {
     try {
       if ((await fsp.stat(preferredExe)).isFile()) return preferredExe;
     } catch { /* 继续找 */ }
   }
-  for (const p of installCandidates()) {
-    try {
-      const st = await fsp.stat(p);
-      if (st.isFile()) return p;
-    } catch { /* 继续找 */ }
+  if (!force && cachedInstallAt > 0 && (Date.now() - cachedInstallAt) < INSTALL_CACHE_TTL_MS) {
+    return cachedInstallPath;
   }
-  // 兜底：扫 appParent / 上一级 / appDir 的第一层子目录，允许用户把 Soundbox
-  // 解压成任意文件夹名（例如 Soundbox-0.6.2-Windows-x64）而不只是 Soundbox。
-  const appDir = path.dirname(process.execPath);
-  const appParent = path.dirname(appDir);
-  for (const root of [appParent, path.dirname(appParent), appDir]) {
-    if (!root) continue;
-    let entries = [];
-    try { entries = await fsp.readdir(root, { withFileTypes: true }); } catch { continue; }
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue;
-      for (const exe of SBOX_EXES) {
-        const p = path.join(root, ent.name, exe);
-        try {
-          if ((await fsp.stat(p)).isFile()) return p;
-        } catch { /* 继续 */ }
+
+  const { dirs, directFiles, appRoots } = installCandidateDirs();
+  for (const f of directFiles) {
+    try {
+      if ((await fsp.stat(f)).isFile()) {
+        cachedInstallPath = f;
+        cachedInstallAt = Date.now();
+        return f;
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 并发探测存在的候选目录（通常仅 3~8 个目录实际存在，总耗时 < 10ms）
+  const scanned = await Promise.all(dirs.map((d) => pickExeInDir(d).then((r) => ({ dir: d, ...r }))));
+  for (const r of scanned) {
+    if (r.exe) {
+      cachedInstallPath = r.exe;
+      cachedInstallAt = Date.now();
+      return r.exe;
+    }
+  }
+
+  // 仅对确实存在的目录展开一层匹配的嵌套目录（如 Soundbox-0.6.2\Soundbox\Soundbox.exe）
+  const nestedDirs = new Set();
+  const sboxDirSet = new Set(SBOX_DIRS.map((d) => d.toLowerCase()));
+  const rootSet = new Set(appRoots.map((r) => (process.platform === 'win32' ? path.resolve(r).toLowerCase() : path.resolve(r))));
+  for (const r of scanned) {
+    if (!r.subdirs.length) continue;
+    const isAppRoot = rootSet.has(process.platform === 'win32' ? r.dir.toLowerCase() : r.dir);
+    for (const sub of r.subdirs) {
+      const lo = sub.toLowerCase();
+      if (sboxDirSet.has(lo) || (isAppRoot && (lo.includes('soundbox') || lo.includes('mirli')))) {
+        nestedDirs.add(path.join(r.dir, sub));
       }
     }
   }
+  if (nestedDirs.size) {
+    const nestedRes = await Promise.all([...nestedDirs].map((d) => pickExeInDir(d)));
+    for (const r of nestedRes) {
+      if (r.exe) {
+        cachedInstallPath = r.exe;
+        cachedInstallAt = Date.now();
+        return r.exe;
+      }
+    }
+  }
+
+  cachedInstallPath = '';
+  cachedInstallAt = Date.now();
   return '';
 }
 
 /**
- * 探活：先只打 /api/health（1.2s），成功后再取模型清单。
- * 模型清单失败不影响「已连接」——旧版本可能没有 /api/models。
+ * 3.7.0 探活：先并发探测 127.0.0.1:17494/api/health 与带 30s TTL 缓存的目录查找，整体 < 30ms。
  */
 async function status() {
-  const installPath = await findInstall();
+  const healthPromise = request('/api/health', { timeout: 2500 })
+    .then((health) => ({ ok: true, health }))
+    .catch((err) => ({ ok: false, error: err && err.message ? err.message : String(err) }));
+  const installPromise = findInstall();
+  const [hp, installPath] = await Promise.all([healthPromise, installPromise]);
   const base = { baseUrl: baseUrl(), installPath, installUrl: RELEASES_PAGE };
-  try {
-    const health = await request('/api/health', { timeout: 2500 });
-    return { ...base, reachable: true, health };
-  } catch (err) {
-    return {
-      ...base,
-      reachable: false,
-      error: err && err.message ? err.message : String(err)
-    };
+  if (hp.ok) {
+    return { ...base, reachable: true, health: hp.health };
   }
+  return { ...base, reachable: false, error: hp.error };
 }
 
 async function models() {

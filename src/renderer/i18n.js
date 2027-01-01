@@ -45,6 +45,50 @@ const KO_EXACT = Object.assign(Object.create(null), KO_A, KO_B, KO_C);
 const JA_VAL_SET = new Set(Object.values(JA_EXACT));
 const KO_VAL_SET = new Set(Object.values(KO_EXACT));
 
+// 3.7.0 Phase 2 (2.3): 构建反向译文→中文源键映射 + tr() 动态输出记忆表，
+// 彻底修复动态节点（el.textContent = tr(...)）在语言来回切换时卡死在英文的缺陷。
+const REV_TO_ZH = new Map();
+for (const tbl of [EN_EXACT, JA_EXACT, KO_EXACT]) {
+  for (const [zh, val] of Object.entries(tbl)) {
+    if (!val || typeof val !== 'string') continue;
+    const t = val.trim();
+    if (t.length >= 2 && t !== zh && !REV_TO_ZH.has(t)) {
+      REV_TO_ZH.set(t, zh);
+    }
+  }
+}
+const DYNAMIC_REV_MAP = new Map();
+const DYNAMIC_REV_MAX = 2500;
+
+function recordDynamicRev(translated, zhSource) {
+  if (!translated || !zhSource) return;
+  const t = String(translated).trim();
+  const z = String(zhSource).trim();
+  if (t.length < 2 || t === z) return;
+  DYNAMIC_REV_MAP.set(t, z);
+  if (DYNAMIC_REV_MAP.size > DYNAMIC_REV_MAX) {
+    const first = DYNAMIC_REV_MAP.keys().next().value;
+    DYNAMIC_REV_MAP.delete(first);
+  }
+}
+
+function recoverZhSource(text) {
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (trimmed.length < 2) return null;
+  const hit = DYNAMIC_REV_MAP.get(trimmed) || REV_TO_ZH.get(trimmed);
+  if (!hit) return null;
+  return text.replace(trimmed, hit);
+}
+
+export function defaultCopySuffix(lang = currentLang) {
+  const n = normalizeLang(lang);
+  if (n === 'zh-CN' || n === 'zh-TW') return '副本';
+  if (n === 'ja-JP') return 'コピー';
+  if (n === 'ko-KR') return '사본';
+  return 'Copy';
+}
+
 /** 3.2.0 严格区分中文源键与日/韩已译文（防日语汉字被误认作新中文源键导致跨语串语） */
 function isLikelyZhSource(s) {
   if (!s || !ZH_RE.test(s)) return false;
@@ -120,17 +164,33 @@ export function tr(zhText, enOverride) {
   const s = String(zhText);
   if (currentLang === 'zh-CN') return s;
   if (!ZH_RE.test(s)) return s;
-  if (currentLang === 'zh-TW') return toZhTw(s);
-  if (currentLang === 'ja-JP') {
+  let out = s;
+  if (currentLang === 'zh-TW') {
+    out = toZhTw(s);
+  } else if (currentLang === 'ja-JP') {
     const hit = applyTable(s, JA_EXACT, JA_PATTERNS);
-    if (hit !== null) return hit;
+    if (hit !== null) out = hit;
+    else if (typeof enOverride === 'string' && enOverride) out = enOverride;
+    else {
+      const enHit = applyTable(s, EN_EXACT, EN_RULES);
+      if (enHit !== null) out = enHit;
+    }
   } else if (currentLang === 'ko-KR') {
     const hit = applyTable(s, KO_EXACT, KO_PATTERNS);
-    if (hit !== null) return hit;
+    if (hit !== null) out = hit;
+    else if (typeof enOverride === 'string' && enOverride) out = enOverride;
+    else {
+      const enHit = applyTable(s, EN_EXACT, EN_RULES);
+      if (enHit !== null) out = enHit;
+    }
+  } else if (typeof enOverride === 'string' && enOverride) {
+    out = enOverride;
+  } else {
+    const enHit = applyTable(s, EN_EXACT, EN_RULES);
+    if (enHit !== null) out = enHit;
   }
-  if (typeof enOverride === 'string' && enOverride) return enOverride;
-  const enHit = applyTable(s, EN_EXACT, EN_RULES);
-  return enHit !== null ? enHit : s;
+  if (out !== s) recordDynamicRev(out, s);
+  return out;
 }
 
 export function tPair(zh, en) {
@@ -164,8 +224,13 @@ function translateAttrs(el) {
     if (!el.hasAttribute(attr)) continue;
     const cur = el.getAttribute(attr) || '';
     const wasApplied = applied && applied[attr] === cur;
-    if (!wasApplied && !map && isLikelyZhSource(cur)) { map = {}; origAttrMap.set(el, map); }
-    if (!wasApplied && map && !(attr in map) && isLikelyZhSource(cur)) map[attr] = cur;
+    if (!wasApplied && (!map || !(attr in map))) {
+      const srcZh = isLikelyZhSource(cur) ? cur : recoverZhSource(cur);
+      if (srcZh) {
+        if (!map) { map = {}; origAttrMap.set(el, map); }
+        map[attr] = srcZh;
+      }
+    }
     if (!map || !(attr in map)) continue;
     const orig = map[attr];
     const target = currentLang !== 'zh-CN' ? tr(orig) : orig;
@@ -180,10 +245,15 @@ function translateTextNode(node) {
   const parent = node.parentElement;
   if (!parent || isSkippedEl(parent)) return;
   const cur = node.nodeValue || '';
-  if (!origTextMap.has(node)) {
-    if (lastAppliedTextMap.get(node) === cur) return;
-    if (!isLikelyZhSource(cur)) return;
-    origTextMap.set(node, cur);
+  const wasApplied = lastAppliedTextMap.get(node) === cur;
+  if (!origTextMap.has(node) || !wasApplied) {
+    if (isLikelyZhSource(cur)) {
+      origTextMap.set(node, cur);
+    } else {
+      const recovered = recoverZhSource(cur);
+      if (recovered) origTextMap.set(node, recovered);
+      else if (!origTextMap.has(node)) return;
+    }
   }
   const orig = origTextMap.get(node);
   const target = currentLang !== 'zh-CN' ? tr(orig) : orig;
@@ -308,6 +378,6 @@ export async function initI18n() {
       if (next !== currentLang) setLang(next, { syncMain: false });
     });
   }
-  window.__sbI18n = { getLang, setLang, isEn, tr, tPair, localizeErr, applyDomI18n };
+  window.__sbI18n = { getLang, setLang, isEn, tr, tPair, localizeErr, applyDomI18n, defaultCopySuffix };
   return lang;
 }

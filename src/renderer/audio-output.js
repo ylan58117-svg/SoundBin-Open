@@ -37,6 +37,7 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
   let deviceChangeTimer = 0;
   let deviceChangeTimer2 = 0;
   let focusRefreshTimer = 0;
+  let lastFocusEnumAt = 0;
   let openPollTimer = 0;
   let lastDiag = null;
   let lastPlayDiagKey = '';
@@ -486,16 +487,20 @@ export function initAudioOutput({ player, getSamplerCtx, toast, closeOtherDrawer
   if (supported && navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
     navigator.mediaDevices.addEventListener('devicechange', scheduleStaggeredRefresh);
   }
-  // 3.3.0 窗口重新聚焦或切回前台时自动静默刷新音频设备（用户切去打开虚拟声卡后回来立即生效，无需重启）
-  window.addEventListener('focus', () => {
+  // 3.3.0 / 3.7.0 窗口重新聚焦或切回前台时合并防抖静默刷新音频设备（避免切回瞬间同步二次枚举造成卡顿）
+  function scheduleFocusAudioRefresh() {
+    if (Date.now() - lastFocusEnumAt < 5000) return;
     if (focusRefreshTimer) clearTimeout(focusRefreshTimer);
     focusRefreshTimer = setTimeout(() => {
       focusRefreshTimer = 0;
+      if (document.hidden) return;
+      lastFocusEnumAt = Date.now();
       void enumerate({ checkHotplug: true });
-    }, 350);
-  });
+    }, 600);
+  }
+  window.addEventListener('focus', scheduleFocusAudioRefresh);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) void enumerate({ checkHotplug: true });
+    if (!document.hidden) scheduleFocusAudioRefresh();
   });
   const btnSettingsEl = document.getElementById('btnSettings');
   if (btnSettingsEl) btnSettingsEl.addEventListener('click', () => void enumerate({ checkHotplug: true }));

@@ -17,7 +17,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { spawn, execFile, execFileSync } = require('node:child_process');
 
 let cachedFreshPath = '';
 let cachedFreshPathAt = 0;
@@ -215,6 +215,7 @@ function buildBaseSearchDirs(force = false) {
       path.join(home, '.codex', 'bin'),
       path.join(home, '.openai', 'bin'),
       path.join(home, '.gemini', 'bin'),
+      path.join(home, '.gemini', 'antigravity', 'bin'),
       path.join(home, '.antigravity', 'bin'),
       path.join(home, '.agents', 'bin'),
       path.join(home, '.cargo', 'bin')
@@ -222,10 +223,17 @@ function buildBaseSearchDirs(force = false) {
   }
   if (isWin && localApp) {
     addMany([
+      path.join(localApp, 'agy', 'bin'),
+      path.join(localApp, 'Programs', 'agy', 'bin'),
+      appData ? path.join(appData, 'agy', 'bin') : '',
       path.join(localApp, 'Programs', 'claude-code'),
       path.join(localApp, 'Claude', 'bin'),
       path.join(localApp, 'AnthropicClaude', 'bin'),
       path.join(localApp, 'Programs', 'Ollama')
+    ]);
+  } else if (isMac && home) {
+    addMany([
+      path.join(home, 'Library', 'Application Support', 'Antigravity', 'bin')
     ]);
   }
 
@@ -409,10 +417,159 @@ function buildSpawnEnv(binPath, force = false) {
   return env;
 }
 
+const SLIM_SYSTEM_PROMPT = 'You are a concise SFX search assistant. Answer directly in the requested format without using tools.';
+let cachedRuntimeDirs = null;
+
+/** 创建并缓存用于无头 CLI 检索的隔离空工作目录与零 MCP/极简 Agent 配置（避免加载全局/工作区巨型上下文） */
+function getCliRuntimeDirs() {
+  if (cachedRuntimeDirs) {
+    try {
+      if (fs.existsSync(cachedRuntimeDirs.emptyCwd)
+        && fs.existsSync(cachedRuntimeDirs.emptyMcpPath)
+        && fs.existsSync(cachedRuntimeDirs.agySlimCwd)) {
+        return cachedRuntimeDirs;
+      }
+    } catch { /* recreate */ }
+  }
+  const base = path.join(os.tmpdir(), 'soundbin-cli-iso');
+  const emptyCwd = path.join(base, 'empty-cwd');
+  const cfgDir = path.join(base, 'cfg');
+  const agySlimCwd = path.join(base, 'agy-slim');
+  const agyAgentsDir = path.join(agySlimCwd, '.agents', 'agents');
+  const geminiSlimCwd = path.join(base, 'gemini-slim');
+  const geminiCfgDir = path.join(geminiSlimCwd, '.gemini');
+  const emptyMcpPath = path.join(cfgDir, 'empty-mcp.json');
+  const minimalSystemMdPath = path.join(cfgDir, 'minimal-system.md');
+
+  for (const d of [emptyCwd, cfgDir, agyAgentsDir, geminiCfgDir]) {
+    try { fs.mkdirSync(d, { recursive: true }); } catch { /* ignore */ }
+  }
+  try { fs.writeFileSync(emptyMcpPath, '{"mcpServers":{}}\n', 'utf8'); } catch { /* ignore */ }
+  try { fs.writeFileSync(minimalSystemMdPath, SLIM_SYSTEM_PROMPT + '\n', 'utf8'); } catch { /* ignore */ }
+  try {
+    fs.writeFileSync(path.join(agyAgentsDir, 'soundbin-fast.md'), [
+      '---',
+      'name: soundbin-fast',
+      'description: Minimal headless SFX search assistant without tools.',
+      'excludeDefaultComponents: true',
+      'tools: []',
+      'mainAgent: true',
+      '---',
+      SLIM_SYSTEM_PROMPT
+    ].join('\n') + '\n', 'utf8');
+  } catch { /* ignore */ }
+  try {
+    fs.writeFileSync(path.join(geminiCfgDir, 'settings.json'), JSON.stringify({
+      mcpServers: {},
+      tools: {
+        exclude: [
+          'run_shell_command', 'read_file', 'write_file', 'replace',
+          'glob', 'grep_search', 'list_directory', 'web_fetch',
+          'google_web_search', 'save_memory'
+        ]
+      }
+    }, null, 2) + '\n', 'utf8');
+  } catch { /* ignore */ }
+
+  cachedRuntimeDirs = {
+    emptyCwd,
+    agySlimCwd,
+    geminiSlimCwd,
+    emptyMcpPath,
+    minimalSystemMdPath,
+    slimSystemPrompt: SLIM_SYSTEM_PROMPT
+  };
+  return cachedRuntimeDirs;
+}
+
+function getEmptyCliCwd() {
+  return getCliRuntimeDirs().emptyCwd;
+}
+
+/** Windows cmd.exe /d /s /c 安全参数转义（兼容路径含空格、空参数 "" 及特殊字符） */
+function quoteWinCmdArg(arg) {
+  const s = String(arg == null ? '' : arg);
+  if (s === '') return '""';
+  if (/[\s"&|<>^()%]/.test(s)) {
+    return '"' + s.replace(/"/g, '\\"') + '"';
+  }
+  return s;
+}
+
+/** 统一跨平台安全拉起 CLI（修复 Windows 含空格路径下 .cmd/.bat 启动失败，并支持 .ps1 垫片） */
+function spawnCli(binPath, args = [], opts = {}) {
+  const baseEnv = opts && opts.env ? { ...opts.env } : buildSpawnEnv(binPath, false);
+  if (opts && opts.extraEnv && typeof opts.extraEnv === 'object') {
+    Object.assign(baseEnv, opts.extraEnv);
+  }
+  const spawnOpts = {
+    stdio: (opts && opts.stdio) || ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: baseEnv
+  };
+  if (opts && opts.cwd) spawnOpts.cwd = opts.cwd;
+
+  if (process.platform === 'win32') {
+    if (/\.(cmd|bat)$/i.test(binPath)) {
+      const argStr = (args || []).map(quoteWinCmdArg).join(' ');
+      const cmdLine = argStr ? `""${binPath}" ${argStr}"` : `""${binPath}""`;
+      return spawn('cmd.exe', ['/d', '/s', '/c', cmdLine], {
+        ...spawnOpts,
+        windowsVerbatimArguments: true
+      });
+    }
+    if (/\.ps1$/i.test(binPath)) {
+      return spawn('powershell.exe', [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', binPath, ...(args || [])
+      ], spawnOpts);
+    }
+  }
+  return spawn(binPath, args || [], spawnOpts);
+}
+
+/** 统一跨平台安全执行短生命周期 CLI 并收集输出（兼容含空格路径 .cmd/.bat/.ps1） */
+function execFileCli(binPath, args = [], opts = {}, cb) {
+  const baseEnv = opts && opts.env ? { ...opts.env } : buildSpawnEnv(binPath, false);
+  if (opts && opts.extraEnv && typeof opts.extraEnv === 'object') {
+    Object.assign(baseEnv, opts.extraEnv);
+  }
+  const execOpts = {
+    timeout: (opts && opts.timeout) || 12000,
+    windowsHide: true,
+    env: baseEnv,
+    maxBuffer: (opts && opts.maxBuffer) || 1024 * 1024
+  };
+  if (opts && opts.cwd) execOpts.cwd = opts.cwd;
+
+  if (process.platform === 'win32') {
+    if (/\.(cmd|bat)$/i.test(binPath)) {
+      const argStr = (args || []).map(quoteWinCmdArg).join(' ');
+      const cmdLine = argStr ? `""${binPath}" ${argStr}"` : `""${binPath}""`;
+      return execFile('cmd.exe', ['/d', '/s', '/c', cmdLine], {
+        ...execOpts,
+        windowsVerbatimArguments: true
+      }, cb);
+    }
+    if (/\.ps1$/i.test(binPath)) {
+      return execFile('powershell.exe', [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', binPath, ...(args || [])
+      ], execOpts, cb);
+    }
+  }
+  return execFile(binPath, args || [], execOpts, cb);
+}
+
 module.exports = {
   readFreshWindowsPath,
   getSearchDirs,
   findBinary,
   buildSpawnEnv,
-  expandVersionSubdirs
+  expandVersionSubdirs,
+  getCliRuntimeDirs,
+  getEmptyCliCwd,
+  quoteWinCmdArg,
+  spawnCli,
+  execFileCli
 };

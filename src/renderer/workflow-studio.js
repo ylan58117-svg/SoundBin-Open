@@ -21,7 +21,7 @@ const BASKET_KEY = 'sbSoundBasketV1';
 const SMART_KEY = 'sbSmartColsV1';
 const UCS_PREF_KEY = 'sbUcsExportPrefV2';
 
-export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, startDragOut, startDragOutPaths, hydratePaths, applySmartRule, getCurrentRule, aiAssignUcs, onOpen, toast }) {
+export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, startDragOut, startDragOutPaths, hydratePaths, applySmartRule, getCurrentRule, aiAssignUcs, onOpen, onLanSendBasket, toast }) {
   // ---------------- Persistence ----------------
   let basket = [];
   let smartCols = [];
@@ -48,6 +48,7 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
       '</div>',
       '<div class="basket-actions">',
       '  <button type="button" class="btn small" id="basketDragDaw" draggable="true" title="按住直接把篮内全部素材拖进 Pro Tools / Reaper / Cubase / Ableton">拖全部入 DAW</button>',
+      '  <button type="button" class="btn small accent-soft" id="basketLanSend" title="将收集篮内跨分类挑出的音频作为合集隔空发送到局域网其他设备">📡 隔空发送…</button>',
       '  <button type="button" class="btn small" id="basketCopyPaths" title="复制所有素材路径">复制路径</button>',
       '  <button type="button" class="btn small" id="basketUcsToggle" title="按行业标准 (UCS) 一键分类整理导出">标准导出 ▾</button>',
       '  <button type="button" class="btn small ghost" id="basketClear">清空</button>',
@@ -353,6 +354,16 @@ export function initWorkflowStudio({ sb, state, getSelectedItems, playItem, star
     if (!basket.length) { if (toast) toast('收集篮为空'); return; }
     try { await navigator.clipboard.writeText(basket.map((b) => b.path).join('\n')); if (toast) toast(`已复制 ${basket.length} 条素材路径`); } catch { /* ignore */ }
   });
+  const btnBasketLan = panel.querySelector('#basketLanSend');
+  if (btnBasketLan) {
+    btnBasketLan.addEventListener('click', () => {
+      if (!basket.length) { if (toast) toast('收集篮为空，请先按 B 键加入音频'); return; }
+      if (typeof onLanSendBasket === 'function') {
+        const items = basket.map((b) => state.byPath.get(b.path) || { path: b.path, name: b.name, notes: b.notes || '' });
+        onLanSendBasket(items);
+      }
+    });
+  }
   panel.querySelector('#basketDragDaw').addEventListener('dragstart', (e) => {
     if (!basket.length) { e.preventDefault(); return; }
     if (typeof startDragOutPaths === 'function') {

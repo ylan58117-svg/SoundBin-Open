@@ -12,7 +12,7 @@
 > Bring multi-terabyte audio libraries from any drive into one fast workspace—search via local Agent CLIs (keyless), cloud APIs, offline multilingual dictionaries, or 36-dim FFT spectrum; audition & shape non-destructively with live VST3 plugins and 12-band EQ; carry your catalog across machines on external drives; and drag straight onto your DAW timeline.
 > **Zero-copy import. Zero modification to original files.** SoundBin always protects your master library.
 
-[![Version](https://img.shields.io/badge/version-3.6.3-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.7.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#installation--quick-start)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-organizer--safe-export)
@@ -30,9 +30,9 @@
 | Area | What SoundBin Gives You Out of the Box |
 | --- | --- |
 | **AI Search (3 Engines)** | **Keyless Local Agent CLIs** (CodeBuddy / WorkBuddy, Claude Code, Codex, Gemini CLI, Ollama) + **BYO Cloud APIs** + **100% Offline Multilingual Search** + **Multi-Agent Role Collaboration** (separate models for Vision, Expansion, Ranking) |
-| **Real-Time Sound Shaping** | **Pro-Q 3 Style 12-Band 7-Shape EQ**, **11-Module Built-in DSP**, **Live-Audition Native VST3/AU Host** (embedded Python 3.12 + `pedalboard 0.9.26` bundled on Windows), **1–4 Simultaneous XY Control Panels**, **Clip Detector + Ear-Safe Limiter** |
-| **Multi-TB HDD Speed** | **6–8 TB / Million-Row SQLite WAL + FTS5** virtual paging, RAM Peak LRU + AI result pre-warming, `<5 ms` SQLite cover-art thumbnails, **Pure Audio Content Deduplication**, and **Portable Drive Catalog (`.soundbin\catalog.sbcat`)** for plug-and-play across PCs |
-| **DAW-Ready Workflow** | **6-Track A–F Compare**, **4-Edge Magnetic Curtain Bar**, **Auto-Hide Side Dock**, **Hot-Swappable Audio Output Devices**, playhead `F`/`G` bendable fades, multi-channel 5.1/7.1 lossless solo & split drag, 50-step global Undo, and **~2.7 MB 1-Click In-App Hot Updates** |
+| **Real-Time Sound Shaping** | **Pro-Q 3 Style 12-Band 7-Shape EQ**, **11-Module Built-in DSP**, **Live-Audition Native VST3/AU Host** (embedded Python 3.12 + `pedalboard 0.9.26` bundled on Windows), **1–4 Simultaneous XY Control Panels**, **Full-Nyquist Color Spectrogram (20 Hz–96k/192k)**, **1-Click Reverse**, **Clip Detector + Ear-Safe Limiter** |
+| **Multi-TB HDD & Long Recordings** | **6–8 TB / Million-Row SQLite WAL + FTS5** (CJK Bigram instant search), **Virtual Subclips & WAV Cue/Regions** (zero-copy transient/silence slicing with independent ratings & numbered batch WAV export), `<5 ms` SQLite cover-art thumbnails, **Pure Audio Content Deduplication**, and **Portable Drive Catalog (`.soundbin\catalog.sbcat`)** |
+| **DAW & Game Audio Handoff** | **⚡ Unified 3-End Async Delivery** (**Wwise WAAPI** zero-dep WebSocket, **REAPER Timeline Spot**, **Pro Tools 25.6+ PTSL gRPC**), **Custom Sync Point (`P`)**, **Tiered BWF `bext` + `iXML <UCS>` Safe Writeback** (mandatory `.bak`), **6-Track A–F Compare**, **4-Edge Curtain Bar**, multi-channel 5.1/7.1 lossless pass-through & split, and **Ed25519-Verified ~2.7 MB In-App Hot Updates** |
 | **Architecture & Privacy** | **Zero npm runtime dependencies** (Electron 44 + Node 24 native `node:sqlite`), 100% non-destructive, OS DPAPI/Keychain encrypted key vault, and GNU GPL-3.0 open source |
 
 ---
@@ -42,7 +42,7 @@
 - [1. AI Semantic Search, Local Agent CLI & Multi-Agent Collaboration](#1-ai-semantic-search-local-agent-cli--multi-agent-collaboration)
 - [2. Pro-Q 3 Dynamic EQ, Live VST3/AU Host, 4-Panel XY & Waveform Workbench](#2-pro-q-3-dynamic-eq-live-vst3au-host-4-panel-xy--waveform-workbench)
 - [3. Multi-TB Library Engine, Content Deduplication & Portable Drive Catalog](#3-multi-tb-library-engine-content-deduplication--portable-drive-catalog)
-- [4. 6-Track Multi-Compare, 3-State Window & DAW Handoff](#4-6-track-multi-compare-3-state-window--daw-handoff)
+- [4. 6-Track Multi-Compare, Curtain Bar & DAW Handoff](#4-6-track-multi-compare-curtain-bar--daw-handoff)
 - [5. UCS v8.2.1 Organizer & Safe Export](#5-ucs-v821-organizer--safe-export)
 - [6. Pro Studio Themes, 5-Language i18n & In-App Hot Updates](#6-pro-studio-themes-5-language-i18n--in-app-hot-updates)
 - [Installation & Quick Start](#installation--quick-start)
@@ -118,8 +118,16 @@ Switch freely between **Local Agent CLI**, **Cloud API**, and **Offline Semantic
   <img src="docs/screenshots/05-multi-xy-rack.png" alt="SoundBin Symmetric 4-Panel Simultaneous XY Control Rack" width="100%" />
 </p>
 
-### Waveform Audition, Ear Safety & Multi-Channel Processing
-- **Waveform Clip Detection & Ear-Safe Monitor Limiter (`防爆` / Limiter)**:
+### Waveform Audition, Subclips, Spectrogram & Multi-Channel Processing
+
+<p align="center">
+  <img src="docs/screenshots/07-subclips-spectrogram.png" alt="SoundBin v3.7 — Virtual Subclips, WAV Cue Markers, Sync Point & 96kHz Full-Nyquist Color Spectrogram" width="100%" />
+</p>
+
+- **Full-Nyquist Color Spectrogram View (`20 Hz → Nyquist`)**: Toggle `Off / Overlay / Pure` right on the waveform bar with 60 fps offscreen Magma rendering, hybrid log-ultrasonic axis (`50 Hz` AC hum through `40 kHz / 80 kHz` 96k/192k ultrasonic bands), and live cursor `Hz + dBFS` probe.
+- **Virtual Subclips & Embedded WAV Cue / Regions**: Parses WAV `cue ` + `LIST adtl` (`labl`/`note`/`ltxt`) into clickable waveform flags/regions, and slices long multi-event recordings in milliseconds (`-42 dBFS / 180 ms / 80 ms / 8 ms pre-roll / 60 ms tail`) with **0 bytes changed on original files**. Expand `▸ N clips` right in the main list for independent audition, star ratings (`1–5`), `↑/↓` stepping, single-clip DAW drag / Wwise delivery, and batch numbered WAV export (`_01.wav ~ _NN.wav`).
+- **1-Click Reverse, Unified WYSIWYG Offline Bake & 180 ms Drag Pre-Bake**: Matches real-time audition order 1:1 (`Trim → Dry Fade → Reverse → Varispeed → Multichannel DSP → Live VST3 Snapshot`), preserves full `5.0 / 5.1 / 7.1 / Ambisonics` channels without stereo downmixing, supports MP3/FLAC/OGG into VST3, and offers optional target SR/bit-depth & clean filename templates.
+- **Waveform Clip Detection & Ear-Safe Monitor Limiter (`Safe Limiter`)**:
   - Automatically flags audio peaking at `≥ -0.1 dBFS` with red clip markers and a `CLIP` badge on the waveform bar.
   - 3-mode output protection toggle on the transport bar (**Off / Limiter -1 dBFS / Auto-Level Ear-Safe**): linearly attenuates dangerously loud SFX on audition without coloring or crushing intentional distortion.
 - **Hot-Swappable Audio Output Device Selector**: Switch between external audio interfaces, studio monitors, headphones, or virtual audio cables live via native `setSinkId()` (unified across Main Player, Multi-Compare, and Sampler) with automatic USB hot-plug fallback.
@@ -152,17 +160,25 @@ Switch freely between **Local Agent CLI**, **Cloud API**, and **Offline Semantic
 
 ---
 
-## 4. 6-Track Multi-Compare, 3-State Window & DAW Handoff
+## 4. 6-Track Multi-Compare, Curtain Bar & DAW Handoff
 
 <p align="center">
   <img src="docs/screenshots/06-multitrack-compare.png" alt="SoundBin 6-Track Real-Time Multi-Compare (A–F) with Color-Coded Envelopes" width="100%" />
 </p>
 
 - **6-Track Real-Time Multi-Compare (A–F)**: Split-lane or 6-color overlaid waveforms, per-track `Solo` / `Mute` / Gain / `-2s..+2s` transient offset, **`Tab`** to cycle Solo, Play All Stacked, 1-click Peak Loudness Match, and 6-color live FFT overlay.
-- **Three-State Window Workflow**:
+- **Dual-Mode Window Workflow**:
   - **Normal Window**: Full 3-column studio layout with centered zero-scroll modals and a **100% full-bright interactive waveform deck** pinned above all overlays.
-  - **4-Edge Magnetic Curtain Bar (`Ctrl+Alt+C`)**: Stays above your DAW; collapses to a pill that snaps to the nearest **Top / Bottom / Left / Right** edge.
-  - **Auto-Hide Side Dock (`Ctrl+Alt+S`)**: Slides out on screen-edge hover with narrow-width zero-overflow layout.
+  - **4-Edge Magnetic Curtain Bar (`Ctrl+Alt+C`)**: Stays above your DAW; collapses to a pill that snaps to the nearest **Top / Bottom / Left / Right** edge and remembers its expanded size.
+- **⚡ Unified 3-End Async Delivery (`F9` Global / `Ctrl+Alt+Enter` / `Ctrl+Shift+D` / `Ctrl+Shift+C`)**: Bypasses Windows 200 ms OLE drag timeout for multi-select queues, Subclips, long files, and live VST3 snapshots with optional target SR/bit-depth unification, instant non-focus-stealing floating HUD feedback, and a 1-click `⚡` quick-deliver button on the collapsed Curtain Bar:
+
+<p align="center">
+  <img src="docs/screenshots/08-daw-wwise-deliver.png" alt="SoundBin v3.7 — Unified 3-End Async Delivery (Wwise WAAPI, REAPER Timeline Spot & Pro Tools 25.6 PTSL)" width="100%" />
+</p>
+  - **Wwise WAAPI (Zero-Dependency Native WebSocket)**: Connects to `ws://127.0.0.1:8080/waapi` (`wamp.2.json`), detects active project & selected container (`ak.wwise.ui.getSelectedObjects`), stages WAVs to `Originals\SFX\SoundBin\`, and creates Sound SFX objects via `ak.wwise.core.audio.import`.
+  - **REAPER Timeline Spot**: Connects via REAPER Web Remote HTTP API or single-instance `-nonewinst` ReaScript Lua bridge (`AddMediaItemToTrack` + `D_SNAPOFFSET`) supporting default **parallel vertical stacking** across adjacent tracks at the same cursor start (or sequential gap chaining), single-block Undo, and custom Sync Point alignment.
+  - **Pro Tools 25.6+ PTSL gRPC**: Native HTTP/2 protobuf client aligned to Pro Tools 25.6 `PTSL.dll` (`ImportAudioToClipList` + `SpotClipsByID` + `CreateNewTracks` + `Undo`) with lossless Chinese/Unicode path staging, **native Pro Tools track-width enforcement**, **automatic Stereo/multi-channel split across adjacent Mono tracks in 1 atomic Undo step** (`Ctrl+Z` or in-modal 1-click Undo), default **parallel vertical stacking** (or sequential), and Edit Cursor / Original BWF Timecode / Custom Sync Point (`P`) alignment.
+- **Tiered Industrial BWF `bext` + `iXML (<UCS> & <SYNC_POINT_LIST>)` Safe Writeback**: Saves metadata to SQLite + `.soundbin.meta.json` sidecar by default (0 bytes modified on original audio); writes standard `bext` + `LIST-INFO` + `iXML` directly into WAV files only after explicit user confirmation, preserving embedded `cue `/`adtl` chunks, bit-identical PCM audio, and a mandatory `.wav.bak` original backup.
 - **Direct Multi-Select Drag to DAW & Sound Basket (`B`)**:
   - Select multiple tracks (`Shift` / `Ctrl` / `Ctrl+A` / `Shift+↑↓`) and drag straight into Pro Tools, Reaper, Cubase, Nuendo, Ableton Live, or Explorer in exact list order.
   - Untouched files pass original paths instantaneously; edited items bake into isolated hashed 24-bit WAVs (no filename collisions).
@@ -189,7 +205,7 @@ Open via top-bar **UCS Organize** or `Ctrl+U`:
 ## Installation & Quick Start
 
 ### Windows x64 Portable (Recommended)
-1. Download `SoundBin-3.6.3-Windows-x64.zip` from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
+1. Download `SoundBin-3.7.0-Windows-x64.zip` from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
 2. **Extract to a pure ASCII path** such as `D:\SoundBin` (non-ASCII characters in the executable path can trigger Electron startup error `0xc0000005`).
 3. Double-click `SoundBin.exe`. Electron 44.9.1 and embedded Python 3.12 + `pedalboard 0.9.26` are already bundled—zero external installs required.
 4. Already on v3.3.0+? Update in place via `Settings → About & Open Source → Check for Updates` (~2.7 MB patch).
@@ -202,7 +218,7 @@ Built cleanly via GitHub Actions with open-source Ad-hoc signing:
   brew install --cask ./packaging/homebrew/soundbin.rb
   ```
 - **Option B — Direct Download (`.dmg` / `.zip` from Releases)**:
-  1. Download `SoundBin-3.6.3-macOS-arm64.dmg` (M1/M2/M3/M4) or `SoundBin-3.6.3-macOS-x64.dmg` (Intel) from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
+  1. Download `SoundBin-3.7.0-macOS-arm64.dmg` (M1/M2/M3/M4) or `SoundBin-3.7.0-macOS-x64.dmg` (Intel) from [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases).
   2. Drag `SoundBin.app` into `/Applications`.
   3. On first launch, clear the macOS Gatekeeper quarantine flag in Terminal (required once for unsigned open-source builds):
      ```bash
@@ -241,8 +257,10 @@ SoundBin includes a **50-step global Undo/Redo stack** (`Ctrl+Z` / `Ctrl+Y` / `C
 | `F` / `G` | Fade-In to / Fade-Out from playhead | `Shift+F` / `Shift+G` | Clear Fade-In / Fade-Out |
 | `L` / `M` / `S` | Loop / Mute / Mono | `Tab` | Cycle Solo in Multi-Compare |
 | `B` | Add to Sound Basket | `Delete` / `Backspace` | Remove from list (undoable) |
-| `Ctrl+Alt+C` | Toggle 4-Edge Curtain Bar | `Ctrl+Alt+S` | Toggle Auto-Hide Side Dock |
-| `Esc` | Close popovers/modals/selection → Stop | `Home` / `End` | Jump to first / last row |
+| `F9` (Global) | Instant Direct Spot to Active DAW (Pro Tools / REAPER / Wwise; backup `Alt+Shift+V`) | `Ctrl+Shift+D` / `C` | In-App Quick Async Deliver / Copy Baked Files |
+| `Ctrl+Alt+Enter` | Unified 3-End Delivery Panel (Wwise / REAPER / PT + 1-Click Undo) | `P` / `Shift+P` | Set / Clear Custom Sync Point Anchor |
+| `1–5` / `0` | Rate Item / Subclip (1–5★ / Clear) | `Ctrl+J` | Toggle AI Copilot Floating Assistant |
+| `Ctrl+Alt+C` | Toggle 4-Edge Curtain Bar | `Esc` | Close popovers/modals/selection → Stop |
 
 > On macOS, `Ctrl` shortcuts map to `Cmd`.
 
@@ -257,13 +275,13 @@ SoundBin includes a **50-step global Undo/Redo stack** (`Ctrl+Z` / `Ctrl+Y` / `C
 | MP3 / FLAC / OGG / Opus / M4A / AAC | Browser Web Audio decode | Live audition, spectral match, non-PCM trim, fade/Varispeed/FX baking |
 | Quad / 5.1 / 7.1 Multi-Channel WAV | Per-channel lanes via `dwChannelMask` | Single-channel centered mono solo + lossless split drag/export |
 
-Reads BWF `bext`, iXML, LIST-INFO, ID3, Vorbis/FLAC, MP4 tags, and embedded/folder cover art strictly read-only.
+Reads WAV `cue ` / `LIST adtl`, BWF `bext`, iXML (`<UCS>` / `<SYNC_POINT_LIST>`), LIST-INFO, ID3, Vorbis/FLAC, MP4 tags, and embedded/folder cover art strictly read-only by default; supports optional user-confirmed BWF `bext` + `iXML` lossless WAV writeback with mandatory `.wav.bak` backup.
 
 ---
 
 ## Data Storage, Inheritance & Privacy
 
-- **Portable `data\` Folder**: Stores `soundbin.db` (SQLite WAL + FTS5 + 36-dim spectral features + `art_index`), `library.json`, encrypted `agent.json` / `gen-profiles.json`, `perf-prefs.json`, `import-session.json`, `generated\`, and disposable `cache\` (clearing cache never harms original files).
+- **Portable `data\` Folder**: Stores `library.db` (SQLite WAL + FTS5 + 36-dim spectral features + `art_index`), `library.json`, encrypted `agent.json` / `gen-profiles.json`, `perf-prefs.json`, `import-session.json`, `generated\`, and disposable `cache\` (clearing cache never harms original files).
 - **Portable Drive Catalog (`.soundbin\catalog.sbcat`)**: Optional per-drive relative-path catalog for zero-rescan cross-machine use.
 - **Cross-Version Auto-Inheritance & Encrypted Key Vault (`src/vault.js`)**: Upgrading inherits themes, language, and encrypted AI profiles from `%APPDATA%\SoundBin\shared\` (macOS: `~/Library/Application Support/SoundBin/shared/`), protected by **Windows DPAPI / macOS Keychain + AES-256-GCM**.
 - **Privacy First**: Offline semantic search, 36-dim FFT spectral match, local Ollama/SoundBox, and audio deduplication send zero data over the network.
@@ -288,7 +306,8 @@ SoundBin/
   src/
     main.js                     Main process, IPC, RAM Peak LRU, AI pre-warm, VST3 live host, dedupe & portable catalog
     preload.js                  Strict contextBridge IPC allowlist
-    db.js                       SQLite WAL + FTS5 + 36-dim spectral store + art_index + catalog export/import
+    db.js                       SQLite WAL + FTS5 (CJK Bigram) + subclips + 36-dim spectral + art_index + catalog
+    daw-bridge.js               Zero-dep Wwise WAAPI WebSocket, REAPER Web/Lua Spot & Pro Tools 25.6 PTSL gRPC bridge
     codebuddy.js                Local CodeBuddy / WorkBuddy CLI HTTP bridge (keyless models & credit telemetry)
     local-agents.js             Unified auto-discovery & adapter for CodeBuddy / Claude / Codex / Gemini / Ollama CLIs
     updater.js                  In-app incremental hot-update engine (GitHub Releases + SHA-256 verification)
@@ -309,6 +328,7 @@ SoundBin/
       ai.js / offline-search.js       Streaming AI search, multi-agent roles, vision relay & offline multilingual search
       brand-icons.js                  Official brand SVG icons for AI models & CLI engines
       v36-tools.js                    Audio content dedupe modal & portable drive catalog manager
+      phase3-studio.js                Virtual Subclips, Color Spectrogram, Sync Point, 3-End Delivery & BWF/iXML UI
       audio-output.js                 Hot-swappable audio interface selector (setSinkId)
       sampler.js / synth.js           13-key sampler & offline synth
       i18n.js                         Zero-dependency 5-language live DOM & runtime translator

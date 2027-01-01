@@ -45,6 +45,23 @@ parentPort.on('message', async (msg) => {
       parentPort.postMessage({ id, ok: !!sp?.ok, spectral: sp }, transfer);
       return;
     }
+    if (mode === 'spectrogram') {
+      const spec = await audio.computeSpectrogram(pcm, msg.specOpts || {});
+      const transfer = spec && spec.data && spec.data.buffer ? [spec.data.buffer] : [];
+      parentPort.postMessage({ id, ok: !!spec?.ok, spectrogram: spec, error: spec?.reason || '' }, transfer);
+      return;
+    }
+    if (mode === 'subclips') {
+      let pk = msg.peaks;
+      let dur = Number(msg.duration) || 0;
+      if (!pk || !pk.data) {
+        pk = await audio.computePeaks(pcm);
+        if (!dur && pk && pk.binsPerSecond > 0) dur = pk.bins / pk.binsPerSecond;
+      }
+      const res = audio.detectSubclipsFromPeaks(pk, dur, msg.subclipOpts || {});
+      parentPort.postMessage({ id, ok: !!res?.ok, subclips: res?.subclips || [], params: res?.params || null });
+      return;
+    }
     const peaks = await audio.computePeaks(pcm);
     const data = peaks.data;
     parentPort.postMessage({

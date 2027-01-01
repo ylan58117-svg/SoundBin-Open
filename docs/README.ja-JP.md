@@ -12,7 +12,7 @@
 > 複数ドライブに散らばる数 TB 規模のサウンドライブラリを高速ワークスペースに統合——**ローカル Agent CLI（API キー不要）**・クラウド API・マルチモデル分担・完全オフライン多言語辞書・36 次元 FFT スペクトル検索に対応し、非破壊で加工してそのまま DAW タイムラインへドラッグ＆ドロップできます。
 > **ゼロコピー取り込み・元ファイル完全不変**でマスターライブラリを安全に保護します。
 
-[![Version](https://img.shields.io/badge/version-3.6.3-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.7.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#インストール--クイックスタート)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-5-言語整理--安全書き出し)
@@ -32,7 +32,7 @@
 | **3 エンジン AI 検索** | **API キー不要のローカル Agent CLI**（CodeBuddy / WorkBuddy、Claude Code、Codex、Gemini CLI、Ollama）+ **クラウド OpenAI 互換 API** + **完全オフライン多言語検索** + **マルチエージェント分担**（画像解析 / 語句展開 / 精選ランキングを別モデルに割当） |
 | **リアルタイム加工 & プラグインホスト** | **Pro-Q 3 風 12 バンド 7 形状ダイナミック EQ**、**11 モジュール内蔵 DSP**、**ネイティブ VST3/AU リアルタイム試聴ホスト**（Windows 版に組込 Python 3.12 + `pedalboard 0.9.26` 同梱）、**1–4 パネル同時 XY コントロール**、**クリップ検出 + 耳保護リミッター** |
 | **数 TB HDD 高速エンジン** | **6–8 TB / 100 万件対応 SQLite WAL + FTS5** 仮想ページング、RAM ピーク LRU + AI 検索結果の事前ウォームアップ、`<5 ms` SQLite カバーサムネイル、**純音声ペイロード重複検出**、**ポータブルドライブ記録（`.soundbin\catalog.sbcat`）で他 PC でも再スキャン不要** |
-| **DAW 実践ワークフロー** | **6 トラック A–F 比較**、**4 辺マグネットカーテンバー**、**自動非表示サイドドック**、**オーディオ出力デバイス切替（`setSinkId`）**、`F`/`G` 曲げフェード、5.1/7.1 無劣化ソロ＆分離ドラッグ、50 段階 Undo、**約 2.7 MB アプリ内ホットアップデート** |
+| **DAW・ゲーム音声直接連携** | **⚡ Wwise WAAPI / REAPER タイムライン配置 / Pro Tools 25.6 PTSL 3端非同期ワンクリック送出**、**仮想サブクリップ & WAV Cue/Regions**、**20Hz–ナイキストカラー・スペクトログラム（96k/192k 超高域対応）**、**段階保護 BWF `bext` + `iXML <UCS>` 安全書戻し（`.bak` 必須保持）**、6 トラック比較、5.1/7.1 無劣化ベイク、**Ed25519 署名検証付ホットアップデート** |
 | **設計とプライバシー** | **npm 実行時依存ゼロ**（Electron 44 + Node 24 標準 `node:sqlite`）、100% 非破壊、OS DPAPI/Keychain 暗号化キー保管庫、GNU GPL-3.0 オープンソース |
 
 ---
@@ -86,9 +86,17 @@
 <p align="center">
   <img src="screenshots/06-multitrack-compare.png" alt="6 トラックリアルタイム比較" width="100%" />
 </p>
+<p align="center">
+  <img src="screenshots/07-subclips-spectrogram.png" alt="仮想サブクリップ & 96kHz カラー・スペクトログラム" width="100%" />
+</p>
+<p align="center">
+  <img src="screenshots/08-daw-wwise-deliver.png" alt="Wwise / REAPER / Pro Tools 3端非同期ワンクリック送出" width="100%" />
+</p>
 
 - **6 トラック同時比較（A–F）**：分割/6 色重ね波形、`Tab` ソロ切替、`-2s..+2s` オフセット、ピーク音量揃え、6 色 FFT。
-- **3 状態ウィンドウ**：通常ワークベンチ / **4 辺マグネットカーテンバー（`Ctrl+Alt+C`）** / **自動非表示サイドドック（`Ctrl+Alt+S`）**。
+- **2 状態ウィンドウ**：通常ワークベンチ / **4 辺マグネットカーテンバー（`Ctrl+Alt+C`）**（折りたたみバーに `⚡` ワンクリック DAW 送出ボタン搭載）。
+- **⚡ Wwise / REAPER / Pro Tools 3 端非同期ベイク＆送出（グローバル `F9` / `Ctrl+Alt+Enter` / `Ctrl+Shift+D`）**：依存ゼロ WebSocket による **Wwise WAAPI** 直接インポート、Web Remote / 単一インスタンス ReaScript Lua ブリッジによる **REAPER タイムライン配置**、Pro Tools 25.6+ **PTSL gRPC** 直接配置（Pro Tools ネイティブトラック幅ルール準拠・ステレオ/マルチチャンネルの隣接モノトラック自動分割＆1 ステップ原子 Undo・デフォルト同時開始縦並列配置・カーソル/BWF タイムコード/カスタム Sync Point `P` 同期対応）。
+- **長時間録音の仮想サブクリップ・カラー・スペクトログラム・BWF/iXML 安全書戻し**：埋込 WAV `cue ` / `LIST adtl` 解析とミリ秒自動分割（元ファイル無改変・個別星評価・連番 WAV 一括書出）、波形バーで `20 Hz – 96k/192k` スペクトログラム切替、デフォルトは DB＋`.soundbin.meta.json` のみ保存し明示確認時のみ `.wav.bak` バックアップ付きで標準 BWF `bext` + `iXML <UCS>` を無損失書戻し。
 - **複数選択 DAW 直接ドラッグ & サウンドバスケット（`B`）**：Pro Tools / Reaper / Cubase / Nuendo / Ableton Live へ順序通りドラッグ。**ホバー試聴は v3.6.1 からデフォルト OFF**（`設定 → 一般` でいつでも ON 可能）。
 
 ---
@@ -109,10 +117,10 @@
 
 ## インストール & クイックスタート
 
-- **Windows x64 ポータブル版**：[GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) から `SoundBin-3.6.3-Windows-x64.zip` をダウンロードし、`D:\SoundBin` 等の ASCII パスへ展開して `SoundBin.exe` を起動（Electron 44.9.1 + 組込 Python 3.12 + `pedalboard 0.9.26` 同梱）。
+- **Windows x64 ポータブル版**：[GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) から `SoundBin-3.7.0-Windows-x64.zip` をダウンロードし、`D:\SoundBin` 等の ASCII パスへ展開して `SoundBin.exe` を起動（Electron 44.9.1 + 組込 Python 3.12 + `pedalboard 0.9.26` 同梱）。
 - **macOS（`arm64` / `x64`）**：
   - Homebrew：`brew install --cask ./packaging/homebrew/soundbin.rb`
-  - 直接インストール：`SoundBin-3.6.3-macOS-arm64.dmg` または `SoundBin-3.6.3-macOS-x64.dmg` を `/Applications` へコピー後、初回のみターミナルで `xattr -cr /Applications/SoundBin.app` を実行。
+  - 直接インストール：`SoundBin-3.7.0-macOS-arm64.dmg` または `SoundBin-3.7.0-macOS-x64.dmg` を `/Applications` へコピー後、初回のみターミナルで `xattr -cr /Applications/SoundBin.app` を実行。
 
 ---
 

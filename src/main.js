@@ -43,12 +43,23 @@ const records = require('./records');
 const soundbox = require('./soundbox');
 const vault = require('./vault');
 const { createHotUpdater } = require('./updater');
+const { createLanDropService } = require('./lan-drop');
 const { getLang, setLang, normalizeLang, mTr, mainErr } = require('./locales/main-i18n');
 const codebuddy = require('./codebuddy');
 const localAgents = require('./local-agents');
+const dawBridge = require('./daw-bridge');
 
 // 2.8.0 桌面音效工作台允许悬停直接试听，避免首次点击前被 Chromium 自动播放策略静音
 try { app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required'); } catch { /* ignore */ }
+
+// 2.1.10 / 3.7.0 显式 --user-data-dir 沙盒隔离标志（提前至模块顶层供 catalog:save / vault / shared 配置统一守卫）
+const IS_ISOLATED_DATA_DIR = process.argv.some((a) => a.startsWith('--user-data-dir'));
+
+// 3.7.0 snd://app/audio 严格扩展名白名单（仅放行音频与封面图片，严禁读取 win.ini 等任意系统文件）
+const SND_AUDIO_ALLOW_EXTS = new Set([
+  ...audio.AUDIO_EXTS,
+  '.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif'
+]);
 
 // ---------------------------------------------------------------------------
 // Portable data directory
@@ -102,7 +113,7 @@ if (!process.argv.some((a) => a.startsWith('--user-data-dir'))) {
 // ---------------------------------------------------------------------------
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
-  app.quit();
+  app.exit(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -648,7 +659,7 @@ function pumpPeakQueue() {
       if (j) j({ ok: false, error: 'peaks-worker-timeout' });
       pumpPeakQueue();
     }, 25000);
-    w.postMessage({ id: ++peakSeq, pcm: job.pcm, mode: job.mode });
+    w.postMessage({ id: ++peakSeq, pcm: job.pcm, mode: job.mode, ...(job.extra || {}) });
   }
 }
 
@@ -692,23 +703,23 @@ function terminatePeakWorkers() {
   peakLowQueue.length = 0;
 }
 
-function peaksInWorker(pcm, mode = 'peaks', priority = null) {
+function peaksInWorker(pcm, mode = 'peaks', priority = null, extra = null) {
   const prio = priority || (mode === 'spectral' ? 'low' : 'high');
   return new Promise((resolve) => {
     if (prio === 'high') {
-      // 3.6.0 连切大文件防积压：若高优队列已有过时未启动的同类 peaks 请求，作废其他路径的旧请求（绝不误杀同路径）
+      // 3.6.0 / 3.7.0 连切大文件防积压：若高优队列已有过时未启动的同类 peaks/spectrogram 请求，作废其他路径的旧请求（绝不误杀同路径）
       const myPath = pcm && pcm.path;
-      if (mode === 'peaks' && peakHighQueue.length >= 2) {
+      if ((mode === 'peaks' || mode === 'spectrogram') && peakHighQueue.length >= 2) {
         for (let i = peakHighQueue.length - 1; i >= 0; i--) {
-          if (peakHighQueue[i].mode === 'peaks' && (!myPath || peakHighQueue[i].pcm?.path !== myPath)) {
+          if (peakHighQueue[i].mode === mode && (!myPath || peakHighQueue[i].pcm?.path !== myPath)) {
             const stale = peakHighQueue.splice(i, 1)[0];
             if (stale && stale.resolve) stale.resolve({ ok: false, reason: 'superseded', error: 'superseded' });
           }
         }
       }
-      peakHighQueue.push({ pcm, mode, resolve });
+      peakHighQueue.push({ pcm, mode, extra, resolve });
     } else {
-      peakLowQueue.push({ pcm, mode, resolve });
+      peakLowQueue.push({ pcm, mode, extra, resolve });
     }
     pumpPeakQueue();
   });
@@ -778,6 +789,7 @@ async function analyze(filePath, opts = {}) {
       markUserDiskActivity(1200);
     }
     try {
+    if (audio.isGhostAudioFile(filePath)) return { ok: false, reason: 'appledouble', path: filePath };
     let stat;
     try {
       stat = await fsp.stat(filePath);
@@ -785,6 +797,7 @@ async function analyze(filePath, opts = {}) {
       return { ok: false, reason: 'missing', path: filePath };
     }
     if (!stat.isFile()) return { ok: false, reason: 'not-a-file', path: filePath };
+    if (stat.size <= 0) return { ok: false, reason: 'empty-file', path: filePath };
 
     const key = audio.cacheKey(filePath, stat.size, stat.mtimeMs);
     const needTags = opts.includeTags === true || !wantPeaks;
@@ -794,8 +807,8 @@ async function analyze(filePath, opts = {}) {
       if (fastPeaks) {
         const estDur = (fastPeaks.binsPerSecond > 0 && fastPeaks.bins > 0) ? (fastPeaks.bins / fastPeaks.binsPerSecond) : 0;
         const fastMeta = { size: stat.size, mtimeMs: stat.mtimeMs, duration: estDur, channels: fastPeaks.channels || 0 };
-        const isAiff = /\.(aif|aiff|aifc)$/i.test(filePath);
-        if (!isAiff) {
+        const needsWavCache = /\.(aif|aiff|aifc|w64)$/i.test(filePath);
+        if (!needsWavCache) {
           return { ok: true, kind: 'pcm', path: filePath, playPath: filePath, meta: fastMeta, peaks: fastPeaks };
         }
         const wavFile = path.join(wavCacheDir(), key + '.wav');
@@ -972,6 +985,7 @@ async function scanTreeDir(dir, depth) {
         if (node.imageNames.length < 40) node.imageNames.push(name);
         continue;
       }
+      if (audio.isGhostAudioFile(name)) continue;
       if (!AUDIO_EXT_SET.has(ext)) continue;
       let fst;
       try {
@@ -979,6 +993,7 @@ async function scanTreeDir(dir, depth) {
       } catch {
         continue;
       }
+      if (!fst || fst.size <= 0) continue;
       node.files.push({ path: full, name, size: fst.size, mtimeMs: fst.mtimeMs });
     }
   }
@@ -996,10 +1011,11 @@ async function scanOne(target, out, depth) {
     return;
   }
   if (st.isFile()) {
-    if (AUDIO_EXT_SET.has(path.extname(target).toLowerCase())) {
+    const base = path.basename(target);
+    if (st.size > 0 && !audio.isGhostAudioFile(base) && AUDIO_EXT_SET.has(path.extname(target).toLowerCase())) {
       out.push({
         path: target,
-        name: path.basename(target),
+        name: base,
         size: st.size,
         mtimeMs: st.mtimeMs
       });
@@ -1018,7 +1034,7 @@ async function scanOne(target, out, depth) {
   const fileJobs = [];
   for (const ent of entries) {
     const name = ent.name;
-    if (name.startsWith('.')) continue;
+    if (name.startsWith('.') || audio.isGhostAudioFile(name)) continue;
     const full = path.join(target, name);
     if (ent.isDirectory()) {
       if (!SKIP_DIRS.has(name.toLowerCase())) subdirs.push(full);
@@ -1027,12 +1043,10 @@ async function scanOne(target, out, depth) {
       fileJobs.push({ full, name });
     }
   }
-  // 同一目录里的 stat 一起发出去。1556 个目录、9000 多个文件，原来是一条条
-  // await，光等 stat 就要好几秒；现在一个目录内并发，几百毫秒就扫完了。
   await Promise.all(fileJobs.map(async ({ full, name }) => {
     try {
       const fst = await fsp.stat(full);
-      out.push({ path: full, name, size: fst.size, mtimeMs: fst.mtimeMs });
+      if (fst && fst.size > 0) out.push({ path: full, name, size: fst.size, mtimeMs: fst.mtimeMs });
     } catch {
       /* 读不到就跳过，不要让整个扫描失败 */
     }
@@ -1051,6 +1065,21 @@ let libraryLoadedCount = 0;
 // SQLite + WAL + FTS5 大库引擎（5TB~10TB 规模）+ 图标皮肤管理
 // ---------------------------------------------------------------------------
 const libDb = createLibraryDb(() => userDataDir());
+const lanDrop = createLanDropService({
+  getDataDir: () => userDataDir(),
+  libDb,
+  emitEvent: (ch, data) => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send(ch, data);
+      }
+    } catch { /* ignore */ }
+  },
+  logFn: (msg, err) => {
+    try { uiLog(err ? `${msg}: ${err.message || err}` : msg); } catch { /* ignore */ }
+  },
+  getAppVersion: () => app.getVersion()
+});
 const ICON_COLORS = new Set(['tech-blue', 'future-purple', 'geek-teal', 'vibrant-orange']);
 const ICON_STYLES = new Set(['standard', 'minimal', 'wireframe', 'neon']);
 const LEGACY_ICON_MAP = {
@@ -1187,10 +1216,41 @@ app.on('child-process-gone', (_e, details) => {
         ' exit=' + (details && details.exitCode));
 });
 
+let shutdownDone = false;
+let forceExitTimer = null;
+
+function killProcTreeSyncWin(pid) {
+  if (!pid || process.platform !== 'win32') return;
+  try {
+    const { execFileSync } = require('node:child_process');
+    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 1500
+    });
+  } catch { /* process already exited */ }
+}
+
+function scheduleForceExit(ms = 900) {
+  if (forceExitTimer) return;
+  forceExitTimer = setTimeout(() => {
+    forceExitTimer = null;
+    try { app.exit(0); } catch { process.exit(0); }
+  }, ms);
+}
+
+app.on('quit', () => {
+  if (forceExitTimer) {
+    clearTimeout(forceExitTimer);
+    forceExitTimer = null;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Window
 // ---------------------------------------------------------------------------
 function createWindow() {
+  shutdownDone = false;
   mainWindow = new BrowserWindow({
     width: 1560,
     height: 980,
@@ -1235,7 +1295,7 @@ function createWindow() {
   });
   mainWindow.on('unresponsive', () => {
     uiLog('window unresponsive');
-    dockSafeRepaint([0, 300, 900]);
+    safeRepaint([0, 300, 900]);
   });
   mainWindow.webContents.on('render-process-gone', (_e, details) => {
     uiLog('render-process-gone ' + (details && details.reason));
@@ -1278,20 +1338,24 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
-    // 2.1.3 彻底清理隐藏拉帘窗口、定时器与 Worker，防止关闭主窗口后进程残留占用单实例锁
+    // 2.1.3 / 3.7.0 彻底清理隐藏拉帘窗口、定时器、Worker 与局域网 Socket，防止关闭主窗口后进程残留占用目录
     shutdownBackgroundResources();
     if (process.platform !== 'darwin') {
+      scheduleForceExit(900);
       app.quit();
     }
   });
 }
 
 function shutdownBackgroundResources() {
+  if (shutdownDone) return;
+  shutdownDone = true;
   try {
     if (typeof closeVstLiveSocket === 'function') closeVstLiveSocket();
-    if (typeof stopWin32VstWindowHelper === 'function') stopWin32VstWindowHelper();
+    if (typeof stopWin32VstWindowHelper === 'function') stopWin32VstWindowHelper(true);
     if (activeVstEditorChild && !activeVstEditorChild.killed && activeVstEditorChild.exitCode === null) {
-      activeVstEditorChild.kill();
+      if (process.platform === 'win32' && activeVstEditorChild.pid) killProcTreeSyncWin(activeVstEditorChild.pid);
+      try { activeVstEditorChild.kill(); } catch { /* ignore */ }
     }
     activeVstEditorChild = null;
   } catch { /* ignore */ }
@@ -1299,7 +1363,11 @@ function shutdownBackgroundResources() {
     if (curtainBarWin && !curtainBarWin.isDestroyed()) curtainBarWin.destroy();
     curtainBarWin = null;
   } catch { /* ignore */ }
-  try { dockStopPolling(); } catch { /* ignore */ }
+  try {
+    if (globalDawHudTimer) { clearTimeout(globalDawHudTimer); globalDawHudTimer = null; }
+    if (globalDawHudWin && !globalDawHudWin.isDestroyed()) globalDawHudWin.destroy();
+    globalDawHudWin = null;
+  } catch { /* ignore */ }
   try { if (uiWatchdogTimer) { clearInterval(uiWatchdogTimer); uiWatchdogTimer = null; } } catch { /* ignore */ }
   try { spectralIndexJob.canceled = true; } catch { /* ignore */ }
   try {
@@ -1310,8 +1378,11 @@ function shutdownBackgroundResources() {
     }
   } catch { /* ignore */ }
   try { terminatePeakWorkers(); } catch { /* ignore */ }
-  try { codebuddy.stopServer(); } catch { /* ignore */ }
-  try { if (localAgents && typeof localAgents.killAllActive === 'function') localAgents.killAllActive(); } catch { /* ignore */ }
+  try { terminateDbQueryWorker(); } catch { /* ignore */ }
+  try { searchFtsBackfillCanceled = true; } catch { /* ignore */ }
+  try { codebuddy.stopServer(true); } catch { /* ignore */ }
+  try { lanDrop.stop(); } catch { /* ignore */ }
+  try { if (localAgents && typeof localAgents.killAllActive === 'function') localAgents.killAllActive(true); } catch { /* ignore */ }
   try { globalShortcut.unregisterAll(); } catch { /* ignore */ }
   try { flushArtDbRecords(); } catch { /* ignore */ }
   try { libDb.close(); } catch { /* ignore */ }
@@ -1441,10 +1512,60 @@ app.whenReady().then(async () => {
 
     if (pathname === '/audio') {
       const p = url.searchParams.get('p');
-      if (!p) return new Response('missing p', { status: 400 });
+      if (!p || p.includes('\0')) return new Response('bad path', { status: 400 });
       const resolved = path.normalize(p);
       if (!path.isAbsolute(resolved)) return new Response('bad path', { status: 400 });
+      const ext = path.extname(resolved).toLowerCase();
+      if (!ext || !SND_AUDIO_ALLOW_EXTS.has(ext)) {
+        return new Response('forbidden', { status: 403 });
+      }
       return serveFile(resolved, request.headers.get('range'));
+    }
+
+    if (pathname === '/lan-stream') {
+      const peerId = url.searchParams.get('peer') || '';
+      const repoId = url.searchParams.get('repo') || '';
+      const fileToken = url.searchParams.get('file') || '';
+      const token = url.searchParams.get('token') || '';
+      if (!peerId || !repoId || !fileToken) return new Response('bad lan-stream params', { status: 400 });
+      const proxied = await lanDrop.proxyRemoteFileStream({
+        deviceId: peerId,
+        repoId,
+        fileToken,
+        token,
+        rangeHeader: request.headers.get('range') || ''
+      });
+      if (proxied.stream) {
+        const nodeStream = proxied.stream;
+        const webStream = new ReadableStream({
+          start(controller) {
+            nodeStream.on('data', (chunk) => {
+              try {
+                controller.enqueue(chunk);
+              } catch {
+                if (typeof proxied.abort === 'function') proxied.abort();
+              }
+            });
+            nodeStream.on('end', () => {
+              try { controller.close(); } catch { /* ignore */ }
+            });
+            nodeStream.on('error', (err) => {
+              try { controller.error(err); } catch { /* ignore */ }
+            });
+          },
+          cancel() {
+            if (typeof proxied.abort === 'function') proxied.abort();
+          }
+        });
+        return new Response(webStream, {
+          status: proxied.status || 200,
+          headers: proxied.headers || {}
+        });
+      }
+      return new Response(proxied.body || 'stream failed', {
+        status: proxied.status || 502,
+        headers: proxied.headers || {}
+      });
     }
 
     // Static renderer files.
@@ -1458,12 +1579,30 @@ app.whenReady().then(async () => {
   });
 
   createWindow();
-  dockInit();
   uiWatchdogStart();
+  registerGlobalDawShortcut();
+  scheduleSearchFtsBackfill();
+  vault.warmupMasterKeyAsync(vaultDir()).catch(() => {});
+  lanDrop.start().catch((err) => uiLog(`lanDrop start failed: ${err && err.message}`));
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+});
+
+app.on('before-quit', () => {
+  try {
+    if (curtainBarWin && !curtainBarWin.isDestroyed()) curtainBarWin.destroy();
+    curtainBarWin = null;
+  } catch { /* ignore */ }
+  try {
+    if (globalDawHudTimer) { clearTimeout(globalDawHudTimer); globalDawHudTimer = null; }
+    if (globalDawHudWin && !globalDawHudWin.isDestroyed()) globalDawHudWin.destroy();
+    globalDawHudWin = null;
+  } catch { /* ignore */ }
+  if (process.platform !== 'darwin') {
+    scheduleForceExit(1200);
+  }
 });
 
 app.on('will-quit', () => {
@@ -1473,10 +1612,8 @@ app.on('will-quit', () => {
 app.on('window-all-closed', () => {
   if (process.platform === 'darwin') return;
   shutdownBackgroundResources();
+  scheduleForceExit(900);
   app.quit();
-  // 兜底：若底层仍有未释放异步句柄，600ms 后强制退出确保不残留僵尸进程
-  const t = setTimeout(() => app.exit(0), 600);
-  if (t && typeof t.unref === 'function') t.unref();
 });
 
 // ---------------------------------------------------------------------------
@@ -1543,11 +1680,113 @@ ipcMain.handle('library:load-chunk', (_e, opts) => {
     return { ok: false, items: [], error: String(err) };
   }
 });
-ipcMain.handle('library:query-page', (_e, opts) => {
+// 3.7.0 独立 worker_threads 只读 SQLite 分页查询池 + CJK Bigram FTS5 非阻塞后台回填
+let dbQueryWorker = null;
+let dbQuerySeq = 1;
+const dbQueryPending = new Map();
+let searchFtsBackfillCanceled = false;
+
+function terminateDbQueryWorker() {
+  if (dbQueryWorker) {
+    const w = dbQueryWorker;
+    dbQueryWorker = null;
+    for (const entry of dbQueryPending.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve(null);
+    }
+    dbQueryPending.clear();
+    try { w.terminate().catch(() => {}); } catch { /* ignore */ }
+  }
+}
+
+function getDbQueryWorker() {
+  if (shutdownDone) return null;
+  if (dbQueryWorker) return dbQueryWorker;
   try {
+    const w = new Worker(path.join(__dirname, 'db-query-worker.js'));
+    w.on('message', (msg) => {
+      if (!msg || !msg.id) return;
+      const p = dbQueryPending.get(msg.id);
+      if (!p) return;
+      dbQueryPending.delete(msg.id);
+      clearTimeout(p.timer);
+      p.resolve(msg);
+    });
+    w.on('error', () => {
+      if (dbQueryWorker === w) terminateDbQueryWorker();
+    });
+    w.on('exit', () => {
+      if (dbQueryWorker === w) {
+        dbQueryWorker = null;
+        for (const entry of dbQueryPending.values()) {
+          clearTimeout(entry.timer);
+          entry.resolve(null);
+        }
+        dbQueryPending.clear();
+      }
+    });
+    dbQueryWorker = w;
+    return w;
+  } catch {
+    return null;
+  }
+}
+
+async function queryPageInWorker(opts) {
+  const dbPath = libDb.getDbFile ? libDb.getDbFile() : '';
+  if (!dbPath) return null;
+  const w = getDbQueryWorker();
+  if (!w) return null;
+  const id = dbQuerySeq++;
+  const gen = libDb.getWriteGen ? libDb.getWriteGen() : 0;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      dbQueryPending.delete(id);
+      resolve(null);
+    }, 15000);
+    dbQueryPending.set(id, { resolve, timer });
+    try {
+      w.postMessage({ id, type: 'queryPage', dbPath, gen, opts: opts || {} });
+    } catch {
+      clearTimeout(timer);
+      dbQueryPending.delete(id);
+      resolve(null);
+    }
+  });
+}
+
+function scheduleSearchFtsBackfill() {
+  if (searchFtsBackfillCanceled || shutdownDone) return;
+  const step = () => {
+    if (searchFtsBackfillCanceled || shutdownDone) return;
+    try {
+      const r = libDb.backfillSearchFtsStep ? libDb.backfillSearchFtsStep(12000) : { done: true };
+      if (!r || r.done) return;
+    } catch {
+      return;
+    }
+    const t = setTimeout(step, 35);
+    if (t && typeof t.unref === 'function') t.unref();
+  };
+  const initTimer = setTimeout(step, 400);
+  if (initTimer && typeof initTimer.unref === 'function') initTimer.unref();
+}
+
+ipcMain.handle('library:query-page', async (_e, opts) => {
+  try {
+    libDb.open();
+    const wr = await queryPageInWorker(opts || {});
+    if (wr && wr.ok && wr.result) return { ok: true, ...wr.result };
     return { ok: true, ...libDb.queryPage(opts || {}) };
   } catch (err) {
     return { ok: false, total: 0, rows: [], error: String(err) };
+  }
+});
+ipcMain.handle('library:query-paths', (_e, opts) => {
+  try {
+    return { ok: true, ...libDb.queryAllPaths(opts || {}, opts?.maxLimit || 50000) };
+  } catch (err) {
+    return { ok: false, total: 0, paths: [], error: String(err) };
   }
 });
 ipcMain.handle('library:sidebar-stats', (_e, opts) => {
@@ -1769,26 +2008,31 @@ ipcMain.handle('library:sync-drives', async () => {
       }
     }
 
-    const CHUNK = 5000;
+    const CHUNK = 1500;
     let markedMissing = 0;
     let markedFound = 0;
     for (const drv of offlineTodo) {
+      const cur = {};
       while (true) {
-        const ch = libDb.syncDriveMissingStep(drv.rawPrefixes, 1, CHUNK);
+        const ch = libDb.syncDriveMissingStep(drv.rawPrefixes, 1, CHUNK, cur);
         markedMissing += ch;
         if (ch < CHUNK) break;
-        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setTimeout(r, 4));
       }
     }
     for (const drv of restoreTodo) {
+      const cur = {};
       while (true) {
-        const ch = libDb.syncDriveMissingStep(drv.rawPrefixes, 0, CHUNK);
+        const ch = libDb.syncDriveMissingStep(drv.rawPrefixes, 0, CHUNK, cur);
         markedFound += ch;
         if (ch < CHUNK) break;
-        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setTimeout(r, 4));
       }
     }
-    if (markedMissing > 0 || markedFound > 0) libDb.invalidateQueryCache();
+    if (markedMissing > 0 || markedFound > 0) {
+      libDb.invalidateQueryCache();
+      try { lanDrop.invalidateRepoCache(); } catch { /* ignore */ }
+    }
     const totalMissing = libDb.countMissing();
 
     return {
@@ -2198,6 +2442,15 @@ ipcMain.handle('library:resolve-paths', (_e, entries) => {
   }
 });
 
+ipcMain.handle('library:scope-items', (_e, opts) => {
+  try {
+    const res = libDb.listLanScopeItems(opts || {});
+    return { ok: true, items: res.items || [], categories: res.categories || [] };
+  } catch (err) {
+    return { ok: false, items: [], categories: [], error: String(err?.message || err) };
+  }
+});
+
 ipcMain.handle('library:batch-op', async (_e, op) => {
   try {
     const type = String(op?.type || '');
@@ -2240,11 +2493,20 @@ ipcMain.handle('library:batch-op', async (_e, op) => {
     return { ok: false, error: String(err) };
   }
 });
-ipcMain.handle('library:save', (_e, data) => saveLibrary(data));
+ipcMain.handle('library:save', (_e, data) => {
+  const r = saveLibrary(data);
+  try { lanDrop.invalidateRepoCache(); } catch { /* ignore */ }
+  return r;
+});
 ipcMain.handle('library:save-delta', (_e, payload) => {
   try {
     const res = libDb.saveDelta(payload);
-    if (res.ok) libraryLoadedCount = res.count;
+    if (res.ok) {
+      libraryLoadedCount = res.count;
+      if (!payload?.metaOnly) {
+        try { lanDrop.invalidateRepoCache(); } catch { /* ignore */ }
+      }
+    }
     return res;
   } catch (err) {
     saveLog(`save-delta failed: ${err?.message || err}`);
@@ -2717,7 +2979,10 @@ ipcMain.handle('catalog:detect', async () => {
       } catch { roots = []; }
     }
     const results = await Promise.all(roots.map((r) => readCatalogMetaQuick(r)));
-    const found = results.filter(Boolean);
+    const found = results.filter(Boolean).map((c) => ({
+      ...c,
+      localLoaded: !!(c.driveUid && libDb.hasLoadedDriveUid && libDb.hasLoadedDriveUid(c.driveUid, c.itemCount))
+    }));
     return { ok: true, found, deviceName: os.hostname() };
   } catch (err) {
     return { ok: false, found: [], error: String(err?.message || err) };
@@ -2728,14 +2993,24 @@ ipcMain.handle('catalog:save', async (_e, payload) => {
   try {
     const drivePrefix = normalizeDriveRoot(payload?.drivePrefix);
     if (!drivePrefix) return { ok: false, error: 'bad-drive' };
-    const targetRoot = payload?.customDir ? String(payload.customDir) : drivePrefix;
+    const isAuto = payload?.auto === true;
+    const customDir = payload?.customDir ? String(payload.customDir).trim() : '';
+
+    // 3.7.0 门禁 1：IS_ISOLATED_DATA_DIR 沙盒模式一律禁止自动写盘或触碰真实盘根 .soundbin
+    if (IS_ISOLATED_DATA_DIR && (isAuto || !customDir)) {
+      return { ok: false, error: 'sandbox-blocked', sandboxBlocked: true };
+    }
+
+    const targetRoot = customDir || drivePrefix;
     const includeHistory = payload?.includeHistory !== false;
-    // 3.6.2 延续同盘稳定 driveUid 并递增 revision，支持 A → B → C 多机无冲突同步
+    const dir = path.join(targetRoot, CATALOG_DIR_NAME);
+    const catPath = path.join(dir, CATALOG_FILE_NAME);
     const prevMeta = await readCatalogMetaQuick(targetRoot).catch(() => null);
     const prevUid = (prevMeta && prevMeta.driveUid) ? prevMeta.driveUid : `sbdrv_${crypto.randomUUID()}`;
     const nextRev = prevMeta ? Math.max(1, (Number(prevMeta.revision) || 1) + 1) : 1;
     const prevLineage = prevMeta && Array.isArray(prevMeta.lineage) ? prevMeta.lineage : [];
-    const cat = libDb.exportDriveCatalog(drivePrefix, {
+
+    let cat = libDb.exportDriveCatalog(drivePrefix, {
       includeHistory,
       deviceName: os.hostname(),
       appVersion: app.getVersion(),
@@ -2744,12 +3019,45 @@ ipcMain.handle('catalog:save', async (_e, payload) => {
       lineage: prevLineage
     });
     if (!cat.itemCount) return { ok: false, error: 'no-items-on-drive' };
-    const dir = path.join(targetRoot, CATALOG_DIR_NAME);
+
+    // 3.7.0 门禁 2：写盘前校验磁盘既有档案条数；若旧档案大于当前导出条数且本机未完整合并载入该 driveUid，严禁覆写，改为按 rel 增量合并
+    let mergedWithExisting = false;
+    let prevCatOnDisk = null;
+    const hasExistingFile = fs.existsSync(catPath);
+    if (hasExistingFile) {
+      let diskCount = prevMeta ? (Number(prevMeta.itemCount) || 0) : 0;
+      const needInspectPrev = (diskCount === 0) || (diskCount > cat.itemCount);
+      if (needInspectPrev) {
+        try {
+          const rawPrev = await fsp.readFile(catPath);
+          const isGz = rawPrev.length >= 2 && rawPrev[0] === 0x1f && rawPrev[1] === 0x8b;
+          prevCatOnDisk = JSON.parse((isGz ? zlib.gunzipSync(rawPrev) : rawPrev).toString('utf8'));
+          if (prevCatOnDisk && Array.isArray(prevCatOnDisk.items)) {
+            diskCount = Math.max(diskCount, prevCatOnDisk.items.length);
+          }
+        } catch {
+          prevCatOnDisk = null;
+        }
+      }
+      const locallyLoaded = !!(prevUid && libDb.hasLoadedDriveUid && libDb.hasLoadedDriveUid(prevUid, diskCount));
+      if (diskCount > cat.itemCount && !locallyLoaded) {
+        if (!prevCatOnDisk || !Array.isArray(prevCatOnDisk.items)) {
+          return { ok: false, error: 'existing-catalog-larger-unreadable', prevItemCount: diskCount, currentCount: cat.itemCount };
+        }
+        cat = libDb.mergeCatalogDocs(prevCatOnDisk, cat);
+        mergedWithExisting = true;
+      }
+    }
+
     await fsp.mkdir(dir, { recursive: true });
     const gz = zlib.gzipSync(Buffer.from(JSON.stringify(cat), 'utf8'), { level: 6 });
-    const catPath = path.join(dir, CATALOG_FILE_NAME);
-    const tmpPath = catPath + '.tmp';
+    const tmpPath = `${catPath}.tmp-${process.pid}-${Date.now()}`;
     await fsp.writeFile(tmpPath, gz);
+    // 保留上一版备份 catalog.sbcat.bak，再原子替换
+    if (hasExistingFile) {
+      const bakPath = catPath + '.bak';
+      await fsp.copyFile(catPath, bakPath).catch(() => {});
+    }
     await fsp.rename(tmpPath, catPath);
     const metaObj = {
       format: cat.format,
@@ -2775,7 +3083,8 @@ ipcMain.handle('catalog:save', async (_e, payload) => {
       createdAt: cat.createdAt,
       deviceName: cat.deviceName,
       driveUid: cat.driveUid,
-      revision: cat.revision
+      revision: cat.revision,
+      mergedWithExisting
     };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
@@ -2888,12 +3197,32 @@ async function writeSidecarUpdates(dirPath, updates) {
   for (const u of updates) {
     const name = String(u.name || '');
     if (!name) continue;
-    const rating = Math.max(0, Math.min(5, Math.round(Number(u.rating) || 0)));
-    const notes = String(u.notes || '').trim();
-    if (!rating && !notes) {
+    const prev = (map[name] && typeof map[name] === 'object') ? map[name] : {};
+    const rating = u.rating !== undefined
+      ? Math.max(0, Math.min(5, Math.round(Number(u.rating) || 0)))
+      : (Number(prev.rating) || 0);
+    const notes = u.notes !== undefined ? String(u.notes || '').trim() : String(prev.notes || '');
+    const nextEntry = { ...prev, rating, notes, updatedAt: Number(u.updatedAt) || Date.now() };
+    for (const k of ['ucsCatId', 'category', 'subCategory', 'fxName', 'description', 'keywords', 'designer', 'library']) {
+      if (u[k] !== undefined) {
+        const v = String(u[k] || '').trim();
+        if (v) nextEntry[k] = v;
+        else delete nextEntry[k];
+      }
+    }
+    if (u.syncPoint !== undefined) {
+      if (u.syncPoint != null && Number.isFinite(Number(u.syncPoint)) && Number(u.syncPoint) >= 0) {
+        nextEntry.syncPoint = Math.round(Number(u.syncPoint) * 10000) / 10000;
+      } else {
+        delete nextEntry.syncPoint;
+      }
+    }
+    const hasExtra = ['ucsCatId', 'category', 'subCategory', 'fxName', 'description', 'keywords', 'designer', 'library', 'syncPoint']
+      .some((k) => nextEntry[k] !== undefined && nextEntry[k] !== '');
+    if (!rating && !notes && !hasExtra) {
       delete map[name];
     } else {
-      map[name] = { rating, notes, updatedAt: Number(u.updatedAt) || Date.now() };
+      map[name] = nextEntry;
     }
   }
   const keys = Object.keys(map);
@@ -2928,6 +3257,15 @@ ipcMain.handle('sidecar:read-dirs', async (_e, dirs) => {
         map[fullPath] = {
           rating: Math.max(0, Math.min(5, Math.round(Number(meta.rating) || 0))),
           notes: typeof meta.notes === 'string' ? meta.notes : '',
+          ucsCatId: typeof meta.ucsCatId === 'string' ? meta.ucsCatId : '',
+          category: typeof meta.category === 'string' ? meta.category : '',
+          subCategory: typeof meta.subCategory === 'string' ? meta.subCategory : '',
+          fxName: typeof meta.fxName === 'string' ? meta.fxName : '',
+          description: typeof meta.description === 'string' ? meta.description : '',
+          keywords: typeof meta.keywords === 'string' ? meta.keywords : '',
+          designer: typeof meta.designer === 'string' ? meta.designer : '',
+          library: typeof meta.library === 'string' ? meta.library : '',
+          syncPoint: (meta.syncPoint != null && Number.isFinite(Number(meta.syncPoint))) ? Number(meta.syncPoint) : null,
           updatedAt: Number(meta.updatedAt) || 0
         };
       }
@@ -2946,6 +3284,15 @@ ipcMain.handle('sidecar:write', async (_e, payload) => {
       name: path.basename(filePath),
       rating: payload.rating,
       notes: payload.notes,
+      ucsCatId: payload.ucsCatId,
+      category: payload.category,
+      subCategory: payload.subCategory,
+      fxName: payload.fxName,
+      description: payload.description,
+      keywords: payload.keywords,
+      designer: payload.designer,
+      library: payload.library,
+      syncPoint: payload.syncPoint,
       updatedAt: Date.now()
     }]);
   } catch (err) {
@@ -3657,6 +4004,289 @@ ipcMain.handle('audio:write-info', async (_e, payload) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// 3.7.0 Phase 3: WAV Cue/Regions 解析、彩色频谱热力图、工业级 BWF/iXML 分级写回与虚拟拆条 Subclips
+// ---------------------------------------------------------------------------
+ipcMain.handle('audio:cues', async (_e, payload) => {
+  const filePath = typeof payload === 'string' ? payload : (payload && payload.path);
+  const srHint = (payload && typeof payload === 'object') ? (Number(payload.sampleRate) || 0) : 0;
+  if (typeof filePath !== 'string' || !filePath) return { ok: false, cues: [] };
+  return await audio.readWavCues(filePath, srHint);
+});
+
+ipcMain.handle('audio:spectrogram', async (_e, payload) => {
+  const filePath = typeof payload === 'string' ? payload : (payload && payload.path);
+  const specOpts = (payload && typeof payload === 'object') ? (payload.opts || payload) : {};
+  if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
+  markUserDiskActivity(1800);
+  const info = await audio.inspect(filePath).catch(() => null);
+  if (!info || !info.ok || info.kind !== 'pcm' || !info.pcm) {
+    return { ok: false, reason: (info && info.kind) || 'not-pcm' };
+  }
+  const pcm = info.pcm;
+  pcm.path = filePath;
+  const r = await peaksInWorker(pcm, 'spectrogram', 'high', {
+    specOpts: {
+      cols: Number(specOpts.cols) || 640,
+      rows: Number(specOpts.rows) || 160,
+      startSec: Number(specOpts.startSec) || 0,
+      endSec: Number(specOpts.endSec) || 0
+    }
+  }).catch((err) => ({ ok: false, error: String(err) }));
+  if (!r || !r.ok || !r.spectrogram) {
+    return { ok: false, reason: (r && (r.reason || r.error)) || 'worker-failed' };
+  }
+  return r.spectrogram;
+});
+
+ipcMain.handle('audio:write-bwf-ixml', async (_e, payload) => {
+  const { path: filePath, meta, confirmWriteOriginal, writeSidecar } = payload || {};
+  if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
+  const m = (meta && typeof meta === 'object') ? meta : {};
+  let sidecarRes = null;
+  if (writeSidecar !== false) {
+    try {
+      sidecarRes = await writeSidecarUpdates(path.dirname(filePath), [{
+        name: path.basename(filePath),
+        rating: m.rating,
+        notes: m.notes !== undefined ? m.notes : m.description,
+        ucsCatId: m.ucs?.catId || m.ucsCatId,
+        category: m.ucs?.category || m.category,
+        subCategory: m.ucs?.subCategory || m.subCategory,
+        fxName: m.ucs?.fxName || m.fxName || m.title,
+        description: m.description,
+        keywords: m.keywords,
+        designer: m.designer || m.originator,
+        library: m.library,
+        syncPoint: m.syncPointSec !== undefined ? m.syncPointSec : m.syncPoint,
+        updatedAt: Date.now()
+      }]);
+    } catch (err) {
+      sidecarRes = { ok: false, error: String(err) };
+    }
+  }
+  if (!confirmWriteOriginal) {
+    return {
+      ok: true,
+      mode: 'sidecar-only',
+      wroteWav: false,
+      sidecarPath: sidecarRes?.path || '',
+      sidecarOk: !!(sidecarRes && sidecarRes.ok)
+    };
+  }
+  try {
+    const wavRes = await audio.writeWavBwfIxml(filePath, m, {
+      confirmWriteOriginal: true,
+      keepBackup: true
+    });
+    return {
+      ...wavRes,
+      mode: 'wav+sidecar',
+      wroteWav: !!wavRes.ok,
+      sidecarPath: sidecarRes?.path || '',
+      sidecarOk: !!(sidecarRes && sidecarRes.ok)
+    };
+  } catch (err) {
+    return { ok: false, reason: 'error', error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('subclips:counts', () => {
+  try { return { ok: true, counts: libDb.getSubclipCounts() }; }
+  catch (err) { return { ok: false, counts: {}, error: String(err) }; }
+});
+
+ipcMain.handle('subclips:list', (_e, payload) => {
+  try {
+    const paths = Array.isArray(payload) ? payload : (payload?.paths || [payload?.path].filter(Boolean));
+    return { ok: true, byParent: libDb.getSubclipsForParents(paths) };
+  } catch (err) {
+    return { ok: false, byParent: {}, error: String(err) };
+  }
+});
+
+ipcMain.handle('subclips:detect', async (_e, payload) => {
+  try {
+    const filePath = payload && payload.path;
+    if (typeof filePath !== 'string' || !filePath) return { ok: false, error: 'bad-path' };
+    const subclipOpts = (payload && payload.opts) || {};
+    const save = !(payload && payload.save === false);
+    let peaks = payload && payload.peaks;
+    let duration = Number(payload && payload.duration) || 0;
+
+    if (!peaks || !peaks.data) {
+      const stat = await fsp.stat(filePath).catch(() => null);
+      if (stat && stat.isFile()) {
+        const key = audio.cacheKey(filePath, stat.size, stat.mtimeMs);
+        peaks = await loadPeakCache(key);
+      }
+    }
+    let workerRes = null;
+    if (peaks && peaks.data) {
+      const data = peaks.data instanceof Int16Array
+        ? peaks.data
+        : (ArrayBuffer.isView(peaks.data)
+          ? new Int16Array(peaks.data.buffer, peaks.data.byteOffset, Math.floor(peaks.data.byteLength / 2))
+          : Int16Array.from(peaks.data));
+      workerRes = await peaksInWorker(null, 'subclips', 'high', {
+        peaks: { binsPerSecond: peaks.binsPerSecond || 320, channels: peaks.channels || 1, bins: peaks.bins || Math.floor(data.length / 2), data },
+        duration,
+        subclipOpts
+      });
+    } else {
+      const info = await audio.inspect(filePath).catch(() => null);
+      if (!info || !info.ok || info.kind !== 'pcm' || !info.pcm) {
+        return { ok: false, reason: 'need-peaks', error: '请先加载波形峰值再执行自动拆条' };
+      }
+      const pcm = info.pcm;
+      pcm.path = filePath;
+      if (!duration && info.meta?.duration > 0) duration = info.meta.duration;
+      workerRes = await peaksInWorker(pcm, 'subclips', 'high', { duration, subclipOpts });
+    }
+    if (!workerRes || !workerRes.ok) {
+      return { ok: false, error: workerRes?.error || '自动拆条失败' };
+    }
+    let subclips = workerRes.subclips || [];
+    if (save) {
+      subclips = libDb.replaceSubclips(filePath, subclips, 'auto');
+    }
+    return { ok: true, subclips, params: workerRes.params };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('subclips:from-cues', async (_e, payload) => {
+  try {
+    const filePath = payload && payload.path;
+    if (typeof filePath !== 'string' || !filePath) return { ok: false, error: 'bad-path' };
+    let cues = Array.isArray(payload?.cues) ? payload.cues : null;
+    let totalDur = Number(payload?.duration) || 0;
+    if (!cues || !cues.length) {
+      const cueRes = await audio.readWavCues(filePath, Number(payload?.sampleRate) || 0);
+      cues = cueRes.cues || [];
+    }
+    if (!totalDur) {
+      const info = await audio.inspect(filePath).catch(() => null);
+      totalDur = Number(info?.meta?.duration) || 0;
+    }
+    if (!cues.length) return { ok: false, error: '该 WAV 文件未包含内嵌 Cue / Region 标记' };
+    const sorted = [...cues].sort((a, b) => a.startSec - b.startSec);
+    const segs = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const c = sorted[i];
+      const startSec = Math.max(0, Number(c.startSec) || 0);
+      let endSec = (c.isRegion && Number(c.endSec) > startSec + 0.005)
+        ? Number(c.endSec)
+        : (i + 1 < sorted.length ? Number(sorted[i + 1].startSec) : totalDur);
+      if (totalDur > 0 && endSec > totalDur) endSec = totalDur;
+      if (endSec > startSec + 0.01) {
+        segs.push({
+          startSec,
+          endSec,
+          label: String(c.label || `#${String(segs.length + 1).padStart(2, '0')}`),
+          notes: String(c.note || ''),
+          source: 'cue'
+        });
+      }
+    }
+    if (!segs.length) return { ok: false, error: '内嵌 Cue 区间长度不足以生成子片段' };
+    const saved = payload?.save === false ? segs : libDb.replaceSubclips(filePath, segs, 'cue');
+    return { ok: true, subclips: saved };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('subclips:save', (_e, payload) => {
+  try {
+    const saved = libDb.replaceSubclips(payload?.parentPath, payload?.subclips || [], payload?.source || 'manual');
+    return { ok: true, subclips: saved };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('subclips:update', (_e, payload) => {
+  try {
+    const updated = libDb.updateSubclipMeta(payload?.parentPath, payload?.subIndex, payload?.patch || {});
+    return { ok: !!updated, subclip: updated };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('subclips:delete', (_e, payload) => {
+  try {
+    const removed = libDb.deleteSubclips(payload?.parentPath, payload?.subIndices || null);
+    return { ok: true, removed };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('subclips:export-batch', async (_e, payload) => {
+  try {
+    const parentPath = payload && payload.parentPath;
+    if (typeof parentPath !== 'string' || !parentPath) return { ok: false, error: 'bad-path' };
+    let list = Array.isArray(payload?.subclips) && payload.subclips.length
+      ? payload.subclips
+      : (libDb.getSubclipsForParents([parentPath])[parentPath] || []);
+    if (!list.length) return { ok: false, error: '没有可导出的子片段' };
+
+    let destDir = typeof payload?.destDir === 'string' && payload.destDir ? payload.destDir : '';
+    if (!destDir && payload?.chooseDir) {
+      const picked = await dialog.showOpenDialog(mainWindow, {
+        title: '选择子片段批量导出目录',
+        defaultPath: path.dirname(parentPath),
+        properties: ['openDirectory', 'createDirectory']
+      });
+      if (picked.canceled || !picked.filePaths || !picked.filePaths.length) {
+        return { ok: false, canceled: true };
+      }
+      destDir = picked.filePaths[0];
+    }
+    const parentStem = path.basename(parentPath, path.extname(parentPath));
+    if (!destDir) {
+      destDir = path.join(path.dirname(parentPath), `${parentStem}_Subclips`);
+    }
+    await fsp.mkdir(destDir, { recursive: true });
+
+    const info = await audio.inspect(parentPath).catch(() => null);
+    if (!info || !info.ok || info.kind !== 'pcm' || !info.pcm) {
+      return { ok: false, reason: 'not-pcm', needRendererDecode: true, destDir };
+    }
+    const pcm = info.pcm;
+    pcm.path = parentPath;
+
+    const padDigits = Math.max(2, String(list.length).length);
+    const exported = [];
+    let failed = 0;
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      const idxNum = Number(s.subIndex) || (i + 1);
+      const numTag = String(idxNum).padStart(padDigits, '0');
+      const customLbl = (s.label && !/^#\d+$/.test(String(s.label).trim()))
+        ? '_' + String(s.label).trim().replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_').replace(/\s+/g, '_').slice(0, 40)
+        : '';
+      let outFile = path.join(destDir, `${parentStem}_${numTag}${customLbl}.wav`);
+      if (path.resolve(outFile).toLowerCase() === path.resolve(parentPath).toLowerCase()) {
+        outFile = path.join(destDir, `${parentStem}_sub_${numTag}.wav`);
+      }
+      const r = await audio.writeWavRegion(pcm, s.startSec, s.endSec, outFile).catch(() => null);
+      if (r && r.path) {
+        exported.push(r.path);
+        noteDerived(r.path, 'subclip', parentPath, { subIndex: idxNum, start: s.startSec, end: s.endSec, label: s.label || '' });
+      } else {
+        failed++;
+      }
+    }
+    return { ok: exported.length > 0, count: exported.length, failed, destDir, files: exported };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
 // 批量复制到工程目录：不移动原文件，重名自动加 (2)(3)。
 ipcMain.handle('files:copy', async (_e, payload) => {
   const { paths, dest } = payload || {};
@@ -3701,28 +4331,65 @@ ipcMain.handle('files:copy', async (_e, payload) => {
   return { ok: true, copied: done.length, failed: failed.length, dest, done, errors: failed };
 });
 
-// 批量改名：任何一条目标已存在就整批不干（避免半途改坏）。
+// 批量改名：默认任何一条目标已存在就整批不干；当 payload.autoSuffix 为真或字符串（如 "副本"）时自动追加后缀避重。
 ipcMain.handle('files:rename', async (_e, payload) => {
   const items = (payload && payload.items) || [];
   if (!Array.isArray(items) || !items.length) return { ok: false, reason: 'no-items' };
+  const autoSuffixRaw = payload && payload.autoSuffix;
+  const langSuffix = (() => {
+    const l = String(getLang() || 'en-US').toLowerCase();
+    if (l.startsWith('zh')) return '副本';
+    if (l.startsWith('ja')) return 'コピー';
+    if (l.startsWith('ko')) return '사본';
+    return 'Copy';
+  })();
+  const suffixWord = typeof autoSuffixRaw === 'string' && autoSuffixRaw.trim()
+    ? autoSuffixRaw.trim()
+    : (autoSuffixRaw ? langSuffix : '');
+
+  const planned = [];
+  const usedTargets = new Set();
   const conflicts = [];
   for (const it of items) {
     if (!it || !it.from || !it.to) continue;
-    if (path.resolve(it.from) === path.resolve(it.to)) continue;
-    try {
-      await fsp.stat(it.to);
-      conflicts.push(it.to);
-    } catch {
-      /* 目标不存在，可以改 */
+    const fromRes = path.resolve(it.from);
+    let toPath = String(it.to);
+    if (path.resolve(toPath) !== fromRes) {
+      const dir = path.dirname(toPath);
+      const ext = path.extname(toPath);
+      const stem = path.basename(toPath, ext);
+      const existsOnDisk = async (cand) => {
+        if (path.resolve(cand) === fromRes) return false;
+        if (usedTargets.has(path.resolve(cand).toLowerCase())) return true;
+        try { await fsp.stat(cand); return true; } catch { return false; }
+      };
+      if (await existsOnDisk(toPath)) {
+        if (suffixWord) {
+          let n = 1;
+          while (n < 500) {
+            const tag = n === 1 ? suffixWord : `${suffixWord}${n}`;
+            const cand = path.join(dir, `${stem}_${tag}${ext}`);
+            if (!(await existsOnDisk(cand))) { toPath = cand; break; }
+            n++;
+          }
+          if (await existsOnDisk(toPath)) conflicts.push(toPath);
+        } else {
+          conflicts.push(toPath);
+        }
+      }
     }
+    usedTargets.add(path.resolve(toPath).toLowerCase());
+    planned.push({ from: it.from, to: toPath });
   }
   if (conflicts.length) return { ok: false, reason: 'exists', conflicts: conflicts.slice(0, 20) };
   const done = [];
   const failed = [];
-  for (const it of items) {
-    if (!it || !it.from || !it.to) continue;
+  for (const it of planned) {
     try {
-      if (path.resolve(it.from) === path.resolve(it.to)) continue;
+      if (path.resolve(it.from) === path.resolve(it.to)) {
+        done.push({ from: it.from, to: it.to });
+        continue;
+      }
       await fsp.rename(it.from, it.to);
       done.push({ from: it.from, to: it.to });
     } catch (err) {
@@ -3845,7 +4512,7 @@ ipcMain.handle('audio:trim', async (_e, opts) => {
 // Key includes size+mtime, so editing the source or moving the trim endpoints
 // produces a fresh file instead of a stale one.
 ipcMain.handle('audio:clip', async (_e, opts) => {
-  const { path: filePath, start, end } = opts || {};
+  const { path: filePath, start, end, cleanName } = opts || {};
   if (typeof filePath !== 'string' || !filePath) return { ok: false, reason: 'bad-path' };
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
     return { ok: false, reason: 'bad-range' };
@@ -3856,7 +4523,12 @@ ipcMain.handle('audio:clip', async (_e, opts) => {
       .update(`${filePath}|${st.size}|${Math.round(st.mtimeMs)}|${start.toFixed(4)}|${end.toFixed(4)}`)
       .digest('hex');
     const base = path.basename(filePath, path.extname(filePath));
-    const dest = path.join(clipCacheDir(), `${base}_trim_${stampSec(start)}-${stampSec(end)}_${key.slice(0, 6)}.wav`);
+    const cleanStem = typeof cleanName === 'string' && cleanName.trim()
+      ? cleanName.trim().replace(/\.[^.]+$/, '').replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
+      : '';
+    const dest = cleanStem
+      ? path.join(clipCacheDir(), key.slice(0, 8), `${cleanStem}.wav`)
+      : path.join(clipCacheDir(), `${base}_trim_${stampSec(start)}-${stampSec(end)}_${key.slice(0, 6)}.wav`);
 
     // 缓存命中就不必再解析源文件
     try {
@@ -4443,6 +5115,8 @@ ipcMain.handle('cache:size', async () => {
 
 ipcMain.handle('cache:clear', async () => {
   try {
+    PEAK_MEM_LRU.clear();
+    peakMemBytes = 0;
     ART_PATH_MEM.clear();
     ART_DIR_MEM.clear();
     ART_THUMB_EXISTS.clear();
@@ -4450,6 +5124,7 @@ ipcMain.handle('cache:clear', async () => {
     try { libDb.clearArtIndex(); } catch { /* ignore */ }
     await fsp.rm(cacheDir(), { recursive: true, force: true });
     await ensureDirs();
+    try { if (lanDrop && typeof lanDrop.invalidateRepoCache === 'function') lanDrop.invalidateRepoCache(); } catch { /* ignore */ }
     return true;
   } catch {
     return false;
@@ -4681,6 +5356,8 @@ ipcMain.handle('backup:restore', async (_e, name) => {
 // is released, so the resolved promise is the renderer's only reliable signal
 // that the drag is over. Without it the renderer cannot tell its own drag from
 // an external file drag and would offer to re-import what it just dragged out.
+let nativeDragActive = false;
+
 ipcMain.handle('drag:start', (event, payload) => {
   try {
     const rawFiles = Array.isArray(payload?.files) ? payload.files : (Array.isArray(payload?.paths) ? payload.paths : []);
@@ -4688,9 +5365,8 @@ ipcMain.handle('drag:start', (event, payload) => {
     if (!files.length) return { ok: false };
     // 一次只允许一个拖拽在跑。并发 startDrag 会把 OLE 拖拽源搞成两份，
     // 表现就是 DAW 拿到半截数据、或者目标进程直接崩。
-    if (dockState.dragging) return { ok: false, busy: true };
-    dockState.dragging = true;
-    dockClearCollapse();
+    if (nativeDragActive) return { ok: false, busy: true };
+    nativeDragActive = true;
     // 记一行：拖的哪些文件、多大。闪退之后能对时间线。
     try {
       const sizes = files.map((f) => {
@@ -4710,10 +5386,9 @@ ipcMain.handle('drag:start', (event, payload) => {
         icon: payload?.icon || path.join(__dirname, 'assets', 'drag-icon.png')
       });
     }
-    // startDrag 返回 = 鼠标已松开。等 250 ms 再放开贴边轮询，
-    // 让 DAW 那边先把数据收完，免得窗口在拖拽收尾阶段还在 setBounds。
+    // startDrag 返回 = 鼠标已松开。稍等 250 ms 再放开拖拽并发锁。
     setTimeout(() => {
-      dockState.dragging = false;
+      nativeDragActive = false;
       uiLog('drag end');
     }, 250);
     // 拖拽结束后把窗口拉回前台并重绘一次：某些 DAW 拿完数据后不还焦点，
@@ -4729,204 +5404,18 @@ ipcMain.handle('drag:start', (event, payload) => {
     return { ok: true, files: files.length };
   } catch (err) {
     console.error('drag:start failed', err);
-    dockState.dragging = false;
+    nativeDragActive = false;
     return { ok: false, error: String(err) };
   }
 });
 
 // ===========================================================================
-// 贴边隐藏（QQ 式的侧边面板）
-//
-// 做法：窗口**始终贴在工作区边缘**，收起时宽度收到 DOCK_HANDLE（8 px），
-// 展开时宽度回到设置的宽度。因为左边框固定跟着宽度走（右边贴边隐藏时
-// x = 右边缘 - 宽度），窗口宽度从 8 长到 480 的过程看起来就是「从边上滑出来」。
-//
-// 为什么不用「把 480 px 宽的窗口挪到屏幕外、只留 8 px」那种写法：
-// 多显示器 + 高 DPI 下系统会把窗口夹回某个显示器的工作区，实测在双屏机器上
-// 会被扔到第二块屏幕上、宽度也被改掉。缩宽度没有这个问题。
-//
-// 收起状态下渲染层会切换成紧凑布局（body.dock-collapsed），只显示一条边缘把手。
+// 窗口标题栏主题叠加层 / 重绘保护 / 界面心跳
 // ===========================================================================
-const DOCK_HANDLE = 8;
-
-const dockState = {
-  enabled: false,
-  edge: 'right',
-  width: 480,
-  hidden: false,
-  pinned: false,
-  // 拖边界改宽度时临时钉住面板（不然鼠标一离开窗口就收起了）。
-  // 和键盘/接口钉的 pinned 不同，这个「软钉」在鼠标重新进到面板里时自动解除。
-  pinSoft: false,
-  animating: false,
-  shrinkMode: true,
-  before: null,
-  wa: null,
-  poll: null,
-  collapseTimer: null,
-  lastExpandAt: 0,
-  // 原生拖拽进行中：这期间一律不动窗口（不然 OLE 拖拽和 setBounds 抢窗口，容易崩）
-  dragging: false,
-  // 上一次收起的时间：收起后短时间内不要再展开，否则边界上会来回抽
-  lastCollapseAt: 0
-};
-
-// 展开/收起各跑一条 170 ms 的补间，两条撞在一起会互相 setBounds。
-// 每次开新补间就把代数 +1，旧的那条一看到代数变了就立刻收手。
-let dockAnimGen = 0;
-
-function dockInit() {
-  // 窗口被关掉时别让定时器继续碰 null
-  app.on('browser-window-created', (_e, win) => {
-    win.on('closed', () => {
-      if (win === mainWindow) dockStopPolling();
-    });
-  });
-  // 不管贴边隐藏开没开，Ctrl+Alt+S 都注册上——
-  // 没开的时候给个提示（不然按了完全没反应，用户会以为快捷键坏了）
-  dockRegisterShortcut();
-}
-
-function dockDisplayWorkArea() {
-  if (dockState.wa) return dockState.wa;
-  try {
-    const b = mainWindow ? mainWindow.getBounds() : null;
-    const d = b ? screen.getDisplayMatching(b) : screen.getPrimaryDisplay();
-    return d.workArea;
-  } catch {
-    return screen.getPrimaryDisplay().workArea;
-  }
-}
-
-function dockTargetWidth(wa) {
-  const half = Math.floor(wa.width * 0.5);
-  const w = Number(dockState.width) || 480;
-  return Math.max(320, Math.min(w, Math.max(320, half)));
-}
-
-/** 贴边窗口的矩形：宽度给定，贴左或贴右，高度铺满工作区。 */
-function dockRect(width) {
-  const wa = dockDisplayWorkArea();
-  const w = Math.max(DOCK_HANDLE, Math.min(Math.round(width), wa.width));
-  return {
-    x: dockState.edge === 'right' ? wa.x + wa.width - w : wa.x,
-    y: wa.y,
-    width: w,
-    height: wa.height
-  };
-}
-
-function expandedRect() {
-  return dockRect(dockTargetWidth(dockDisplayWorkArea()));
-}
-
-function collapsedRect() {
-  return dockRect(DOCK_HANDLE);
-}
-
-function dockSend() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  try {
-    mainWindow.webContents.send('dock:mode', {
-      enabled: dockState.enabled,
-      edge: dockState.edge,
-      hidden: dockState.hidden,
-      shrinkMode: dockState.shrinkMode,
-      width: dockState.width,
-      panelWidth: mainWindow.getBounds().width
-    });
-  } catch { /* 窗口正在销毁 */ }
-}
-
-// 动画步数刻意压得很低：每调一次 setBounds，Windows 都要重建一次 DWM 表面，
-// 8 ms 一步地连推二十几次，渲染进程一慢就整块黑掉（实测过）。7 步 / 260 ms
-// 看起来仍然是滑出来的，但表面重建次数少了三分之二，黑屏几率大幅下降。
-function dockAnimateTo(target, done) {
-  if (!mainWindow || mainWindow.isDestroyed()) { done && done(); return; }
-  const gen = ++dockAnimGen;
-  // 动画途中又被要求去别的尺寸（鼠标在边界上来回蹭最容易出现）：
-  // 别让两段补间互相打断——那正是肉眼看到的"抽一下"。直接硬切到位。
-  if (dockState.animating) {
-    try { mainWindow.setBounds(target); } catch { /* ignore */ }
-    dockState.animating = false;
-    dockAnchor(4);
-    dockSafeRepaint();
-    done && done();
-    return;
-  }
-  const from = mainWindow.getBounds();
-  const t0 = Date.now();
-  const dur = 240;
-  const stepMs = 34;
-  dockState.animating = true;
-
-  const step = () => {
-    if (gen !== dockAnimGen) return;
-    if (!mainWindow || mainWindow.isDestroyed()) { dockState.animating = false; done && done(); return; }
-    const k = Math.min(1, (Date.now() - t0) / dur);
-    const e = 1 - Math.pow(1 - k, 3);
-    const rect = {
-      x: Math.round(from.x + (target.x - from.x) * e),
-      y: Math.round(from.y + (target.y - from.y) * e),
-      width: Math.round(from.width + (target.width - from.width) * e),
-      height: Math.round(from.height + (target.height - from.height) * e)
-    };
-    try { mainWindow.setBounds(rect); } catch { /* 忽略 */ }
-    if (k < 1) setTimeout(step, stepMs);
-    else {
-      dockState.animating = false;
-      dockAnchor(4);
-      dockSafeRepaint();
-      done && done();
-      // 尺寸定下来之后再发一次权威状态：渲染层的 hidden 是异步消息，
-      // 动画被打断时可能停在旧值上，于是「窗口半屏宽、界面却按收起藏起来」= 黑屏。
-      setTimeout(() => { if (gen === dockAnimGen) dockSend(); }, 60);
-    }
-  };
-  step();
-}
-
-// 系统会把窗口宽度夹到最小值（实测约 25–33 DIP），位置也可能被挤到屏幕外；
-// 收尾时按实际宽度重新贴边，多试几次直到贴住——保证露出来的那截就在屏幕边缘上。
-function dockAnchor(tries) {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  const wa = dockDisplayWorkArea();
-  let b;
-  try { b = mainWindow.getBounds(); } catch { return; }
-  const wantX = dockState.edge === 'right' ? wa.x + wa.width - b.width : wa.x;
-  if (Math.abs(b.x - wantX) <= 1) return;
-  try {
-    mainWindow.setBounds({ x: wantX, y: wa.y, width: b.width, height: wa.height });
-  } catch { return; }
-  if (tries > 1) setTimeout(() => dockAnchor(tries - 1), 24);
-}
-
-function dockExpand() {
-  if (!dockState.enabled || !dockState.hidden || !mainWindow) return;
-  dockState.hidden = false;
-  dockOverlayHeight(40);
-  dockSend();
-  dockAnimateTo(expandedRect());
-}
-
-function dockCollapse() {
-  if (!dockState.enabled || dockState.hidden || !mainWindow) return;
-  if (dockState.pinned) return;
-  // 原生拖拽期间绝对不动窗口
-  if (dockState.dragging) return;
-  dockState.hidden = true;
-  dockState.lastCollapseAt = Date.now();
-  dockOverlayHeight(1);
-  dockSend();
-  dockAnimateTo(collapsedRect(), () => repaintWindow());
-}
-
-// 收起时窗口只剩几十像素宽，原生那三个窗口按钮会被挤成一团（最坏情况只剩一个 ✕，
-// 点一下就把应用关了）。把标题栏叠加层高度压到 1 px 就看不见了，展开再还原。
 let themeOverlay = { color: '#0c1017', symbolColor: '#96a5b8', height: 42 };
 let windowFloatPinned = false;
 
-function dockOverlayHeight(h) {
+function setTitleBarOverlayHeight(h) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   try {
     mainWindow.setTitleBarOverlay(h < 10
@@ -4935,57 +5424,21 @@ function dockOverlayHeight(h) {
   } catch { /* 某些平台改不了就算了，不影响主功能 */ }
 }
 
-// 贴边模式来回切窗口属性时，Windows 会重建 DWM 表面，偶尔客户区整块黑掉。
-// 抖一下高度能救回来，这里再补一次「整页重绘」把黑帧清掉。
 function repaintWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   try { mainWindow.webContents.invalidate(); } catch { /* ignore */ }
 }
 
-// 把窗口摆回贴边该在的位置（宽度用设置里的值，x 贴着屏幕边）。
-// hide/show 之后 Windows 会自己 restore 一次尺寸，所以这里要能被调用两次。
-function dockRepin() {
-  if (!mainWindow || mainWindow.isDestroyed() || !dockState.enabled) return;
-  try {
-    mainWindow.setBounds(dockState.hidden ? collapsedRect() : dockRect(dockState.width));
-  } catch { /* ignore */ }
-}
-
-// 强制让窗口「重新画一遍」：贴边时把高度抖 1 px 再还原（DWM 会因此重建表面），
-// 再让渲染进程整页重绘。抖的时候用「工作区高度」当基准，而不是读当前高度再加减，
-// 否则几次叠加之后窗口会悄悄长高（实测 +4 px）。
-function dockSafeRepaint(times = [0, 120, 420]) {
+function safeRepaint(times = [0, 120]) {
   for (const t of times) {
-    setTimeout(() => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
-      try {
-        if (!dockState.enabled || dockState.hidden) { repaintWindow(); return; }
-        const wa = dockDisplayWorkArea();
-        const b = mainWindow.getBounds();
-        if (Math.abs(b.height - wa.height) > 1) {
-          mainWindow.setBounds({ x: b.x, y: b.y, width: b.width, height: wa.height });
-        }
-        mainWindow.setBounds({ x: b.x, y: b.y, width: b.width, height: wa.height - 1 });
-        repaintWindow();
-        setTimeout(() => {
-          if (!mainWindow || mainWindow.isDestroyed()) return;
-          const b2 = mainWindow.getBounds();
-          try { mainWindow.setBounds({ x: b2.x, y: b2.y, width: b2.width, height: wa.height }); } catch { /* ignore */ }
-          repaintWindow();
-        }, 40);
-      } catch { /* ignore */ }
-    }, t);
+    setTimeout(() => repaintWindow(), t);
   }
 }
 
 // 界面心跳：渲染层在 rAF 里节流到每 400 ms 发一次 ui:alive。
-// 窗口明明可见却好几秒没心跳，说明界面真卡住了（或者 DWM 表面丢了）：
-// 5 秒先强制重绘；8 秒以后 hide/show 一下把 DWM 表面整个重建（不销毁渲染进程，
-// 不会丢界面状态）。**这里刻意不自动重载**——渲染进程真崩了会有
-// render-process-gone 兜底；对一个只是很慢的界面强行 reload 只会变成重载死循环。
+// 窗口明明可见却好几秒没心跳，先强制重绘把黑帧清掉。
 let lastUiAlive = Date.now();
 let lastUiRepair = 0;
-let lastUiKick = 0;
 let uiSuppressUntil = 0;
 
 ipcMain.on('ui:alive', () => { lastUiAlive = Date.now(); });
@@ -5000,188 +5453,28 @@ function uiWatchdogStart() {
     let visible = false;
     try { visible = mainWindow.isVisible() && !mainWindow.isMinimized(); } catch { return; }
     if (!visible) return;
-    // 2.1.4 导入大库期间绝不执行 hide/show 强踢（彻底消除窗口反复消失重现的「假闪退重启」）
+    // 导入大库期间不干预重绘
     if (scanJobs.size > 0) return;
     const silent = Date.now() - lastUiAlive;
     if (silent < 10000) return;
     if (Date.now() - lastUiRepair > 4000) {
       lastUiRepair = Date.now();
       uiLog('ui silent ' + Math.round(silent / 1000) + 's, force repaint');
-      dockSafeRepaint([0, 200]);
+      safeRepaint([0, 200]);
     }
   }, 1500);
   if (uiWatchdogTimer && typeof uiWatchdogTimer.unref === 'function') uiWatchdogTimer.unref();
 }
 
-function dockPoll() {
-  if (!mainWindow || mainWindow.isDestroyed() || dockState.animating) return;
-  if (!dockState.enabled) return;
-  // 原生拖拽期间窗口不能动：拖拽是阻塞式模态，这时候再 setBounds
-  // 会让 OLE 拖拽源和目标窗口抢消息队列，轻则抖动重则崩。
-  if (dockState.dragging) {
-    dockClearCollapse();
-    return;
-  }
-
-  let pt;
-  try { pt = screen.getCursorScreenPoint(); } catch { return; }
-  const wa = dockDisplayWorkArea();
-  const b = mainWindow.getBounds();
-
-  if (dockState.hidden) {
-    const withinY = pt.y >= b.y - 2 && pt.y <= b.y + b.height + 2;
-    const atEdge = dockState.edge === 'right'
-      ? pt.x >= wa.x + wa.width - 4
-      : pt.x <= wa.x + 3;
-    // 刚收起 350 ms 内不再展开：鼠标压在边界上来回动的时候，
-    // 收起→立刻再展开会变成肉眼可见的抽动。
-    if (withinY && atEdge && Date.now() - dockState.lastExpandAt > 220 &&
-        Date.now() - dockState.lastCollapseAt > 350) {
-      dockState.lastExpandAt = Date.now();
-      dockClearCollapse();
-      dockExpand();
-    }
-    return;
-  }
-
-  const inside = pt.x >= b.x - 6 && pt.x <= b.x + b.width + 6 &&
-                 pt.y >= b.y - 6 && pt.y <= b.y + b.height + 6;
-  // 光标只是刚离开窗口几个像素时不算"离开"：贴边面板的边缘正是鼠标最容易
-  // 来回蹭的地方，这个缓冲区把"蹭一下"和"真的走开"分开。
-  const farOutside = pt.x < b.x - 18 || pt.x > b.x + b.width + 18 ||
-                     pt.y < b.y - 18 || pt.y > b.y + b.height + 18;
-  if (inside) {
-    dockClearCollapse();
-    // 拖完宽度鼠标只要回到面板里，就把「软钉」摘掉，之后照常按鼠标进出收起
-    if (dockState.pinSoft) {
-      dockState.pinSoft = false;
-      dockState.pinned = false;
-    }
-  } else if (!farOutside) {
-    dockClearCollapse();
-  } else if (!dockState.collapseTimer) {
-    dockState.collapseTimer = setTimeout(() => {
-      dockState.collapseTimer = null;
-      dockCollapse();
-    }, 620);
-  }
+function isThemeColorLight(hex) {
+  const m = String(hex || '').trim().match(/^#([0-9a-f]{6})$/i);
+  if (!m) return false;
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return (r * 0.299 + g * 0.587 + b * 0.114) > 165;
 }
-
-function dockClearCollapse() {
-  if (dockState.collapseTimer) {
-    clearTimeout(dockState.collapseTimer);
-    dockState.collapseTimer = null;
-  }
-}
-
-function dockStartPolling() {
-  dockStopPolling();
-  dockState.poll = setInterval(dockPoll, 120);
-}
-
-function dockStopPolling() {
-  if (dockState.poll) { clearInterval(dockState.poll); dockState.poll = null; }
-  dockClearCollapse();
-}
-
-function dockRegisterShortcut() {
-  try {
-    if (globalShortcut.isRegistered('Control+Alt+S')) return;
-    globalShortcut.register('Control+Alt+S', () => {
-      if (!mainWindow) return;
-      if (!dockState.enabled) {
-        // 还没开贴边隐藏：把窗口叫到前面、打开设置里那一节，别让按键毫无反应
-        try {
-          if (mainWindow.isMinimized()) mainWindow.restore();
-          mainWindow.show();
-          mainWindow.focus();
-          mainWindow.webContents.send('dock:hint');
-        } catch { /* ignore */ }
-        return;
-      }
-      // 键盘切出来的面板就让它待着，别因为鼠标不在上面又被自动收回去
-      dockState.pinSoft = false;
-      if (dockState.hidden) { dockState.pinned = true; dockExpand(); }
-      else { dockState.pinned = false; dockCollapse(); }
-    });
-  } catch { /* 组合键被别的程序占了就算了 */ }
-}
-
-function dockApply(opts) {
-  if (!mainWindow) return { ok: false, error: 'no window' };
-  const want = !!opts?.enabled;
-  const edge = opts?.edge === 'left' ? 'left' : 'right';
-  const width = Number(opts?.width) || dockState.width;
-
-  if (!want) {
-    dockStopPolling();
-    dockState.pinSoft = false;
-    if (dockState.enabled) {
-      dockState.enabled = false;
-      dockState.hidden = false;
-      dockState.pinned = false;
-      dockState.shrinkMode = true;
-      dockState.wa = null;
-      try {
-        mainWindow.setAlwaysOnTop(!!windowFloatPinned, windowFloatPinned ? 'floating' : 'normal');
-        mainWindow.setResizable(true);
-        mainWindow.setMinimumSize(880, 640);
-        if (dockState.before) {
-          mainWindow.setBounds(dockState.before);
-        } else {
-          mainWindow.center();
-        }
-      } catch { /* ignore */ }
-      dockState.before = null;
-      dockOverlayHeight(themeOverlay.height || 42);
-      dockSend();
-      dockSafeRepaint();
-    }
-    return { ok: true, enabled: false };
-  }
-
-  if (curtainState.enabled) {
-    curtainState.enabled = false;
-    curtainState.collapsed = false;
-    curtainState.before = null;
-    curtainState.expandedBounds = null;
-    curtainSend();
-  }
-  dockState.enabled = true;
-  dockState.edge = edge;
-  dockState.width = width;
-  dockState.wa = dockDisplayWorkArea();
-
-  if (!dockState.before) {
-    try {
-      if (mainWindow.isMaximized()) mainWindow.unmaximize();
-      dockState.before = mainWindow.getBounds();
-    } catch { /* ignore */ }
-  }
-
-  try {
-    // 收起时要真的能缩到 8 px，最小宽度必须放开
-    mainWindow.setMinimumSize(DOCK_HANDLE, 200);
-    mainWindow.setResizable(false);
-    mainWindow.setAlwaysOnTop(true, 'floating');
-    mainWindow.setBounds(expandedRect());
-  } catch (err) {
-    return { ok: false, error: String(err) };
-  }
-
-  dockState.hidden = false;
-  dockClearCollapse();
-  dockStartPolling();
-  dockRegisterShortcut();
-  dockSend();
-  // 尺寸定下来后尽快重绘两次，缩短“表面还没内容”的时间
-  setTimeout(repaintWindow, 16);
-  setTimeout(repaintWindow, 90);
-  dockSafeRepaint();
-  return { ok: true, enabled: true, bounds: mainWindow.getBounds() };
-}
-
-ipcMain.handle('dock:set', (_e, opts) => dockApply(opts));
 
 ipcMain.handle('window:theme', (_e, opts) => {
   if (opts && typeof opts.color === 'string') themeOverlay.color = opts.color;
@@ -5189,16 +5482,17 @@ ipcMain.handle('window:theme', (_e, opts) => {
   if (opts && Number.isFinite(opts.height) && opts.height >= 28) themeOverlay.height = Math.round(opts.height);
   if (mainWindow && !mainWindow.isDestroyed()) {
     try { mainWindow.setBackgroundColor(themeOverlay.color); } catch { /* ignore */ }
-    if (!dockState.enabled || !dockState.hidden) {
-      dockOverlayHeight(dockState.enabled ? 27 : themeOverlay.height);
-    }
+    setTitleBarOverlayHeight(themeOverlay.height);
+  }
+  if (curtainBarWin && !curtainBarWin.isDestroyed()) {
+    curtainSend();
   }
   return { ok: true, overlay: themeOverlay };
 });
 
 ipcMain.handle('window:pin', (_e, pinned) => {
   windowFloatPinned = !!pinned;
-  if (mainWindow && !mainWindow.isDestroyed() && !dockState.enabled) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
     try {
       mainWindow.setAlwaysOnTop(windowFloatPinned, windowFloatPinned ? 'floating' : 'normal');
     } catch { /* ignore */ }
@@ -5206,7 +5500,7 @@ ipcMain.handle('window:pin', (_e, pinned) => {
   return { ok: true, pinned: windowFloatPinned };
 });
 
-ipcMain.handle('window:pin-state', () => ({ ok: true, pinned: windowFloatPinned, docked: !!dockState.enabled }));
+ipcMain.handle('window:pin-state', () => ({ ok: true, pinned: windowFloatPinned }));
 
 // ---------------------------------------------------------------------------
 // 顶部窗帘拉条式置顶悬浮模式（2.1.1）
@@ -5253,7 +5547,8 @@ function curtainSend() {
     enabled: curtainState.enabled,
     collapsed: curtainState.collapsed,
     edge: curtainState.edge,
-    offsetRatio: curtainState.offsetRatio
+    offsetRatio: curtainState.offsetRatio,
+    light: isThemeColorLight(themeOverlay.color)
   };
   for (const w of [mainWindow, curtainBarWin]) {
     if (!w || w.isDestroyed()) continue;
@@ -5276,13 +5571,13 @@ function curtainBarRect(edge, ratio, wa) {
   const e = CURTAIN_EDGES.has(edge) ? edge : 'top';
   const r = Math.max(0.05, Math.min(0.95, Number.isFinite(ratio) ? ratio : 0.5));
   if (e === 'left' || e === 'right') {
-    const bw = 34, bh = 164;
+    const bw = 34, bh = 192;
     const cy = wa.y + Math.round(wa.height * r - bh / 2);
     const y = Math.max(wa.y + 8, Math.min(wa.y + wa.height - bh - 8, cy));
     const x = e === 'left' ? wa.x : (wa.x + wa.width - bw);
     return { x, y, width: bw, height: bh };
   }
-  const bw = 248, bh = 32;
+  const bw = 282, bh = 32;
   const cx = wa.x + Math.round(wa.width * r - bw / 2);
   const x = Math.max(wa.x + 8, Math.min(wa.x + wa.width - bw - 8, cx));
   const y = e === 'bottom' ? (wa.y + wa.height - bh) : wa.y;
@@ -5347,7 +5642,7 @@ function curtainAnimateTo(targetRect, onDone) {
 function ensureCurtainBar() {
   if (curtainBarWin && !curtainBarWin.isDestroyed()) return curtainBarWin;
   const wa = curtainWorkArea();
-  const w = 244, h = 32;
+  const w = 282, h = 32;
   const x = wa.x + Math.round((wa.width - w) / 2);
   curtainBarWin = new BrowserWindow({
     x, y: wa.y, width: w, height: h,
@@ -5370,7 +5665,19 @@ function ensureCurtainBar() {
   });
   curtainBarWin.loadURL('snd://app/renderer/curtain-bar.html');
   curtainBarWin.webContents.on('did-finish-load', () => curtainSend());
-  curtainBarWin.on('closed', () => { curtainBarWin = null; });
+  curtainBarWin.on('closed', () => {
+    curtainBarWin = null;
+    // 若用户直接关闭了折叠态拉条，自动恢复隐藏主窗，绝不留无界面的后台僵尸进程
+    if (!shutdownDone && curtainState.collapsed && mainWindow && !mainWindow.isDestroyed()) {
+      curtainState.collapsed = false;
+      curtainState.enabled = false;
+      try {
+        mainWindow.setAlwaysOnTop(false);
+        mainWindow.show();
+        mainWindow.focus();
+      } catch { /* ignore */ }
+    }
+  });
   return curtainBarWin;
 }
 
@@ -5394,18 +5701,17 @@ function curtainSet(enabled) {
       mainWindow.setAlwaysOnTop(false);
       mainWindow.setResizable(true);
       mainWindow.setMinimumSize(880, 640);
-      dockOverlayHeight(themeOverlay.height || 42);
+      setTitleBarOverlayHeight(themeOverlay.height || 42);
       if (curtainState.before) mainWindow.setBounds(curtainState.before);
     } catch { /* ignore */ }
     curtainState.before = null;
     curtainState.expandedBounds = null;
     curtainSend();
-    dockSafeRepaint([0, 120]);
+    safeRepaint([0, 120]);
     return { ok: true, enabled: false, collapsed: false };
   }
 
   hideCurtainBar();
-  if (dockState.enabled) dockApply({ enabled: false });
   if (!curtainState.before) {
     try {
       if (mainWindow.isMaximized()) mainWindow.unmaximize();
@@ -5424,7 +5730,7 @@ function curtainSet(enabled) {
     mainWindow.setMinimumSize(880, 520);
     mainWindow.setResizable(true);
     mainWindow.setAlwaysOnTop(true, 'floating');
-    dockOverlayHeight(themeOverlay.height || 42);
+    setTitleBarOverlayHeight(themeOverlay.height || 42);
     mainWindow.setBounds(rect);
   } catch { /* ignore */ }
   try {
@@ -5435,7 +5741,7 @@ function curtainSet(enabled) {
     }
   } catch { /* ignore */ }
   curtainSend();
-  dockSafeRepaint([0, 120]);
+  safeRepaint([0, 120]);
   return { ok: true, enabled: true, collapsed: false, edge: curtainState.edge, offsetRatio: curtainState.offsetRatio };
 }
 
@@ -5497,6 +5803,7 @@ function curtainToggle() {
       bar.showInactive();
       mainWindow.hide();
     } catch { /* ignore */ }
+    ensureGlobalDawShortcutsRegistered();
     curtainSend();
     return { ok: true, enabled: true, collapsed: true, edge: curtainState.edge, offsetRatio: curtainState.offsetRatio, barBounds: barRect };
   }
@@ -5508,14 +5815,14 @@ function curtainToggle() {
   try {
     mainWindow.setResizable(true);
     mainWindow.setMinimumSize(880, 520);
-    dockOverlayHeight(themeOverlay.height || 42);
+    setTitleBarOverlayHeight(themeOverlay.height || 42);
     mainWindow.setBounds(exp);
     mainWindow.setAlwaysOnTop(true, 'floating');
     mainWindow.show();
     mainWindow.focus();
   } catch { /* ignore */ }
   curtainSend();
-  dockSafeRepaint([0, 100]);
+  safeRepaint([0, 100]);
   return { ok: true, enabled: true, collapsed: false, edge: curtainState.edge, offsetRatio: curtainState.offsetRatio, bounds: exp };
 }
 
@@ -5596,7 +5903,9 @@ ipcMain.handle('folder:diff-scan', async (_e, opts) => {
     const { added, diskLowerSet } = await walkFolderAudioDiff(rootDir, knownLower, Number(opts?.maxFiles) || 50000);
     const missing = [];
     for (const kp of knownPaths) {
-      if (kp && !diskLowerSet.has(String(kp).toLowerCase())) missing.push(kp);
+      if (!kp) continue;
+      const realLower = String(kp).replace(/#sub:.*$/i, '').toLowerCase();
+      if (!diskLowerSet.has(realLower)) missing.push(kp);
     }
     return { ok: true, rootDir, added, missing };
   } catch (err) {
@@ -5726,172 +6035,10 @@ ipcMain.handle('window:curtain-state', () => ({
   collapsed: curtainState.collapsed,
   edge: curtainState.edge,
   offsetRatio: curtainState.offsetRatio,
+  light: isThemeColorLight(themeOverlay.color),
   barVisible: !!(curtainBarWin && !curtainBarWin.isDestroyed() && curtainBarWin.isVisible()),
   barBounds: curtainBarWin && !curtainBarWin.isDestroyed() ? curtainBarWin.getBounds() : null
 }));
-
-ipcMain.handle('dock:state', () => {
-  const b = mainWindow ? mainWindow.getBounds() : null;
-  let shortcut = false;
-  try { shortcut = globalShortcut.isRegistered('Control+Alt+S'); } catch { /* ignore */ }
-  return {
-    enabled: dockState.enabled,
-    edge: dockState.edge,
-    width: dockState.width,
-    hidden: dockState.hidden,
-    pinned: dockState.pinned,
-    shrinkMode: dockState.shrinkMode,
-    shortcut,
-    // 排查用：轮询是否在跑、是否有动画/拖拽卡住
-    polling: !!dockState.poll,
-    animating: !!dockState.animating,
-    dragging: !!dockState.dragging,
-    bounds: b
-  };
-});
-
-ipcMain.handle('dock:pin', (_e, pinned) => {
-  dockState.pinned = !!pinned;
-  dockState.pinSoft = false;
-  if (!dockState.pinned) dockClearCollapse();
-  return dockState.pinned;
-});
-
-ipcMain.handle('dock:toggle', () => {
-  if (!dockState.enabled) return { ok: false };
-  dockState.pinSoft = false;
-  if (dockState.hidden) dockExpand();
-  else { dockState.pinned = false; dockCollapse(); }
-  return { ok: true, hidden: dockState.hidden };
-});
-
-// 展开/收起时告诉渲染层，好让它换一套紧凑布局、显示边缘把手
-ipcMain.handle('dock:peek', () => {
-  if (!dockState.enabled) return { ok: false };
-  dockExpand();
-  return { ok: true, hidden: dockState.hidden };
-});
-
-// 展开状态下拖窗口内侧那条边改宽度。窗口是 setResizable(false) 的（不放开的话
-// 系统边框还能从别的方向拖，容易跟"拖动标题栏解除贴边"打架），所以这里自己算宽度：
-// 渲染层抓住鼠标，把目标宽度发过来，主进程按贴边规则重排矩形。
-function dockClampWidth(w) {
-  const wa = dockDisplayWorkArea();
-  const half = Math.floor(wa.width * 0.5);
-  return Math.max(320, Math.min(Math.round(Number(w) || dockState.width), Math.max(320, half)));
-}
-
-ipcMain.handle('dock:resize-start', () => {
-  if (!dockState.enabled) return { ok: false };
-  dockState.resizing = true;
-  // 拖到窗口外面的时候鼠标已经不在窗口里了，这里先钉住，免得被自动收起
-  dockState.pinned = true;
-  dockState.pinSoft = true;
-  dockClearCollapse();
-  return { ok: true, width: dockState.width };
-});
-
-ipcMain.handle('dock:resize', (_e, payload) => {
-  if (!mainWindow || !dockState.enabled) return { ok: false };
-  const w = dockClampWidth(payload?.width);
-  dockState.width = w;
-  const target = dockRect(w);
-  const cur = mainWindow.getBounds();
-  // 宽度没变就别动窗口：多一次 setBounds 就多一次重排，拖宽时最容易闪黑
-  if (Math.abs(cur.width - target.width) < 2 && Math.abs(cur.x - target.x) < 2) {
-    return { ok: true, width: w, skipped: true };
-  }
-  try {
-    mainWindow.setBounds(target);
-  } catch {
-    return { ok: false };
-  }
-  return { ok: true, width: w };
-});
-
-ipcMain.handle('dock:resize-end', (_e, payload) => {
-  dockState.resizing = false;
-  // 这里不直接把 pinned 放开：松手时鼠标通常还在窗口外缘，
-  // 一放开就会在 0.5 秒后自己收回去，用户刚调完的宽度就没了。
-  // 交给 dockPoll：鼠标回到面板里时自动摘掉软钉。
-  if (!mainWindow || !dockState.enabled) return { ok: false };
-  const w = dockClampWidth(payload?.width);
-  dockState.width = w;
-  try { mainWindow.setBounds(dockRect(w)); } catch { /* ignore */ }
-  dockSend();
-  // 拖完补一次整窗重绘，防止新露出的区域还停在旧内容上
-  dockSafeRepaint([60, 260]);
-  return { ok: true, width: w };
-});
-
-// 把窗口从贴边状态拖走：恢复普通窗口（可缩放、有最小尺寸、不再置顶），
-// 落在鼠标所在的那块屏幕里，尺寸回到进贴边之前的大小。
-ipcMain.handle('window:detach', (_e, pos) => {
-  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
-  if (!dockState.enabled) return { ok: true, enabled: false };
-  const before = dockState.before || { width: 1560, height: 980 };
-  dockStopPolling();
-  dockState.enabled = false;
-  dockState.hidden = false;
-  dockState.pinned = false;
-  dockState.pinSoft = false;
-  dockState.resizing = false;
-  dockState.wa = null;
-
-  let d = screen.getPrimaryDisplay();
-  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
-    try { d = screen.getDisplayNearestPoint({ x: Math.round(pos.x), y: Math.round(pos.y) }); } catch { /* ignore */ }
-  }
-  const wa = d.workArea;
-  const w = Math.max(1080, Math.min(before.width || 1560, wa.width));
-  const h = Math.max(640, Math.min(before.height || 980, wa.height));
-  const wantX = Number.isFinite(pos?.x) ? pos.x : wa.x + 80;
-  const wantY = Number.isFinite(pos?.y) ? pos.y : wa.y + 60;
-  const x = Math.max(wa.x, Math.min(Math.round(wantX), wa.x + wa.width - w));
-  const y = Math.max(wa.y, Math.min(Math.round(wantY), wa.y + wa.height - h));
-
-  // 顺序很关键：先把窗口放到目标矩形（此时还是 setResizable(false)，setBounds 不会
-  // 触发系统的 resize 循环），再放开可缩放和最小尺寸。反过来的话，setMinimumSize
-  // 会先让 Windows 把 480 宽的贴边窗口顶到 1080，和后面的 setBounds 打架，
-  // 偶发整块客户区黑掉（DWM 重建表面时丢帧）。
-  try { mainWindow.setAlwaysOnTop(false); } catch { /* ignore */ }
-  try { mainWindow.setBounds({ x, y, width: w, height: h }); } catch { /* ignore */ }
-  try {
-    mainWindow.setResizable(true);
-    mainWindow.setMinimumSize(1080, 640);
-  } catch { /* ignore */ }
-  dockOverlayHeight(40);
-
-  dockState.before = null;
-  dockSend();
-  const bounds = mainWindow.getBounds();
-
-  // 上面几次窗口属性变化会让 Windows 重建一次绘制表面，偶尔会黑一帧。
-  // 高度抖 1 像素再还原，强制它把客户区完整重画一遍，最后再让渲染器整页重绘一次。
-  setTimeout(() => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    try { mainWindow.setBounds({ ...bounds, height: Math.max(200, bounds.height - 1) }); } catch { /* ignore */ }
-    setTimeout(() => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
-      try { mainWindow.setBounds(bounds); } catch { /* ignore */ }
-      repaintWindow();
-    }, 80);
-  }, 80);
-
-  return { ok: true, enabled: false, bounds };
-});
-
-// 解除贴边之后跟着鼠标挪窗口
-ipcMain.handle('window:move-to', (_e, pos) => {
-  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
-  if (!Number.isFinite(pos?.x) || !Number.isFinite(pos?.y)) return { ok: false };
-  try {
-    mainWindow.setPosition(Math.round(pos.x), Math.round(pos.y));
-    return { ok: true };
-  } catch {
-    return { ok: false };
-  }
-});
 
 // ===========================================================================
 // Agent 接入（OpenAI 兼容的 /chat/completions）
@@ -5900,8 +6047,7 @@ ipcMain.handle('window:move-to', (_e, pos) => {
 // 能用系统钥匙串加密就加密（safeStorage），拿不到再加个明文兜底。
 // 渲染进程只拿到 hasKey，永远看不到 key 本身。
 // ===========================================================================
-// 2.1.10 跨版本加密配置自动继承（便携版升级后无需重填 DeepSeek 密钥与外观；显式 --user-data-dir 沙盒测试时完全隔离）
-const IS_ISOLATED_DATA_DIR = process.argv.some((a) => a.startsWith('--user-data-dir'));
+// 2.1.10 跨版本加密配置自动继承（IS_ISOLATED_DATA_DIR 已在文件顶层定义）
 function sharedConfigDir() {
   return path.join(app.getPath('appData'), 'SoundBin', 'shared');
 }
@@ -5933,19 +6079,29 @@ function encryptKeyInto(rec, plain) {
     rec.keyVault = v;
     delete rec.keyEnc;
     delete rec.keyPlain;
+    delete rec.keyStorageWarning;
     return;
+  }
+  const vs = typeof vault.getVaultStatus === 'function' ? vault.getVaultStatus() : null;
+  if (vs && vs.warning) {
+    uiLog(`[vault] ${vs.warning.code}: ${vs.warning.message}`);
   }
   if (safeStorage.isEncryptionAvailable()) {
     try {
       rec.keyEnc = safeStorage.encryptString(k).toString('base64');
       delete rec.keyPlain;
       delete rec.keyVault;
+      if (vs && vs.warning) rec.keyStorageWarning = vs.warning.code;
+      else delete rec.keyStorageWarning;
       return;
     } catch { /* fallback */ }
   }
-  rec.keyPlain = k;
+  // 3.7.0 严禁静默落盘明文密钥：DPAPI 与 safeStorage 均不可用时显式记录告警并拒绝写入明文
   delete rec.keyEnc;
   delete rec.keyVault;
+  delete rec.keyPlain;
+  rec.keyStorageWarning = (vs && vs.warning && vs.warning.code) || 'encryption-unavailable';
+  uiLog(`[vault] refused plaintext key fallback (${rec.keyStorageWarning})`);
 }
 function resolveKeyInfo(rec) {
   return vault.resolveSecret(rec, vaultDir(), safeStorage);
@@ -6348,33 +6504,47 @@ ipcMain.handle('local-agents:scan', async (_e, payload) => {
   }
 });
 
+ipcMain.handle('local-agents:models', async (_e, payload) => {
+  try {
+    const cliId = String(payload && payload.cliId || '').trim().toLowerCase();
+    if (!cliId) return { ok: false, models: [], error: 'missing cliId' };
+    return await localAgents.getCliModels(cliId, { force: !!(payload && payload.forceRefresh) });
+  } catch (err) {
+    return { ok: false, models: [], error: String(err) };
+  }
+});
+
 // ---------------------------------------------------------------------------
-// 3.6.0 独立本机 CLI 配置与引擎模式（api | cli），切换 CLI 时绝不修改/删除云端 API 配置
+// 3.6.0 / 3.7.0 独立本机 CLI 配置与引擎模式（api | cli），切换 CLI 时绝不修改/删除云端 API 配置
 // ---------------------------------------------------------------------------
 function agentCliPath() {
   return path.join(app.getPath('userData'), 'agent-cli.json');
 }
 
+const VALID_CLI_IDS = ['codebuddy', 'antigravity', 'claude', 'codex', 'gemini'];
+
 function normalizeAgentCli(raw) {
   const s = raw && typeof raw === 'object' ? raw : {};
   const mode = s.mode === 'cli' ? 'cli' : 'api';
-  const validCli = ['codebuddy', 'claude', 'codex', 'gemini'];
-  const cliId = validCli.includes(s.cliId) ? s.cliId : 'codebuddy';
+  const cliId = VALID_CLI_IDS.includes(s.cliId) ? s.cliId : 'codebuddy';
   const defModels = {
     codebuddy: 'hy4flash-free',
+    antigravity: 'gemini-4-hydrogen',
     claude: 'sonnet',
-    codex: 'gpt-5.3-codex',
+    codex: 'gpt-5.4',
     gemini: 'gemini-2.5-flash'
   };
+  const stripAgyEffort = (m) => String(m || '').trim().replace(/-(low|medium|high|xhigh)$/i, '');
   const modelsByCli = { ...defModels };
   if (s.modelsByCli && typeof s.modelsByCli === 'object') {
-    for (const k of validCli) {
+    for (const k of VALID_CLI_IDS) {
       if (typeof s.modelsByCli[k] === 'string' && s.modelsByCli[k].trim()) {
-        modelsByCli[k] = s.modelsByCli[k].trim();
+        modelsByCli[k] = k === 'antigravity' ? stripAgyEffort(s.modelsByCli[k]) : s.modelsByCli[k].trim();
       }
     }
   }
-  const cliModel = String(s.cliModel || modelsByCli[cliId] || defModels[cliId] || '').trim();
+  const rawModel = String(s.cliModel || modelsByCli[cliId] || defModels[cliId] || '').trim();
+  const cliModel = cliId === 'antigravity' ? stripAgyEffort(rawModel) : rawModel;
   if (cliModel) modelsByCli[cliId] = cliModel;
   return {
     mode,
@@ -6428,7 +6598,7 @@ ipcMain.handle('agent:cli-save', (_e, payload) => {
   try {
     const cur = readAgentCli();
     const patch = payload && typeof payload === 'object' ? payload : {};
-    const nextCliId = ['codebuddy', 'claude', 'codex', 'gemini'].includes(patch.cliId) ? patch.cliId : cur.cliId;
+    const nextCliId = VALID_CLI_IDS.includes(patch.cliId) ? patch.cliId : cur.cliId;
     const modelsByCli = { ...(cur.modelsByCli || {}), ...(patch.modelsByCli && typeof patch.modelsByCli === 'object' ? patch.modelsByCli : {}) };
     const nextModel = typeof patch.cliModel === 'string' && patch.cliModel.trim()
       ? patch.cliModel.trim()
@@ -7346,7 +7516,8 @@ function resolveThinkingEffort(opts) {
 }
 
 function mapOpenAiReasoningEffort(eff) {
-  if (!eff || eff === 'auto' || eff === 'off') return '';
+  if (!eff || eff === 'auto') return '';
+  if (eff === 'off') return 'none';
   if (eff === 'minimal' || eff === 'low') return 'low';
   if (eff === 'medium') return 'medium';
   if (eff === 'high' || eff === 'xhigh' || eff === 'max') return 'high';
@@ -8144,16 +8315,22 @@ function computeVstDockScreenRect() {
 
 let activeVstEditorHelper = null;
 
-function stopWin32VstWindowHelper() {
+function stopWin32VstWindowHelper(immediate = false) {
   const h = activeVstEditorHelper;
   activeVstEditorHelper = null;
   if (!h || h.killed || h.exitCode !== null) return;
+  if (immediate && process.platform === 'win32' && h.pid) {
+    killProcTreeSyncWin(h.pid);
+    try { h.kill(); } catch { /* ignore */ }
+    return;
+  }
   try {
     if (h.stdin && !h.stdin.destroyed) h.stdin.write('exit\n');
   } catch { /* ignore */ }
-  setTimeout(() => {
+  const t = setTimeout(() => {
     try { if (h.exitCode === null) h.kill(); } catch { /* ignore */ }
   }, 500);
+  if (t && typeof t.unref === 'function') t.unref();
 }
 
 /** 3.5.0 Windows 原生 .NET P/Invoke 插件窗辅助器（不依赖 Python _ctypes）：
@@ -8188,6 +8365,8 @@ public class SbVstHelperV2 {
   const int WH_KEYBOARD_LL = 13;
   const int WM_KEYDOWN = 0x0100;
   const int WM_SYSKEYDOWN = 0x0104;
+  const uint GUI_CARETBLINKING = 0x0001;
+  const int IDC_IBEAM = 32513;
   static readonly IntPtr HWND_TOP = new IntPtr(0);
   static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
   static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
@@ -8205,6 +8384,10 @@ public class SbVstHelperV2 {
   struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public UIntPtr dwExtraInfo; }
   [StructLayout(LayoutKind.Sequential)]
   struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct CURSORINFO { public uint cbSize, flags; public IntPtr hCursor; public POINT ptScreenPos; }
   [StructLayout(LayoutKind.Sequential)]
   struct GUITHREADINFO {
     public uint cbSize, flags;
@@ -8233,6 +8416,11 @@ public class SbVstHelperV2 {
   [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GUITHREADINFO info);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder sb, int max);
+  [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CURSORINFO pci);
+  [DllImport("user32.dll")] static extern IntPtr LoadCursorW(IntPtr hInst, IntPtr lpCursorName);
+  [DllImport("imm32.dll")] static extern IntPtr ImmGetContext(IntPtr hWnd);
+  [DllImport("imm32.dll")] static extern bool ImmGetOpenStatus(IntPtr hIMC);
+  [DllImport("imm32.dll")] static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr hIMC);
   [DllImport("user32.dll")] static extern IntPtr SetWindowsHookExW(int id, LowLevelKeyboardProc fn, IntPtr hMod, uint tid);
   [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hhk);
   [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr w, IntPtr l);
@@ -8246,6 +8434,8 @@ public class SbVstHelperV2 {
   static volatile bool _stop = false;
   static volatile bool _userPinned = false;
   static volatile int _dockX = 160, _dockY = 120, _dockW = 920, _dockH = 560;
+  static long _lastTypingTicks = 0;
+  static IntPtr _ibeamCursor = IntPtr.Zero;
   static LowLevelKeyboardProc _hookDelegate;
 
   static long GetLong(IntPtr h, int idx) {
@@ -8335,20 +8525,51 @@ public class SbVstHelperV2 {
     return best;
   }
 
+  static bool IsTypingVk(int vk, bool ctrl, bool alt) {
+    if (alt) return false;
+    if (ctrl) return vk == 0x56 || vk == 0x41 || vk == 0x58;
+    if ((vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5A) || (vk >= 0x60 && vk <= 0x6F)) return true;
+    return vk == 0x08 || vk == 0x2E || (vk >= 0xBA && vk <= 0xC0) || (vk >= 0xDB && vk <= 0xDE);
+  }
+
   static bool IsEditFocused(IntPtr h) {
     try {
+      long lastTicks = Interlocked.Read(ref _lastTypingTicks);
+      if (lastTicks > 0 && (DateTime.UtcNow.Ticks - lastTicks) < TimeSpan.TicksPerMillisecond * 2800) {
+        return true;
+      }
       uint dummy;
       uint tid = GetWindowThreadProcessId(h, out dummy);
-      if (tid == 0) return false;
-      var gti = new GUITHREADINFO();
-      gti.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
-      if (!GetGUIThreadInfo(tid, ref gti)) return false;
-      IntPtr fh = gti.hwndFocus != IntPtr.Zero ? gti.hwndFocus : gti.hwndCaret;
-      if (fh == IntPtr.Zero) return false;
-      var sb = new StringBuilder(128);
-      GetClassNameW(fh, sb, 128);
-      string cls = sb.ToString().ToLowerInvariant();
-      return cls.Contains("edit") || cls.Contains("richedit") || cls.Contains("textbox");
+      if (tid != 0) {
+        var gti = new GUITHREADINFO();
+        gti.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
+        if (GetGUIThreadInfo(tid, ref gti)) {
+          if (gti.hwndCaret != IntPtr.Zero || (gti.flags & GUI_CARETBLINKING) != 0) return true;
+          if ((gti.rcCaret.Right - gti.rcCaret.Left) > 0 || (gti.rcCaret.Bottom - gti.rcCaret.Top) > 0) return true;
+          IntPtr fh = gti.hwndFocus != IntPtr.Zero ? gti.hwndFocus : gti.hwndCaret;
+          if (fh != IntPtr.Zero) {
+            var sb = new StringBuilder(128);
+            GetClassNameW(fh, sb, 128);
+            string cls = sb.ToString().ToLowerInvariant();
+            if (cls.Contains("edit") || cls.Contains("richedit") || cls.Contains("textbox")) return true;
+          }
+        }
+      }
+      try {
+        IntPtr fg = GetForegroundWindow();
+        if (fg != IntPtr.Zero) {
+          IntPtr himc = ImmGetContext(fg);
+          if (himc != IntPtr.Zero) {
+            try { if (ImmGetOpenStatus(himc)) return true; } finally { ImmReleaseContext(fg, himc); }
+          }
+        }
+      } catch {}
+      if (_ibeamCursor != IntPtr.Zero) {
+        var ci = new CURSORINFO();
+        ci.cbSize = (uint)Marshal.SizeOf(typeof(CURSORINFO));
+        if (GetCursorInfo(ref ci) && (ci.flags & 1) != 0 && ci.hCursor == _ibeamCursor) return true;
+      }
+      return false;
     } catch { return false; }
   }
 
@@ -8365,7 +8586,9 @@ public class SbVstHelperV2 {
             bool ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
             bool shift = (GetAsyncKeyState(0x10) & 0x8000) != 0;
             bool alt = (GetAsyncKeyState(0x12) & 0x8000) != 0;
-            if (!IsEditFocused(cur)) {
+            if (IsTypingVk(vk, ctrl, alt)) {
+              Interlocked.Exchange(ref _lastTypingTicks, DateTime.UtcNow.Ticks);
+            } else if (!IsEditFocused(cur)) {
               string action = null;
               if (vk == 0x20 && !ctrl && !shift && !alt) action = "play-toggle";
               else if (vk == 0x26 && !ctrl && !shift && !alt) action = "prev-track";
@@ -8388,6 +8611,7 @@ public class SbVstHelperV2 {
   public static void Run(int targetPid, long ownerHwnd, bool pinned, int dx, int dy, int dw, int dh, string title) {
     _userPinned = pinned;
     _dockX = dx; _dockY = dy; _dockW = dw; _dockH = dh;
+    try { _ibeamCursor = LoadCursorW(IntPtr.Zero, new IntPtr(IDC_IBEAM)); } catch {}
     IntPtr ownerPtr = ownerHwnd != 0 ? new IntPtr(ownerHwnd) : IntPtr.Zero;
 
     var tWatch = new Thread(() => {
@@ -8632,7 +8856,9 @@ function closeActiveVstEditor(opts = {}) {
   });
 }
 
-/** 跑一次 sidecar，返回脚本最后一行 JSON（editor 模式实时转发插件热键事件与实时音频流）。 */
+const pendingVstSnapshots = new Map();
+
+/** 跑一次 sidecar，返回脚本最后一行 JSON（editor 模式实时转发插件热键事件、实时音频流与开窗活体快照）。 */
 async function vstRunJob(job, timeoutMs = 240000, { isEditor = false, pluginTitle = '' } = {}) {
   const exe = vstRuntimeExe();
   const script = vstRenderScript();
@@ -8641,8 +8867,13 @@ async function vstRunJob(job, timeoutMs = 240000, { isEditor = false, pluginTitl
 
   const tmpDir = path.join(cacheDir(), 'vst', 'jobs');
   await fsp.mkdir(tmpDir, { recursive: true });
+  const jobPayload = Object.assign({}, job);
+  if (isEditor && process.platform === 'win32') {
+    // 3.7.0 Phase 2 (P0-8): Windows 下由 SbVstHelperV2 统一接管键盘钩子，告知 Python 端不重复装钩子
+    jobPayload.externalWin32Helper = true;
+  }
   const jobPath = path.join(tmpDir, `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.json`);
-  await fsp.writeFile(jobPath, JSON.stringify(job), 'utf8');
+  await fsp.writeFile(jobPath, JSON.stringify(jobPayload), 'utf8');
 
   return await new Promise((resolve) => {
     const { spawn } = require('node:child_process');
@@ -8655,10 +8886,10 @@ async function vstRunJob(job, timeoutMs = 240000, { isEditor = false, pluginTitl
       if (process.platform === 'win32' && child.pid) {
         startWin32VstWindowHelper(
           child.pid,
-          job.ownerHwnd || 0,
-          !!job.pinned,
+          jobPayload.ownerHwnd || 0,
+          !!jobPayload.pinned,
           computeVstDockScreenRect(),
-          pluginTitle || job.pluginName || path.basename(job.plugin || '', path.extname(job.plugin || ''))
+          pluginTitle || jobPayload.pluginName || path.basename(jobPayload.plugin || '', path.extname(jobPayload.plugin || ''))
         );
       }
     }
@@ -8673,6 +8904,11 @@ async function vstRunJob(job, timeoutMs = 240000, { isEditor = false, pluginTitl
       if (isEditor && activeVstEditorChild === child) {
         activeVstEditorChild = null;
         if (activeVstCloseKillTimer) { clearTimeout(activeVstCloseKillTimer); activeVstCloseKillTimer = null; }
+        for (const [reqId, pending] of pendingVstSnapshots.entries()) {
+          clearTimeout(pending.timer);
+          pending.resolve({ ok: false, error: 'editor_closed' });
+          pendingVstSnapshots.delete(reqId);
+        }
         closeVstLiveSocket();
         stopWin32VstWindowHelper();
       }
@@ -8698,8 +8934,16 @@ async function vstRunJob(job, timeoutMs = 240000, { isEditor = false, pluginTitl
         if (!line) continue;
         try {
           const msg = JSON.parse(line);
+          if (msg && msg.event === 'live_snapshot' && msg.reqId) {
+            const pending = pendingVstSnapshots.get(msg.reqId);
+            if (pending) {
+              clearTimeout(pending.timer);
+              pendingVstSnapshots.delete(msg.reqId);
+              pending.resolve(msg);
+            }
+            continue;
+          }
           if (msg && msg.event === 'editor_closed') {
-            // 原厂窗口已正常关闭，正在进行活体离线直渲：取消 2.5s 短强杀，改为 120s 长渲染保护
             if (activeVstCloseKillTimer) {
               clearTimeout(activeVstCloseKillTimer);
               activeVstCloseKillTimer = setTimeout(() => {
@@ -8759,7 +9003,7 @@ async function vstRunJob(job, timeoutMs = 240000, { isEditor = false, pluginTitl
   });
 }
 
-/** 非 WAV 的素材先解成 WAV，再交给插件；转换结果按原文件指纹缓存。 */
+/** 3.7.0 Phase 2 (2.2): 全格式进 VST3 — MP3/FLAC/OGG/AIFF/W64 等非 WAV 统一流式转为临时 32-bit Float WAV。 */
 async function vstInputWav(item) {
   const src = item && item.path;
   if (!src || !fs.existsSync(src)) return mainErr('ERR_FILE_NOT_FOUND');
@@ -8767,26 +9011,39 @@ async function vstInputWav(item) {
 
   const st = await fsp.stat(src);
   const key = crypto.createHash('sha1')
-    .update(`${src}|${st.size}|${Math.round(st.mtimeMs)}`)
+    .update(`${src}|${st.size}|${Math.round(st.mtimeMs)}|f32`)
     .digest('hex')
-    .slice(0, 8);
-  const base = path.basename(src, path.extname(src));
+    .slice(0, 10);
+  const base = path.basename(src, path.extname(src)).replace(/[\\/:*?"<>|]/g, '_').slice(0, 64) || 'audio';
   const dest = path.join(cacheDir(), 'vst', 'input', `${base}_${key}.wav`);
   try {
     const dst = await fsp.stat(dest);
     if (dst.size > 44) return { ok: true, path: dest };
   } catch { /* 还没有缓存 */ }
 
-  const info = await audio.inspect(src);
-  if (!info.ok || !info.pcm) return mainErr('ERR_AUDIO_DECODE');
-  const pcm = info.pcm;
-  pcm.path = src;
-  const dur = info.duration || (pcm.frames ? pcm.frames / (pcm.sampleRate || 44100) : 0);
-  if (!(dur > 0)) return mainErr('ERR_AUDIO_NO_DUR');
   await fsp.mkdir(path.dirname(dest), { recursive: true });
-  const res = await audio.writeWavRegion(pcm, 0, dur, dest);
-  if (!res || res.ok === false) return mainErr('ERR_AUDIO_TO_WAV');
-  return { ok: true, path: dest };
+  // 1) 优先用内置 pedalboard AudioFile 流式解码 MP3 / FLAC / OGG / AIFF / W64 为 32-bit Float WAV（零 OOM，保多声道与 >0dBFS 余量）
+  const tc = await vstRunJob({ mode: 'transcode', in: src, out: dest }, 120000).catch(() => null);
+  if (tc && tc.ok && fs.existsSync(dest)) {
+    try {
+      const dst = await fsp.stat(dest);
+      if (dst.size > 44) return { ok: true, path: dest };
+    } catch { /* fallback below */ }
+  }
+
+  // 2) 回退原生 PCM 写 WAV（W64 / 特殊 AIFF 等）
+  const info = await audio.inspect(src).catch(() => null);
+  if (info && info.ok && info.pcm) {
+    const pcm = info.pcm;
+    pcm.path = src;
+    const dur = info.duration || (pcm.frames ? pcm.frames / (pcm.sampleRate || 44100) : 0);
+    if (dur > 0) {
+      const res = await audio.writeWavRegion(pcm, 0, dur, dest).catch(() => null);
+      if (res && res.ok !== false && fs.existsSync(dest)) return { ok: true, path: dest };
+    }
+  }
+  // 3) 仍无法由主进程直接解码（如 M4A/AAC/OPUS 等）：标记 needRendererDecode，由渲染层 Web Audio 解码成 32-bit Float WAV 临时文件
+  return Object.assign(mainErr('ERR_AUDIO_DECODE'), { needRendererDecode: true });
 }
 
 ipcMain.handle('vst:status', async () => {
@@ -8933,8 +9190,17 @@ ipcMain.handle('vst:render', async (_e, payload) => {
   const tag = (opts.label || path.basename(opts.plugin, path.extname(opts.plugin)))
     .replace(/[\\/:*?"<>|]/g, '_')
     .slice(0, 40);
-  const destDir = path.join(cacheDir(), 'vst', sig);
-  const dest = path.join(destDir, `${base} (vst ${tag}).wav`);
+  const cleanBase = opts.cleanBaseName
+    ? String(opts.cleanBaseName).replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 96)
+    : `${base}_${tag.replace(/\s+/g, '_')}`;
+  const bitDepth = Number(opts.bitDepth) === 32 ? 32 : (Number(opts.bitDepth) === 16 ? 16 : 24);
+  const targetSampleRate = Number(opts.targetSampleRate) > 0 ? Math.round(Number(opts.targetSampleRate)) : 0;
+  const sig2 = crypto.createHash('sha1')
+    .update(`${sig}|${bitDepth}|${targetSampleRate}|${cleanBase}`)
+    .digest('hex')
+    .slice(0, 12);
+  const destDir = path.join(cacheDir(), 'vst', sig2);
+  const dest = path.join(destDir, `${cleanBase || base}.wav`);
   await fsp.mkdir(destDir, { recursive: true });
 
   try {
@@ -8942,11 +9208,11 @@ ipcMain.handle('vst:render', async (_e, payload) => {
     if (dst.size > 44) {
       noteDerived({
         child: dest,
-        parent: opts.path,
+        parent: opts.parent || opts.path,
         kind: 'vst',
         params: { plugin: opts.pluginName || path.basename(opts.plugin), params: opts.params || null, wetDry },
       });
-      return { ok: true, path: dest, cached: true, bytes: dst.size - 44, sig };
+      return { ok: true, path: dest, cached: true, bytes: dst.size - 44, sig: sig2 };
     }
   } catch { /* 还没渲染过 */ }
 
@@ -8961,6 +9227,9 @@ ipcMain.handle('vst:render', async (_e, payload) => {
     applyParamValues: opts.applyParamValues !== undefined ? !!opts.applyParamValues : !opts.rawStateBase64,
     wetDry,
     tailSeconds: opts.tailSeconds || 0,
+    bitDepth,
+    targetSampleRate,
+    preserveMono: !!opts.preserveMono,
   });
   if (!res.ok) return res;
 
@@ -8969,11 +9238,136 @@ ipcMain.handle('vst:render', async (_e, payload) => {
   if (!bytes) return mainErr('ERR_VST_NO_AUDIO');
   noteDerived({
     child: dest,
-    parent: opts.path,
+    parent: opts.parent || opts.path,
     kind: 'vst',
     params: { plugin: opts.pluginName || path.basename(opts.plugin), params: opts.params || null },
   });
-  return { ok: true, path: dest, bytes, sig };
+  return { ok: true, path: dest, bytes, channels: res.channels || 0, samplerate: res.samplerate || 0, sig: sig2 };
+});
+
+// 3.7.0 Phase 2 (2.2): 活体 VST3 状态快照与开窗直渲（无需先关插件窗口即可秒拖 DAW）
+ipcMain.handle('vst:live-snapshot', async (_e, payload) => {
+  const opts = payload || {};
+  const child = activeVstEditorChild;
+  if (!child || child.killed || child.exitCode !== null || !child.stdin || child.stdin.destroyed) {
+    return { ok: false, notOpen: true };
+  }
+  let inPath = '';
+  let outPath = '';
+  if (opts.path && typeof opts.path === 'string' && fs.existsSync(opts.path)) {
+    const prep = await vstInputWav({ path: opts.path });
+    if (!prep || !prep.ok) return prep || mainErr('ERR_AUDIO_DECODE');
+    inPath = prep.path;
+    const cleanBase = String(opts.cleanBaseName || path.basename(opts.path, path.extname(opts.path)))
+      .replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 96) || 'audio';
+    const subSig = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const destDir = path.join(cacheDir(), 'vst', 'live_snap', subSig);
+    await fsp.mkdir(destDir, { recursive: true });
+    outPath = path.join(destDir, `${cleanBase}.wav`);
+  }
+  const reqId = `snap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const timeoutMs = Math.max(5000, Math.min(90000, Number(opts.timeoutMs) || 30000));
+  return await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingVstSnapshots.delete(reqId);
+      resolve({ ok: false, error: 'snapshot_timeout' });
+    }, timeoutMs);
+    pendingVstSnapshots.set(reqId, { resolve, timer });
+    const ok = sendVstLiveCmd({
+      cmd: inPath ? 'snapshot_render' : 'get_state',
+      reqId,
+      in: inPath,
+      out: outPath,
+      tailSeconds: Number.isFinite(Number(opts.tailSeconds)) ? Number(opts.tailSeconds) : 0.6,
+      wetDry: opts.wetDry !== undefined ? Number(opts.wetDry) : undefined,
+      bypass: opts.bypass !== undefined ? !!opts.bypass : undefined,
+      bitDepth: Number(opts.bitDepth) === 32 ? 32 : (Number(opts.bitDepth) === 16 ? 16 : 24),
+      targetSampleRate: Number(opts.targetSampleRate) > 0 ? Math.round(Number(opts.targetSampleRate)) : 0,
+    });
+    if (!ok) {
+      clearTimeout(timer);
+      pendingVstSnapshots.delete(reqId);
+      resolve({ ok: false, error: 'send_failed' });
+    }
+  });
+});
+
+// 3.7.0 Phase 2 (2.2): 渲染层解码好的临时 32-bit Float WAV 落盘（用于 M4A/OPUS 或内置 DSP 前级结果喂给 VST3）
+ipcMain.handle('audio:vst-temp-wav', async (_e, payload) => {
+  try {
+    const src = payload && payload.buffer;
+    if (!src) return { ok: false, error: 'no-buffer' };
+    const bytes = Buffer.isBuffer(src) ? src : Buffer.from(new Uint8Array(src));
+    if (bytes.length < 44) return { ok: false, error: 'too-short' };
+    if (bytes.length > 512 * 1024 * 1024) return { ok: false, error: 'too-big' };
+    const sig = String(payload.sig || crypto.createHash('sha1').update(bytes.subarray(0, Math.min(4096, bytes.length))).digest('hex')).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'tmp';
+    const base = String(payload.base || 'audio').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 64) || 'audio';
+    const dir = path.join(cacheDir(), 'vst', 'input');
+    await fsp.mkdir(dir, { recursive: true });
+    const dest = path.join(dir, `${base}_${sig}.wav`);
+    await fsp.writeFile(dest, bytes);
+    return { ok: true, path: dest, bytes: bytes.length };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
+});
+
+// 3.7.0 Phase 2 (2.2): 突破 480s / 120MB 天花板的原生分块流式统一烘焙管线（Trim → Fade → Reverse → Varispeed → 多声道 DSP → VST3）
+ipcMain.handle('audio:bake-stream', async (_e, payload) => {
+  try {
+    const opts = payload || {};
+    if (typeof opts.path !== 'string' || !opts.path || !fs.existsSync(opts.path)) {
+      return mainErr('ERR_FILE_NOT_FOUND');
+    }
+    const st = await fsp.stat(opts.path);
+    const bitDepth = Number(opts.bitDepth) === 32 ? 32 : (Number(opts.bitDepth) === 16 ? 16 : 24);
+    const targetSampleRate = Number(opts.targetSampleRate) > 0 ? Math.round(Number(opts.targetSampleRate)) : 0;
+    const cleanBase = String(opts.cleanBaseName || path.basename(opts.path, path.extname(opts.path)))
+      .replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 96) || 'audio';
+    const sig = crypto.createHash('sha1')
+      .update(JSON.stringify({
+        p: opts.path, s: st.size, m: Math.round(st.mtimeMs),
+        clip: opts.clip || null, fade: opts.fade || null, reverse: !!opts.reverse,
+        pitchSt: opts.pitchSt || 0, fx: opts.fx || null, vst: opts.vst ? {
+          plugin: opts.vst.plugin, name: opts.vst.pluginName, rawLen: (opts.vst.rawStateBase64 || '').length,
+          rawHash: opts.vst.rawStateBase64 ? crypto.createHash('sha1').update(String(opts.vst.rawStateBase64)).digest('hex').slice(0, 10) : '',
+          wetDry: opts.vst.wetDry, params: opts.vst.paramValues || {}
+        } : null,
+        bitDepth, targetSampleRate, cleanBase
+      }))
+      .digest('hex').slice(0, 14);
+    const destDir = fxCacheDir(sig);
+    await fsp.mkdir(destDir, { recursive: true });
+    const dest = path.join(destDir, `${cleanBase}.wav`);
+    try {
+      const dst = await fsp.stat(dest);
+      if (dst.size > 44) return { ok: true, path: dest, cached: true, bytes: dst.size - 44, sig };
+    } catch { /* render below */ }
+
+    const res = await vstRunJob({
+      mode: 'bake_stream',
+      in: opts.path,
+      out: dest,
+      clip: opts.clip || null,
+      fade: opts.fade || null,
+      reverse: !!opts.reverse,
+      pitchSt: Number(opts.pitchSt) || 0,
+      fx: opts.fx || null,
+      vst: opts.vst || null,
+      bitDepth,
+      targetSampleRate,
+    }, 300000);
+    if (!res || !res.ok) return res || mainErr('ERR_VST_NO_AUDIO');
+    noteDerived({
+      child: dest,
+      parent: opts.parent || opts.path,
+      kind: 'fx',
+      params: { stream: true, reverse: !!opts.reverse, pitchSt: Number(opts.pitchSt) || 0, bitDepth, targetSampleRate },
+    });
+    return { ok: true, path: dest, bytes: res.bytes || 0, channels: res.channels || 0, samplerate: res.samplerate || 0, sig };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  }
 });
 
 // ===========================================================================
@@ -9050,24 +9444,46 @@ async function copyFilesToOsClipboard(filePaths) {
 async function detectRunningDaws() {
   const ptslAlive = await probeLocalTcpPort(31416, 220);
   if (process.platform === 'win32') {
-    // 3.5.0 进程存在判断与 .Path 读取解耦，避免 Pro Tools 管理员权限运行时 Path 抛 AccessDenied 导致误判未运行
-    const ps = `$rp = Get-Process -Name 'reaper' -ErrorAction SilentlyContinue | Select-Object -First 1; ` +
+    // 3.5.0 / 3.7.0 进程存在判断与 .Path 读取解耦 + 单 DAW 极速零编译路径 + 多 DAW Win32 Z-order 活跃感知
+    const ps = `$rpAll = @(Get-Process -Name 'reaper' -ErrorAction SilentlyContinue); ` +
+      `$rpVis = $rpAll | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1; ` +
+      `$rp = if ($rpVis) { $rpVis } else { $rpAll | Select-Object -First 1 }; ` +
       `$pp = Get-Process -Name 'ProTools' -ErrorAction SilentlyContinue | Select-Object -First 1; ` +
+      `$wp = Get-Process -Name 'Wwise' -ErrorAction SilentlyContinue | Select-Object -First 1; ` +
       `$re = ''; if ($rp) { try { $re = [string]$rp.Path } catch {} }; ` +
       `$pe = ''; if ($pp) { try { $pe = [string]$pp.Path } catch {} }; ` +
-      `@{ reaperRun = [bool]$rp; reaper = $re; ptRun = [bool]$pp; protools = $pe } | ConvertTo-Json -Compress`;
+      `$fgDaw = ''; $topDaw = ''; ` +
+      `$dawCnt = ([int][bool]$rp) + ([int][bool]$pp) + ([int][bool]$wp); ` +
+      `if ($dawCnt -eq 1) { ` +
+      `  $topDaw = if ($pp) { 'protools' } elseif ($rp) { 'reaper' } else { 'wwise' }; ` +
+      `} elseif ($dawCnt -ge 2) { ` +
+      `  try { ` +
+      `    if (-not ('Win32.SbDawZ2' -as [type])) { ` +
+      `      Add-Type -TypeDefinition 'using System; using System.Collections.Generic; using System.Runtime.InteropServices; namespace Win32 { public static class SbDawZ2 { [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] static extern IntPtr GetTopWindow(IntPtr h); [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd); [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h); [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); public static string[] Detect(uint[] rpIds, uint ptId, uint wwId) { var map = new Dictionary<uint, string>(); if (rpIds != null) foreach (var id in rpIds) map[id] = "reaper"; if (ptId != 0) map[ptId] = "protools"; if (wwId != 0) map[wwId] = "wwise"; string fg = "", top = "", minTop = ""; uint fpid = 0; GetWindowThreadProcessId(GetForegroundWindow(), out fpid); if (map.ContainsKey(fpid)) fg = map[fpid]; for (IntPtr h = GetTopWindow(IntPtr.Zero); h != IntPtr.Zero; h = GetWindow(h, 2)) { if (!IsWindowVisible(h)) continue; uint wpid = 0; GetWindowThreadProcessId(h, out wpid); if (!map.ContainsKey(wpid)) continue; if (!IsIconic(h)) { top = map[wpid]; break; } else if (minTop.Length == 0) { minTop = map[wpid]; } } return new string[] { fg, top.Length > 0 ? top : minTop }; } } }'; ` +
+      `    } ` +
+      `    [uint32[]]$rIds = @($rpAll | ForEach-Object { [uint32]$_.Id }); ` +
+      `    [uint32]$pId = if ($pp) { [uint32]$pp.Id } else { 0 }; ` +
+      `    [uint32]$wId = if ($wp) { [uint32]$wp.Id } else { 0 }; ` +
+      `    $resZ = [Win32.SbDawZ2]::Detect($rIds, $pId, $wId); ` +
+      `    $fgDaw = $resZ[0]; $topDaw = $resZ[1] ` +
+      `  } catch {} ` +
+      `} ` +
+      `@{ reaperRun = [bool]$rp; reaperVis = [bool]$rpVis; reaper = $re; ptRun = [bool]$pp; protools = $pe; fgDaw = $fgDaw; topDaw = $topDaw } | ConvertTo-Json -Compress`;
     const r = await runPsEncoded(ps, 4000);
-    let info = { reaperRun: false, reaper: '', ptRun: false, protools: '' };
+    let info = { reaperRun: false, reaper: '', ptRun: false, protools: '', fgDaw: '', topDaw: '' };
     if (r.ok && r.stdout) {
       try { info = JSON.parse(r.stdout); } catch { /* ignore */ }
     }
     return {
       ok: true,
       reaperRunning: !!(info.reaperRun || info.reaper),
+      reaperVisible: !!info.reaperVis,
       reaperExe: info.reaper || '',
       proToolsRunning: !!(info.ptRun || info.protools || ptslAlive),
       proToolsExe: info.protools || '',
-      proToolsPtsl: ptslAlive
+      proToolsPtsl: ptslAlive,
+      foregroundDaw: info.fgDaw || '',
+      topmostDaw: info.topDaw || info.fgDaw || ''
     };
   }
   if (process.platform === 'darwin') {
@@ -9087,307 +9503,508 @@ async function detectRunningDaws() {
   return { ok: true, reaperRunning: false, reaperExe: '', proToolsRunning: ptslAlive, proToolsExe: '', proToolsPtsl: ptslAlive };
 }
 
-// ---------- 3.5.0 纯 Node HTTP/2 gRPC 客户端：Avid Pro Tools PTSL (端口 31416，零 npm 依赖) ----------
-function pbEncodeVarint(n) {
-  let v = Number(n) >>> 0;
-  const bytes = [];
-  while (v >= 0x80) {
-    bytes.push((v & 0x7f) | 0x80);
-    v >>>= 7;
+// ---------- 3.7.0 Phase 3: Wwise / REAPER / Pro Tools 三端专业异步直连 IPC ----------
+function normalizeDawDispatchItems(payload) {
+  if (Array.isArray(payload?.items) && payload.items.length) {
+    return payload.items.filter((it) => it && typeof it.filePath === 'string' && it.filePath && fs.existsSync(it.filePath));
   }
-  bytes.push(v);
-  return Buffer.from(bytes);
+  const files = Array.isArray(payload?.files) ? payload.files : [];
+  return files
+    .filter((p) => typeof p === 'string' && p && fs.existsSync(p))
+    .map((filePath) => ({
+      filePath,
+      cleanName: path.basename(filePath, path.extname(filePath))
+    }));
 }
-function pbFieldVarint(fieldNum, val) {
-  if (!val) return Buffer.alloc(0);
-  return Buffer.concat([pbEncodeVarint((fieldNum << 3) | 0), pbEncodeVarint(val)]);
-}
-function pbFieldBytes(fieldNum, buf) {
-  if (!buf || !buf.length) return Buffer.alloc(0);
-  return Buffer.concat([pbEncodeVarint((fieldNum << 3) | 2), pbEncodeVarint(buf.length), buf]);
-}
-function pbFieldString(fieldNum, str) {
-  if (!str) return Buffer.alloc(0);
-  return pbFieldBytes(fieldNum, Buffer.from(String(str), 'utf8'));
-}
-function pbDecodeFields(buf) {
-  const out = {};
-  let i = 0;
-  const readVarint = () => {
-    let res = 0; let shift = 0;
-    while (i < buf.length) {
-      const b = buf[i++];
-      res += (b & 0x7f) * Math.pow(2, shift);
-      if ((b & 0x80) === 0) break;
-      shift += 7;
-    }
-    return res;
+
+ipcMain.handle('daw:status', async (_e, cfg) => {
+  const base = await detectRunningDaws();
+  const all = await dawBridge.probeAllDawTargets(cfg || {}, () => Promise.resolve(base));
+  return {
+    ...base,
+    reaperRunning: !!(base.reaperRunning || all.reaper?.webRemoteAlive),
+    proToolsRunning: !!(base.proToolsRunning || all.protools?.ptslConnected),
+    proToolsPtsl: !!all.protools?.ptslConnected,
+    wwiseConnected: !!all.wwise?.connected,
+    wwise: all.wwise,
+    reaper: all.reaper,
+    protools: all.protools
   };
-  while (i < buf.length) {
-    const tag = readVarint();
-    const field = tag >>> 3;
-    const wire = tag & 7;
-    if (wire === 0) {
-      out[field] = readVarint();
-    } else if (wire === 2) {
-      const len = readVarint();
-      out[field] = buf.subarray(i, i + len);
-      i += len;
-    } else if (wire === 5) {
-      i += 4;
-    } else if (wire === 1) {
-      i += 8;
-    } else {
-      break;
-    }
-  }
-  return out;
-}
+});
 
-let ptslSessionId = '';
-let ptslProtoVer = { major: 2025, minor: 6 };
+ipcMain.handle('daw:probe-all', async (_e, cfg) => {
+  const all = await dawBridge.probeAllDawTargets(cfg || {}, detectRunningDaws);
+  return { ...all, globalHotkeys: globalDawShortcuts.slice(), customGlobalHotkey: customGlobalDawHotkey };
+});
 
-function ptslGrpcCall(commandId, bodyObj, { sessionId = '', version = ptslProtoVer, timeoutMs = 4500 } = {}) {
-  const http2 = require('node:http2');
-  return new Promise((resolve) => {
-    let settled = false;
-    let client = null;
-    const finish = (res) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { if (client) client.close(); } catch { /* ignore */ }
-      resolve(res);
-    };
-    const timer = setTimeout(() => finish({ ok: false, error: 'PTSL 响应超时' }), timeoutMs);
+ipcMain.handle('daw:wwise-status', async (_e, cfg) => {
+  return await dawBridge.probeWwiseStatus(cfg || {});
+});
 
-    try {
-      const headerBuf = Buffer.concat([
-        pbFieldString(1, `sb_${Date.now()}`),
-        pbFieldVarint(2, commandId),
-        pbFieldVarint(3, version.major),
-        pbFieldString(4, sessionId || ''),
-        pbFieldVarint(5, version.minor || 0)
-      ]);
-      const bodyStr = bodyObj ? JSON.stringify(bodyObj) : '';
-      const reqMsg = Buffer.concat([
-        pbFieldBytes(1, headerBuf),
-        pbFieldString(2, bodyStr)
-      ]);
-      const frame = Buffer.alloc(5 + reqMsg.length);
-      frame[0] = 0;
-      frame.writeUInt32BE(reqMsg.length, 1);
-      reqMsg.copy(frame, 5);
-
-      client = http2.connect('http://127.0.0.1:31416');
-      client.on('error', (err) => finish({ ok: false, error: String(err && err.message || err) }));
-
-      const req = client.request({
-        ':method': 'POST',
-        ':path': '/ptsl.PTSL/SendGrpcRequest',
-        'content-type': 'application/grpc',
-        'te': 'trailers'
-      });
-      const chunks = [];
-      let grpcStatus = '0';
-      let grpcMsg = '';
-      req.on('response', (hdrs) => {
-        if (hdrs && hdrs['grpc-status'] != null) grpcStatus = String(hdrs['grpc-status']);
-        if (hdrs && hdrs['grpc-message']) grpcMsg = decodeURIComponent(String(hdrs['grpc-message']));
-      });
-      req.on('trailers', (tr) => {
-        if (tr && tr['grpc-status'] != null) grpcStatus = String(tr['grpc-status']);
-        if (tr && tr['grpc-message']) grpcMsg = decodeURIComponent(String(tr['grpc-message']));
-      });
-      req.on('data', (c) => chunks.push(c));
-      req.on('error', (err) => finish({ ok: false, error: String(err && err.message || err) }));
-      req.on('end', () => {
-        const raw = Buffer.concat(chunks);
-        if (raw.length < 5) {
-          return finish({ ok: false, error: grpcMsg || `gRPC status ${grpcStatus}` });
-        }
-        const msgLen = raw.readUInt32BE(1);
-        const msgBuf = raw.subarray(5, 5 + msgLen);
-        const top = pbDecodeFields(msgBuf);
-        const respHeader = Buffer.isBuffer(top[1]) ? pbDecodeFields(top[1]) : {};
-        const bodyJsonStr = Buffer.isBuffer(top[2]) ? top[2].toString('utf8') : '';
-        const errJsonStr = Buffer.isBuffer(top[3]) ? top[3].toString('utf8') : '';
-        let body = null;
-        let errObj = null;
-        try { if (bodyJsonStr) body = JSON.parse(bodyJsonStr); } catch { /* ignore */ }
-        try { if (errJsonStr) errObj = JSON.parse(errJsonStr); } catch { /* ignore */ }
-        const statusNum = Number(respHeader[3]) || 0; // 3 = TStatus_Completed, 4 = TStatus_Failed
-        const hasErr = (grpcStatus !== '0') || statusNum === 4 || !!(errObj && Array.isArray(errObj.errors) && errObj.errors.length);
-        if (hasErr) {
-          const msg = (errObj && errObj.errors && errObj.errors[0] && errObj.errors[0].command_error_message)
-            || errJsonStr || grpcMsg || `PTSL status ${statusNum}`;
-          return finish({ ok: false, error: msg, errObj, body });
-        }
-        finish({ ok: true, body, status: statusNum });
-      });
-      req.end(frame);
-    } catch (err) {
-      finish({ ok: false, error: String(err && err.message || err) });
-    }
-  });
-}
-
-async function ptslEnsureSession() {
-  if (ptslSessionId) return { ok: true, sessionId: ptslSessionId };
-  const tryVersions = [
-    { major: 2025, minor: 6 },
-    { major: 2024, minor: 10 },
-    { major: 4, minor: 0 },
-    { major: 1, minor: 0 }
-  ];
-  let lastErr = '';
-  for (const ver of tryVersions) {
-    const r = await ptslGrpcCall(70, {
-      company_name: 'SoundBin',
-      application_name: 'SoundBin'
-    }, { version: ver, timeoutMs: 2500 });
-    if (r.ok && r.body && r.body.session_id) {
-      ptslSessionId = r.body.session_id;
-      ptslProtoVer = ver;
-      return { ok: true, sessionId: ptslSessionId };
-    }
-    lastErr = r.error || lastErr;
-    if (/refused|ECONNREFUSED|timeout/i.test(lastErr)) break;
-  }
-  return { ok: false, error: lastErr || 'PTSL RegisterConnection 失败' };
-}
-
-async function ptslImportAudio(files) {
-  const reg = await ptslEnsureSession();
-  if (!reg.ok) return reg;
-
-  // 先确认 Pro Tools 是否已打开工程（CId 43 = GetSessionPath）
-  const sp = await ptslGrpcCall(43, {}, { sessionId: ptslSessionId, version: ptslProtoVer, timeoutMs: 2500 });
-  const openSessionPath = (sp && sp.ok && sp.body && sp.body.session_path && sp.body.session_path.path) || '';
-  if (sp && !sp.ok && /no.*session|not.*open/i.test(String(sp.error || ''))) {
-    return { ok: false, error: 'Pro Tools 当前未打开工程，请先打开工程再直导' };
-  }
-
-  const tryPayloads = [
-    {
-      session_path: openSessionPath || '',
-      import_type: 'Audio',
-      audio_data: {
-        file_list: files,
-        audio_operations: 'CopyAudio',
-        destination: 'NewTrack',
-        location: 'Selection'
-      }
-    },
-    {
-      session_path: openSessionPath || '',
-      import_type: 'Audio',
-      audio_data: {
-        file_list: files,
-        audio_operations: 'CopyAudio',
-        destination: 'ClipList',
-        location: 'SessionStart'
-      }
-    }
-  ];
-
-  let lastErr = '';
-  for (let attempt = 0; attempt < 2; attempt++) {
-    for (const payload of tryPayloads) {
-      const r = await ptslGrpcCall(2, payload, { sessionId: ptslSessionId, version: ptslProtoVer, timeoutMs: 8000 });
-      if (r.ok) return { ok: true, mode: payload.audio_data.destination };
-      lastErr = r.error || lastErr;
-      if (/RegisterConnection|session_id|SessionId/i.test(lastErr)) {
-        ptslSessionId = '';
-        const re = await ptslEnsureSession();
-        if (!re.ok) return re;
-        break;
-      }
-    }
-  }
-  return { ok: false, error: lastErr || 'PTSL 导入失败' };
-}
-
-ipcMain.handle('daw:status', () => detectRunningDaws());
+ipcMain.handle('daw:wwise-import', async (_e, payload) => {
+  const items = normalizeDawDispatchItems(payload);
+  if (!items.length) return { ok: false, error: '没有可发送至 Wwise 的音频文件' };
+  const cfg = (payload && payload.config) ? payload.config : (payload || {});
+  return await dawBridge.importToWwise(items, cfg);
+});
 
 ipcMain.handle('daw:copy-files', async (_e, payload) => {
-  return await copyFilesToOsClipboard(payload && payload.files);
+  const files = Array.isArray(payload?.files)
+    ? payload.files
+    : normalizeDawDispatchItems(payload).map((x) => x.filePath);
+  return await copyFilesToOsClipboard(files);
 });
 
 ipcMain.handle('daw:reaper-spot', async (_e, payload) => {
-  const valid = (Array.isArray(payload?.files) ? payload.files : [])
-    .filter((p) => typeof p === 'string' && p && fs.existsSync(p));
-  if (!valid.length) return { ok: false, error: '没有可发送的音频文件' };
-
+  const items = normalizeDawDispatchItems(payload);
+  if (!items.length) return { ok: false, error: '没有可发送的音频文件' };
   const st = await detectRunningDaws();
-  const { spawn } = require('node:child_process');
+  const cfg = {
+    stageDir: path.join(cacheDir(), 'daw-spot'),
+    reaperExe: (payload && (payload.reaperExe || payload.config?.reaperExe)) || st.reaperExe || '',
+    reaperHttpUrl: (payload && (payload.reaperHttpUrl || payload.config?.reaperHttpUrl)) || '',
+    reaperBridgeActionId: (payload && (payload.reaperBridgeActionId || payload.config?.reaperBridgeActionId)) || '',
+    targetTrack: (payload && (payload.targetTrack || payload.config?.targetTrack)) || 'selected',
+    multiLayout: (payload && (payload.multiLayout || payload.config?.multiLayout)) || 'parallel',
+    locationMode: (payload && (payload.locationMode || payload.config?.locationMode)) || 'cursor',
+    gapSec: (payload && (payload.gapSec ?? payload.config?.gapSec)) ?? 0.12,
+    trackName: (payload && (payload.trackName || payload.config?.trackName)) || 'SoundBin SFX'
+  };
+  const r = await dawBridge.spotToReaper(items, cfg);
+  if (r && r.ok) return { ...r, running: true };
 
-  if (process.platform === 'win32') {
-    const candidates = [
-      st.reaperExe,
-      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'REAPER (x64)', 'reaper.exe'),
-      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'REAPER', 'reaper.exe')
-    ].filter(Boolean);
-    const exe = candidates.find((p) => fs.existsSync(p));
-    if (!exe) {
-      await copyFilesToOsClipboard(valid);
-      return { ok: false, fallbackClipboard: true, error: '未检测到本机 REAPER（已将烘焙文件复制到系统剪贴板，可在 DAW 中粘贴）' };
-    }
-    try {
-      const child = spawn(exe, valid, { detached: true, stdio: 'ignore', windowsHide: true });
-      child.unref();
-      return { ok: true, count: valid.length, daw: 'REAPER', running: st.reaperRunning };
-    } catch (err) {
-      await copyFilesToOsClipboard(valid);
-      return { ok: false, fallbackClipboard: true, error: String(err) };
-    }
-  }
-  if (process.platform === 'darwin') {
-    try {
-      const child = spawn('open', ['-a', 'REAPER', ...valid], { detached: true, stdio: 'ignore' });
-      child.unref();
-      return { ok: true, count: valid.length, daw: 'REAPER', running: st.reaperRunning };
-    } catch (err) {
-      await copyFilesToOsClipboard(valid);
-      return { ok: false, fallbackClipboard: true, error: String(err) };
-    }
-  }
-  await copyFilesToOsClipboard(valid);
-  return { ok: false, fallbackClipboard: true, error: '已复制到剪贴板' };
+  const files = items.map((x) => x.filePath);
+  await copyFilesToOsClipboard(files);
+  return {
+    ok: false,
+    fallbackClipboard: true,
+    error: (r && r.error) || '未检测到运行中的 REAPER（已将烘焙文件复制到系统剪贴板，可在 DAW 中粘贴）'
+  };
 });
 
 ipcMain.handle('daw:pt-spot', async (_e, payload) => {
-  const valid = (Array.isArray(payload?.files) ? payload.files : [])
-    .filter((p) => typeof p === 'string' && p && fs.existsSync(p));
-  if (!valid.length) return { ok: false, error: '没有可发送的音频文件' };
+  const items = normalizeDawDispatchItems(payload);
+  if (!items.length) return { ok: false, error: '没有可发送的音频文件' };
+  const cfg = {
+    ptslHost: (payload && (payload.ptslHost || payload.config?.ptslHost)) || '127.0.0.1',
+    ptslPort: Number((payload && (payload.ptslPort || payload.config?.ptslPort)) || 31416),
+    targetTrack: (payload && (payload.targetTrack || payload.config?.targetTrack)) || 'selected',
+    multiLayout: (payload && (payload.multiLayout || payload.config?.multiLayout)) || 'parallel',
+    locationMode: (payload && (payload.locationMode || payload.config?.locationMode)) || 'cursor',
+    gapSec: (payload && (payload.gapSec ?? payload.config?.gapSec)) ?? 0.12,
+    trackName: (payload && (payload.trackName || payload.config?.trackName)) || 'SoundBin SFX'
+  };
 
-  const st = await detectRunningDaws();
-  let ptslImported = false;
-  let ptslDest = '';
-  let ptslError = '';
-
-  if (st.proToolsPtsl) {
-    const imp = await ptslImportAudio(valid);
-    if (imp && imp.ok) {
-      ptslImported = true;
-      ptslDest = imp.mode || 'NewTrack';
-    } else {
-      ptslError = (imp && imp.error) || '';
-    }
+  const imp = await dawBridge.spotToProTools(items, cfg);
+  if (imp && imp.ok && imp.ptslImported) {
+    return {
+      ...imp,
+      running: true,
+      ptslAlive: true
+    };
+  }
+  if (imp && imp.trackMismatch) {
+    return {
+      ok: false,
+      ptslImported: false,
+      trackMismatch: true,
+      fallbackClipboard: false,
+      daw: 'Pro Tools',
+      running: true,
+      ptslAlive: true,
+      error: imp.error || '目标轨道声道数与音频不匹配'
+    };
   }
 
-  // 仅在 PTSL 未直导成功时同步写入剪贴板兜底；直导成功时不强切窗口焦点，方便在 SoundBin 连续挑素材直导
-  const clip = ptslImported ? { ok: true } : await copyFilesToOsClipboard(valid);
-
+  const st = await detectRunningDaws();
+  const files = items.map((x) => x.filePath);
+  const clip = await copyFilesToOsClipboard(files);
   return {
-    ok: ptslImported || !!clip.ok,
-    ptslImported,
-    ptslDest,
-    ptslError,
-    count: valid.length,
+    ok: !!clip.ok,
+    ptslImported: false,
+    ptslDest: '',
+    ptslError: (imp && imp.error) || '',
+    count: files.length,
     daw: 'Pro Tools',
     running: st.proToolsRunning,
-    ptslAlive: st.proToolsPtsl,
-    error: (!ptslImported && !clip.ok) ? (clip.error || ptslError || '发送 Pro Tools 失败') : ''
+    ptslAlive: !!(imp && imp.connected) || st.proToolsPtsl,
+    fallbackClipboard: !!clip.ok,
+    error: !clip.ok ? (clip.error || imp?.error || '发送 Pro Tools 失败') : ''
   };
+});
+
+const globalDawShortcuts = [];
+let globalDawHudWin = null;
+let globalDawHudTimer = null;
+
+function showGlobalDawHud(message, kind = 'ok', durationMs = 2300) {
+  if (shutdownDone) return;
+  const text = String(message || '').trim();
+  if (!text) return;
+  try {
+    const pt = screen.getCursorScreenPoint();
+    const disp = screen.getDisplayNearestPoint(pt) || screen.getPrimaryDisplay();
+    const wa = disp.workArea || { x: 0, y: 0, width: 1280, height: 720 };
+    const hudW = Math.max(260, Math.min(540, Math.round(text.length * 13 + 76)));
+    const hudH = 44;
+    const hudX = Math.round(wa.x + (wa.width - hudW) / 2);
+    const hudY = Math.round(wa.y + 42);
+    if (!globalDawHudWin || globalDawHudWin.isDestroyed()) {
+      globalDawHudWin = new BrowserWindow({
+        width: hudW,
+        height: hudH,
+        x: hudX,
+        y: hudY,
+        frame: false,
+        transparent: true,
+        resizable: false,
+        movable: false,
+        minimizable: false,
+        maximizable: false,
+        skipTaskbar: true,
+        focusable: false,
+        show: false,
+        alwaysOnTop: true,
+        hasShadow: false,
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true
+        }
+      });
+      globalDawHudWin.setAlwaysOnTop(true, 'screen-saver');
+      globalDawHudWin.setIgnoreMouseEvents(true);
+    } else {
+      globalDawHudWin.setBounds({ x: hudX, y: hudY, width: hudW, height: hudH });
+    }
+    const accent = kind === 'error' ? '#f87171' : (kind === 'info' ? '#60a5fa' : '#34d399');
+    const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>` +
+      `*{box-sizing:border-box;margin:0;padding:0}` +
+      `html,body{width:100%;height:100%;background:transparent;overflow:hidden;display:flex;align-items:center;justify-content:center;font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}` +
+      `.pill{max-width:100%;padding:8px 16px;border-radius:999px;background:rgba(15,23,42,0.92);color:#f8fafc;border:1px solid ${accent};box-shadow:0 6px 20px rgba(0,0,0,0.42);font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:8px}` +
+      `.dot{width:8px;height:8px;border-radius:50%;background:${accent};flex:0 0 auto}` +
+      `</style></head><body><div class="pill"><span class="dot"></span><span>${esc}</span></div></body></html>`;
+    globalDawHudWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).then(() => {
+      if (globalDawHudWin && !globalDawHudWin.isDestroyed() && !shutdownDone) {
+        globalDawHudWin.showInactive();
+      }
+    }).catch(() => {});
+    if (globalDawHudTimer) clearTimeout(globalDawHudTimer);
+    globalDawHudTimer = setTimeout(() => {
+      try {
+        if (globalDawHudWin && !globalDawHudWin.isDestroyed()) globalDawHudWin.hide();
+      } catch { /* ignore */ }
+    }, Math.max(1200, Number(durationMs) || 2300));
+  } catch { /* ignore */ }
+}
+
+let customGlobalDawHotkey = 'F9';
+const ALLOWED_CUSTOM_DAW_HOTKEYS = new Set(['F9', 'F10', 'F11', 'Alt+D', 'Alt+Shift+D', 'Alt+Shift+V', 'Control+Alt+D', 'off']);
+let lastDawDetectCache = { ts: 0, st: null };
+
+function dawHotkeyPrefsPath() {
+  return path.join(userDataDir(), 'daw-hotkey.json');
+}
+
+function loadCustomDawHotkey() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(dawHotkeyPrefsPath(), 'utf8'));
+    const hk = String(raw && raw.customHotkey || '').trim();
+    customGlobalDawHotkey = ALLOWED_CUSTOM_DAW_HOTKEYS.has(hk) ? hk : 'F9';
+  } catch {
+    customGlobalDawHotkey = 'F9';
+  }
+  return customGlobalDawHotkey;
+}
+
+function saveCustomDawHotkey(hk) {
+  const s = String(hk || '').trim();
+  const clean = ALLOWED_CUSTOM_DAW_HOTKEYS.has(s) ? s : 'F9';
+  customGlobalDawHotkey = clean;
+  try {
+    fs.writeFileSync(dawHotkeyPrefsPath(), JSON.stringify({ customHotkey: clean }, null, 2), 'utf8');
+  } catch { /* ignore */ }
+  return clean;
+}
+
+async function detectRunningDawsFast() {
+  const now = Date.now();
+  if (lastDawDetectCache.st && (now - lastDawDetectCache.ts) < 2500) {
+    return lastDawDetectCache.st;
+  }
+  // 极速单 Pro Tools 通道：先 120ms TCP 探测 31416，后台刷新全量进程状态，省去 500ms PowerShell 冷启动！
+  const ptslAlive = await probeLocalTcpPort(31416, 120);
+  if (ptslAlive && lastDawDetectCache.st && !lastDawDetectCache.st.reaperRunning && !lastDawDetectCache.st.wwiseConnected) {
+    void detectRunningDaws().then((s) => { lastDawDetectCache = { ts: Date.now(), st: s }; }).catch(() => {});
+    return { ...lastDawDetectCache.st, proToolsPtsl: true, proToolsRunning: true, topmostDaw: 'protools' };
+  }
+  const st = await detectRunningDaws();
+  lastDawDetectCache = { ts: Date.now(), st };
+  return st;
+}
+
+async function fireGlobalDawDeliver(sourceLabel = 'hotkey') {
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: 'no-window' };
+  try {
+    uiLog(`global-daw-hotkey fired: ${sourceLabel}`);
+    // 0ms 即时悬浮回执（不抢占 Pro Tools / REAPER 焦点），避免跨采样率重采样 2~3 秒内屏幕毫无反馈
+    showGlobalDawHud('⚡ 正在投递到 DAW…', 'info', 8000);
+    const st = await detectRunningDawsFast();
+    const want = st.foregroundDaw || st.topmostDaw || 'auto';
+    mainWindow.webContents.send('daw:global-deliver', { target: want, fromGlobal: true, hotkey: sourceLabel });
+    return { ok: true, target: want };
+  } catch {
+    try { mainWindow.webContents.send('daw:global-deliver', { target: 'auto', fromGlobal: true, hotkey: sourceLabel }); } catch { /* ignore */ }
+    return { ok: true, target: 'auto' };
+  }
+}
+
+function registerGlobalDawShortcut(reRegister = false) {
+  if (reRegister) {
+    for (const prev of globalDawShortcuts.slice()) {
+      try { globalShortcut.unregister(prev); } catch { /* ignore */ }
+    }
+  } else {
+    loadCustomDawHotkey();
+  }
+  globalDawShortcuts.length = 0;
+  if (customGlobalDawHotkey === 'off') {
+    uiLog('global-daw-hotkey disabled by user');
+    return;
+  }
+  // 默认主热键为单键 F9（零冲突、跨 DAW/拉帘收起态均稳定），并附带零冲突备用热键 Alt+Shift+V
+  const candidates = [customGlobalDawHotkey || 'F9'];
+  if (!candidates.includes('Alt+Shift+V')) candidates.push('Alt+Shift+V');
+  for (const accel of candidates) {
+    try {
+      if (globalShortcut.isRegistered(accel)) {
+        globalDawShortcuts.push(accel);
+        continue;
+      }
+      const ok = globalShortcut.register(accel, () => { void fireGlobalDawDeliver(accel); });
+      if (ok) {
+        globalDawShortcuts.push(accel);
+        uiLog(`global-daw-hotkey registered: ${accel}`);
+      } else {
+        uiLog(`global-daw-hotkey busy/unavailable: ${accel}`);
+      }
+    } catch (err) {
+      uiLog(`global-daw-hotkey error (${accel}): ${err && err.message}`);
+    }
+  }
+}
+
+function ensureGlobalDawShortcutsRegistered() {
+  if (customGlobalDawHotkey === 'off') return;
+  const missing = globalDawShortcuts.some((k) => {
+    try { return !globalShortcut.isRegistered(k); } catch { return true; }
+  });
+  if (!globalDawShortcuts.length || missing) {
+    registerGlobalDawShortcut(false);
+  }
+}
+
+ipcMain.handle('daw:quick-deliver', async () => {
+  return await fireGlobalDawDeliver('curtain-bar');
+});
+
+ipcMain.handle('daw:set-global-hotkey', async (_e, payload) => {
+  const hk = saveCustomDawHotkey(payload?.customHotkey || 'F9');
+  registerGlobalDawShortcut(true);
+  return { ok: true, customGlobalHotkey: hk, globalHotkeys: globalDawShortcuts.slice() };
+});
+
+ipcMain.handle('daw:undo-last', async (_e, cfg) => {
+  const r = await dawBridge.undoLastProToolsSpot(cfg || {});
+  if (r && r.ok) {
+    uiLog(`daw:undo-last ok=true levels=${r.levels} dest=${r.destLabel || ''}`);
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || !mainWindow.isFocused()) {
+      showGlobalDawHud(`↩ 已撤回 Pro Tools 上次投递（${r.levels} 步）`, 'info', 2400);
+    }
+  }
+  return r;
+});
+
+ipcMain.handle('daw:hud-notify', async (_e, payload) => {
+  const txt = String(payload?.text || '').trim();
+  const kind = String(payload?.kind || 'info');
+  if (txt) showGlobalDawHud(txt, kind, Number(payload?.durationMs) || (kind === 'error' ? 3200 : 2300));
+  return { ok: true };
+});
+
+ipcMain.handle('daw:deliver', async (_e, payload) => {
+  const items = normalizeDawDispatchItems(payload);
+  const fromGlobal = !!(payload && payload.fromGlobal);
+  const wantHud = fromGlobal || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || !mainWindow.isFocused();
+  if (!items.length) {
+    if (wantHud) showGlobalDawHud('SoundBin：请先在列表中选中音频素材', 'error', 2800);
+    return { ok: false, error: '没有可投递的有效音频文件' };
+  }
+  const cfg = (payload && payload.config) ? payload.config : (payload || {});
+  let target = String(payload?.target || cfg.target || 'auto').toLowerCase();
+
+  if (target === 'auto') {
+    const procSt = await detectRunningDaws();
+    const all = await dawBridge.probeAllDawTargets(cfg, () => Promise.resolve(procSt));
+    const prefDaw = procSt.foregroundDaw || procSt.topmostDaw || '';
+    // 双开或多开 DAW（如同时开 Pro Tools + REAPER）时，优先投递到当前前台 / 最近活跃顶层可见 DAW！
+    if (prefDaw === 'reaper' && (all.reaper?.webRemoteAlive || all.reaper?.running)) target = 'reaper';
+    else if (prefDaw === 'protools' && all.protools?.ptslConnected && all.protools?.sessionOpen) target = 'protools';
+    else if (prefDaw === 'wwise' && all.wwise?.connected && all.wwise?.projectOpen) target = 'wwise';
+    else if (all.wwise?.connected && all.wwise?.projectOpen) target = 'wwise';
+    else if (all.protools?.ptslConnected && all.protools?.sessionOpen) target = 'protools';
+    else if (all.reaper?.webRemoteAlive || all.reaper?.running) target = 'reaper';
+    else if (all.wwise?.connected) target = 'wwise';
+    else if (all.protools?.ptslConnected) target = 'protools';
+    else target = 'clipboard';
+  }
+
+  let res;
+  if (target === 'wwise') {
+    res = await dawBridge.importToWwise(items, cfg);
+  } else if (target === 'reaper') {
+    const st = await detectRunningDaws();
+    const r = await dawBridge.spotToReaper(items, {
+      stageDir: path.join(cacheDir(), 'daw-spot'),
+      reaperExe: cfg.reaperExe || st.reaperExe || '',
+      ...cfg
+    });
+    if (r && r.ok) {
+      res = r;
+    } else {
+      await copyFilesToOsClipboard(items.map((x) => x.filePath));
+      res = { ok: false, fallbackClipboard: true, daw: 'REAPER', error: r?.error || 'REAPER 未就绪，已复制烘焙文件到剪贴板' };
+    }
+  } else if (target === 'protools') {
+    const r = await dawBridge.spotToProTools(items, cfg);
+    if (r && r.ok) {
+      res = r;
+    } else if (r && r.trackMismatch) {
+      // 严格遵循 Pro Tools 原生轨宽规范：轨道声道不匹配时明确提示，绝不静默篡改剪贴板或误导
+      res = {
+        ok: false,
+        ptslImported: false,
+        trackMismatch: true,
+        fallbackClipboard: false,
+        daw: 'Pro Tools',
+        error: r.error || 'Pro Tools 目标轨道声道不匹配'
+      };
+    } else {
+      const clip = await copyFilesToOsClipboard(items.map((x) => x.filePath));
+      res = {
+        ok: false,
+        ptslImported: false,
+        fallbackClipboard: !!clip.ok,
+        daw: 'Pro Tools',
+        error: r?.error || 'Pro Tools 入轨未成功，已复制烘焙文件到剪贴板'
+      };
+    }
+  } else {
+    const clip = await copyFilesToOsClipboard(items.map((x) => x.filePath));
+    res = { ...clip, daw: 'Clipboard', target: 'clipboard' };
+  }
+
+  uiLog(`daw:deliver target=${target} ok=${!!res?.ok} count=${res?.count || items.length} dest=${res?.ptslDest || res?.trackName || res?.containerName || ''} err=${res?.error || ''}`);
+  if (wantHud) {
+    if (res && res.ok) {
+      if (res.daw === 'Pro Tools') {
+        showGlobalDawHud(`⚡ 已贴入 Pro Tools「${res.ptslDest || '轨道'}」（${res.count} 条）`, 'ok', 2200);
+      } else if (res.daw === 'REAPER') {
+        showGlobalDawHud(`⚡ 已贴入 REAPER「${res.trackName || '当前轨'}」（${res.count} 条）`, 'ok', 2200);
+      } else if (res.daw === 'Wwise') {
+        showGlobalDawHud(`⚡ 已投递 Wwise（${res.containerName || res.containerPath} · ${res.count} 条）`, 'ok', 2200);
+      } else {
+        showGlobalDawHud(`已复制 ${items.length} 条音频至系统剪贴板`, 'info', 2200);
+      }
+    } else {
+      showGlobalDawHud(`SoundBin 投递失败：${(res && res.error) || '未知错误'}`, 'error', 3200);
+    }
+  }
+  return res;
+});
+
+// ---------------------------------------------------------------------------
+// 3.7.0 局域网隔空传音 & 本机开放共享仓库 IPC
+// ---------------------------------------------------------------------------
+ipcMain.handle('lan:status', async () => {
+  try { return { ok: true, ...lanDrop.getStatus() }; }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:settings-save', async (_e, patch) => {
+  try { return { ok: true, ...(await lanDrop.updateSettings(patch || {})) }; }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:peers', async () => {
+  try { return { ok: true, peers: lanDrop.listPeers(), openRepos: lanDrop.listRemoteOpenRepos() }; }
+  catch (err) { return { ok: false, peers: [], openRepos: [], error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:scan', async () => {
+  try { return await lanDrop.scanPeersNow(); }
+  catch (err) { return { ok: false, peers: [], openRepos: [], error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:probe-manual', async (_e, opts) => {
+  try { return await lanDrop.probeManualPeer(opts && opts.address, opts && opts.pairCode); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:trust-remove', async (_e, deviceId) => {
+  try { lanDrop.untrustDevice(deviceId); return { ok: true, status: lanDrop.getStatus() }; }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:repo-save', async (_e, repo) => {
+  try { return lanDrop.saveOpenRepo(repo || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:repo-add-targets', async (_e, opts) => {
+  try { return lanDrop.addTargetsToOpenRepo(opts && opts.repoId, opts || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:repo-local-browse', async (_e, opts) => {
+  try { return await lanDrop.browseLocalRepo(opts || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:repo-remove-items', async (_e, opts) => {
+  try { return lanDrop.removeItemsFromOpenRepo(opts && opts.repoId, opts || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:repo-delete', async (_e, repoId) => {
+  try { return lanDrop.deleteOpenRepo(repoId); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:send', async (_e, opts) => {
+  try { return await lanDrop.sendToPeers(opts || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:offer-respond', async (_e, opts) => {
+  try { return await lanDrop.respondIncomingOffer(opts || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:cancel-job', async (_e, jobId) => {
+  try { return lanDrop.cancelJob(jobId); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:repo-auth', async (_e, opts) => {
+  try { return await lanDrop.authRemoteRepo(opts || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:repo-browse', async (_e, opts) => {
+  try { return await lanDrop.browseRemoteRepo(opts || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:repo-peaks', async (_e, opts) => {
+  try { return await lanDrop.fetchRemoteRepoPeaks(opts || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:repo-download', async (_e, opts) => {
+  try { return await lanDrop.downloadFromRemoteRepo(opts || {}); }
+  catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+});
+ipcMain.handle('lan:pick-folder', async (_e, opts) => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: (opts && opts.title) || '选择接收音频保存位置',
+    defaultPath: (opts && opts.defaultPath && fs.existsSync(opts.defaultPath)) ? opts.defaultPath : undefined,
+    properties: ['openDirectory', 'createDirectory']
+  });
+  if (res.canceled || !res.filePaths || !res.filePaths.length) return { ok: false, canceled: true };
+  return { ok: true, path: res.filePaths[0] };
 });

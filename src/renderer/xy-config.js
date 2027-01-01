@@ -354,7 +354,7 @@ export function createXyPresets(getFilterMode) {
     },
 
     ring: {
-      label: '科幻环调（载波 / 干湿）',
+      label: '环形调制 (Ring Mod)',
       shortLabel: '环调',
       tab: 'fx',
       showMode: false,
@@ -375,8 +375,8 @@ export function createXyPresets(getFilterMode) {
     },
 
     lofi: {
-      label: '碎裂 / 声场（比特 / 宽度）',
-      shortLabel: '碎裂',
+      label: '位深破碎 (Bitcrusher) / 声场',
+      shortLabel: '位深破碎',
       tab: 'fx',
       showMode: false,
       defaults: { crushOn: true, crushAmt: 0.45, crushMix: 0.65, widthOn: true, width: 1.0, enabled: true },
@@ -390,10 +390,10 @@ export function createXyPresets(getFilterMode) {
         enabled: true
       }),
       readout: (x, y) => [
-        `X 碎裂 ${Math.round(xyClamp01(x) * 100)}%`,
+        `X 破碎 ${Math.round(xyClamp01(x) * 100)}%`,
         `Y 声场 ${Math.round(xyClamp01(y) * 200)}%`
       ],
-      axes: () => ({ xMin: '净 0%', xMax: '碎 100%', yMin: '单声道', yMax: '超宽 200%' }),
+      axes: () => ({ xMin: '0%', xMax: '100%', yMin: '0% Mono', yMax: '200% Wide' }),
       corners: () => ['纯净超宽', '复古宽场', '纯净单声道', '硬核 8-bit']
     }
   };

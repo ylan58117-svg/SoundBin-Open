@@ -674,43 +674,138 @@ export function createV36Tools({
       const includeHistory = getCatalogIncludeHistory();
       for (const root of roots) {
         try {
-          const r = await sb.invoke('catalog:save', { drivePrefix: root, includeHistory });
+          const r = await sb.invoke('catalog:save', { drivePrefix: root, includeHistory, auto: true });
           if (r && r.ok) {
             // 记录本机刚写的快照戳（同时兼容 driveUid 与盘符键），避免本机重启把自己当成「外部新盘」提醒
             dismissCatalogKey(`${r.driveUid || root}|${r.createdAt}`);
             dismissCatalogKey(`${root}|${r.createdAt}`);
           }
-        } catch { /* ignore read-only drives */ }
+        } catch { /* ignore read-only drives or sandbox block */ }
       }
     });
   }
 
   async function checkPortableDrivesBanner() {
+    // 3.7.0 取消开机自动弹横幅；改为用户向 SoundBin 任意区域拖入硬盘/目录/.sbcat 时按需提示
+    const old = document.getElementById('catalogBanner');
+    if (old) old.classList.add('hidden');
+  }
+
+  /**
+   * 3.7.0 拖入检测：当用户把外接盘根目录、含 .soundbin 的目录、或 .sbcat 文件拖进 SoundBin 任意位置时，
+   * 弹窗询问「载入便携记录」还是「按普通文件夹导入」。返回 'loaded' | 'scan' | 'cancel'。
+   */
+  async function checkDroppedPathsForCatalog(paths) {
     try {
-      const [det, cur] = await Promise.all([
-        sb.invoke('catalog:detect').catch(() => null),
-        sb.invoke('catalog:drives').catch(() => null)
-      ]);
-      if (!det || !det.ok || !Array.isArray(det.found) || !det.found.length) return;
-      const curByRoot = new Map(((cur && cur.drives) || []).map((d) => [d.root.toUpperCase(), d]));
-      const dismissed = getDismissedCatalogMap();
-      const myDevice = det.deviceName || '';
+      const list = Array.isArray(paths) ? paths.filter(Boolean) : [];
+      if (!list.length) return 'scan';
 
-      const candidates = det.found.filter((c) => {
-        if (!c || !c.catalogPath) return false;
-        if (dismissed[catalogDismissKey(c)] || dismissed[`${c.root}|${c.createdAt}`]) return false;
-        const local = curByRoot.get(c.root.toUpperCase());
-        // 如果本机该盘已有相同或更多条目，且来源就是本机，无需打扰
-        if (local && local.count >= c.itemCount && c.itemCount > 0 && c.deviceName && c.deviceName === myDevice) {
-          return false;
+      // Case A: 直接拖入了 .sbcat 文件
+      const directSbcat = list.find((p) => /\.sbcat$/i.test(String(p)));
+      let matchInfo = null;
+      if (directSbcat) {
+        const root = extractDriveRoot(directSbcat) || dirName(directSbcat);
+        matchInfo = {
+          catalogPath: directSbcat,
+          root,
+          deviceName: '',
+          itemCount: 0,
+          categoryCount: 0,
+          createdAt: 0,
+          isDirectFile: true
+        };
+      } else {
+        // Case B: 拖入的是目录或盘符（单拖散落音频文件不打扰）
+        const info = await sb.invoke('drag:inspect', list).catch(() => []);
+        const dirs = (Array.isArray(info) ? info : []).filter((x) => x && x.isDir && x.path);
+        if (!dirs.length) return 'scan';
+
+        const det = await sb.invoke('catalog:detect').catch(() => null);
+        if (!det || !det.ok || !Array.isArray(det.found) || !det.found.length) return 'scan';
+
+        // 优先匹配直接拖入盘符根目录或 .soundbin 目录；也匹配拖入目录所在盘的外部设备记录
+        const myDevice = det.deviceName || '';
+        for (const d of dirs) {
+          const dp = String(d.path);
+          const dRoot = extractDriveRoot(dp).toUpperCase() || (/^(\/Volumes\/[^/]+)/i.exec(dp)?.[1]?.toUpperCase() || '');
+          const isDriveRoot = /^[A-Za-z]:\\?$/.test(dp.trim()) || /^\/Volumes\/[^/]+\/?$/i.test(dp.trim()) || /[\\/]\.soundbin[\\/]?$/i.test(dp.trim());
+          const found = det.found.find((c) => {
+            if (!c || !c.catalogPath) return false;
+            const cRoot = String(c.root || '').toUpperCase();
+            if (dRoot && cRoot && (cRoot === dRoot || cRoot.startsWith(dRoot) || dRoot.startsWith(cRoot))) {
+              // 3.7.0 拖入盘符根/.soundbin，或拖入子目录时该盘存在未在本库完整载入的旧档案（含同机重装/新建库）时均询问
+              return isDriveRoot || (c.deviceName && c.deviceName !== myDevice) || (!c.localLoaded && Number(c.itemCount) > 0);
+            }
+            return false;
+          });
+          if (found) { matchInfo = found; break; }
         }
-        // 如果是新设备或新盘符，或该盘在本地完全未导入 / 少于记录数，则提示一键载入
-        return !local || local.count < c.itemCount || (c.deviceName && c.deviceName !== myDevice);
-      });
+      }
+      if (!matchInfo) return 'scan';
 
-      if (!candidates.length) return;
-      showCatalogBanner(candidates[0]);
-    } catch { /* ignore */ }
+      return await new Promise((resolve) => {
+        const ui = ensureModal('v36DropCatalogModal', '检测到移动硬盘便携记录', 'v36-modal-sm');
+        const devNote = matchInfo.deviceName ? `${matchInfo.deviceName}` : tr('便携记录文件');
+        const countBits = [];
+        if (matchInfo.itemCount) countBits.push(`${matchInfo.itemCount.toLocaleString()} ${tr('条音频')}`);
+        if (matchInfo.categoryCount) countBits.push(`${matchInfo.categoryCount} ${tr('个分类')}`);
+        if (matchInfo.createdAt) countBits.push(fmtDateShort(matchInfo.createdAt));
+
+        ui.body.innerHTML = `
+          <div class="v36-drop-cat-card">
+            <div class="v36-drop-cat-title">💾 <strong>${esc(matchInfo.root || baseName(matchInfo.catalogPath))}</strong> · ${esc(devNote)}</div>
+            ${countBits.length ? `<div class="v36-drop-cat-meta mono">${esc(countBits.join(' · '))}</div>` : ''}
+            <label class="v36-switch-row" style="margin-top:10px">
+              <input type="checkbox" id="v36DropCatHist" ${getCatalogIncludeHistory() ? 'checked' : ''} />
+              <span>${esc(tr('同步载入检索历史'))}</span>
+            </label>
+          </div>
+        `;
+        ui.foot.innerHTML = `
+          <button type="button" class="btn small ghost" id="v36DropCatCancel">${esc(tr('取消'))}</button>
+          ${matchInfo.isDirectFile ? '' : `<button type="button" class="btn small" id="v36DropCatScan">${esc(tr('按普通文件夹导入'))}</button>`}
+          <button type="button" class="btn small accent-soft" id="v36DropCatLoad">${esc(tr('✓ 载入便携记录'))}</button>
+        `;
+
+        let settled = false;
+        const done = (val) => {
+          if (settled) return;
+          settled = true;
+          ui.close();
+          resolve(val);
+        };
+        const origClose = ui.modal._close;
+        ui.modal._close = () => { origClose(); if (!settled) { settled = true; resolve('cancel'); } };
+
+        ui.foot.querySelector('#v36DropCatCancel').addEventListener('click', () => done('cancel'));
+        const scanBtn = ui.foot.querySelector('#v36DropCatScan');
+        if (scanBtn) scanBtn.addEventListener('click', () => done('scan'));
+        const loadBtn = ui.foot.querySelector('#v36DropCatLoad');
+        loadBtn.addEventListener('click', async () => {
+          loadBtn.disabled = true;
+          loadBtn.textContent = tr('载入中…');
+          const includeHistory = !!ui.body.querySelector('#v36DropCatHist')?.checked;
+          const res = await sb.invoke('catalog:load', {
+            catalogPath: matchInfo.catalogPath,
+            mountPrefix: matchInfo.root,
+            mode: 'merge',
+            includeHistory
+          }).catch((e) => ({ ok: false, error: String(e) }));
+          if (!res || !res.ok) {
+            loadBtn.disabled = false;
+            loadBtn.textContent = tr('✓ 载入便携记录');
+            toast(isEn() ? `Load failed: ${res?.error || 'error'}` : `载入失败：${res?.error || '未知错误'}`);
+            return;
+          }
+          if (reloadAfterCatalogImport) await reloadAfterCatalogImport(res);
+          toast(formatCatalogLoadToast(res, matchInfo.root || ''), 4800);
+          done('loaded');
+        });
+        ui.open();
+      });
+    } catch {
+      return 'scan';
+    }
   }
 
   function showCatalogBanner(info) {
@@ -920,6 +1015,25 @@ export function createV36Tools({
     await render();
   }
 
+  const V36_MODAL_IDS = ['v36DedupeModal', 'v36LibDedupeModal', 'v36DropCatalogModal', 'v36CatalogModal'];
+  function hasOpenModal() {
+    return V36_MODAL_IDS.some((id) => {
+      const el = document.getElementById(id);
+      return !!(el && !el.classList.contains('hidden'));
+    });
+  }
+  function closeTopModal() {
+    for (let i = V36_MODAL_IDS.length - 1; i >= 0; i--) {
+      const el = document.getElementById(V36_MODAL_IDS[i]);
+      if (el && !el.classList.contains('hidden')) {
+        if (typeof el._close === 'function') el._close();
+        else el.classList.add('hidden');
+        return true;
+      }
+    }
+    return false;
+  }
+
   return {
     beginImportSession,
     filterImportChunk,
@@ -927,7 +1041,10 @@ export function createV36Tools({
     openLibraryDedupeModal,
     openCatalogModal,
     checkPortableDrivesBanner,
+    checkDroppedPathsForCatalog,
     scheduleAutoSaveDrives,
+    hasOpenModal,
+    closeTopModal,
     getDedupeMode,
     setDedupeMode,
     getCatalogAutoSave,

@@ -13,7 +13,7 @@
    ========================================================================== */
 
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const cliDiscovery = require('./cli-discovery');
 
 const DEFAULT_PORT = 18765;
@@ -25,6 +25,7 @@ let cachedCliPath = null;
 let cachedModels = null;
 let cachedModelsAt = 0;
 let rpcSeq = 1;
+const ensureServerInflight = new Map(); // origin -> Promise (single-flight 防并发双起)
 
 // 串行队列：单 codebuddy --serve 实例一次只跑一个活跃 ACP session turn
 let queueTail = Promise.resolve();
@@ -59,7 +60,9 @@ function parseTarget(baseUrl) {
 function detectCli(force = false) {
   if (!force && cachedCliPath !== null) return cachedCliPath;
   const isWin = process.platform === 'win32';
-  const names = isWin ? ['codebuddy.cmd', 'codebuddy.exe', 'cbc.cmd', 'cbc.exe', 'codebuddy.bat'] : ['codebuddy', 'cbc'];
+  const names = isWin
+    ? ['codebuddy.cmd', 'codebuddy.exe', 'codebuddy.ps1', 'cbc.cmd', 'cbc.exe', 'cbc.ps1', 'codebuddy.bat']
+    : ['codebuddy', 'cbc'];
   const found = cliDiscovery.findBinary(names, ['D:\\Tools\\codebuddy-cli', 'C:\\Tools\\codebuddy-cli'], force);
   cachedCliPath = found || '';
   return cachedCliPath;
@@ -82,102 +85,118 @@ async function pingHealth(origin, timeoutMs = 1500) {
 
 async function ensureServer(baseUrl) {
   const target = parseTarget(baseUrl);
-  const alive = await pingHealth(target.origin, 1200);
-  if (alive) return { ok: true, origin: target.origin, port: target.port, managed: managedPort === target.port && !!managedProc };
+  const inflight = ensureServerInflight.get(target.origin);
+  if (inflight) return inflight;
 
-  if (!target.autoSpawn) {
-    return { ok: false, error: `无法连接到 CodeBuddy HTTP 服务 (${target.origin})` };
-  }
+  const task = (async () => {
+    const alive = await pingHealth(target.origin, 1200);
+    if (alive) return { ok: true, origin: target.origin, port: target.port, managed: managedPort === target.port && !!managedProc };
 
-  const cli = detectCli(false) || detectCli(true);
-  if (!cli) {
-    return {
-      ok: false,
-      error: '未检测到本机 codebuddy CLI。请先安装并登录 @tencent-ai/codebuddy-code，或手动启动 codebuddy --serve --port 18765 --auth none。'
-    };
-  }
-
-  // 若旧托管进程在别的端口，先停掉再起
-  if (managedProc && managedPort !== target.port) {
-    stopServer();
-  }
-
-  if (!managedProc) {
-    const env = cliDiscovery.buildSpawnEnv(cli, false);
-    const args = [
-      '--serve',
-      '--port', String(target.port),
-      '--host', '127.0.0.1',
-      '--auth', 'none',
-      '--tools', '',
-      '--no-session-persistence',
-      '--permission-mode', 'dontAsk'
-    ];
-    let proc;
-    if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(cli)) {
-      proc = spawn('cmd.exe', ['/c', cli, ...args], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        env
-      });
-    } else {
-      proc = spawn(cli, args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        env
-      });
+    if (!target.autoSpawn) {
+      return { ok: false, error: `无法连接到 CodeBuddy HTTP 服务 (${target.origin})` };
     }
-    let stderrTail = '';
-    // 必须消费 stdout，防止超过 64KB 管道缓冲导致 codebuddy --serve 永久阻塞
-    proc.stdout?.on('data', () => {});
-    proc.stderr?.on('data', (d) => {
-      stderrTail = (stderrTail + d.toString()).slice(-1200);
-    });
-    proc.on('error', (err) => {
-      stderrTail = (stderrTail + '\n' + String(err?.message || err)).slice(-1200);
-      if (managedProc === proc) {
-        managedProc = null;
-        managedPort = 0;
-      }
-    });
-    proc.on('exit', () => {
-      if (managedProc === proc) {
-        managedProc = null;
-        managedPort = 0;
-      }
-    });
-    managedProc = proc;
-    managedPort = target.port;
 
-    for (let i = 0; i < 45; i++) {
-      if (!managedProc || managedProc.exitCode !== null) {
-        return { ok: false, error: 'CodeBuddy 本地服务启动失败：' + (stderrTail.trim() || '进程提前退出') };
+    const cli = detectCli(false) || detectCli(true);
+    if (!cli) {
+      return {
+        ok: false,
+        error: '未检测到本机 codebuddy CLI。请先安装并登录 @tencent-ai/codebuddy-code，或手动启动 codebuddy --serve --port 18765 --auth none。'
+      };
+    }
+
+    // 若旧托管进程在别的端口，先停掉再起
+    if (managedProc && managedPort !== target.port) {
+      stopServer();
+    }
+
+    if (!managedProc) {
+      const rt = cliDiscovery.getCliRuntimeDirs();
+      const args = [
+        '--serve',
+        '--port', String(target.port),
+        '--host', '127.0.0.1',
+        '--auth', 'none',
+        '--tools', '',
+        '--strict-mcp-config',
+        '--mcp-config', rt.emptyMcpPath,
+        '--setting-sources', 'local',
+        '--system-prompt', rt.slimSystemPrompt,
+        '--no-session-persistence',
+        '--permission-mode', 'dontAsk'
+      ];
+      const proc = cliDiscovery.spawnCli(cli, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: rt.emptyCwd
+      });
+      let stderrTail = '';
+      // 必须消费 stdout，防止超过 64KB 管道缓冲导致 codebuddy --serve 永久阻塞
+      proc.stdout?.on('data', () => {});
+      proc.stderr?.on('data', (d) => {
+        stderrTail = (stderrTail + d.toString()).slice(-1200);
+      });
+      proc.on('error', (err) => {
+        stderrTail = (stderrTail + '\n' + String(err?.message || err)).slice(-1200);
+        if (managedProc === proc) {
+          managedProc = null;
+          managedPort = 0;
+        }
+      });
+      proc.on('exit', () => {
+        if (managedProc === proc) {
+          managedProc = null;
+          managedPort = 0;
+        }
+      });
+      managedProc = proc;
+      managedPort = target.port;
+
+      for (let i = 0; i < 45; i++) {
+        if (!managedProc || managedProc.exitCode !== null) {
+          return { ok: false, error: 'CodeBuddy 本地服务启动失败：' + (stderrTail.trim() || '进程提前退出') };
+        }
+        const h = await pingHealth(target.origin, 1000);
+        if (h) return { ok: true, origin: target.origin, port: target.port, managed: true };
+        await sleep(250);
       }
+      stopServer();
+      return { ok: false, error: 'CodeBuddy 本地服务启动超时，请确认已在本机终端完成 codebuddy 登录。' };
+    }
+
+    for (let i = 0; i < 20; i++) {
       const h = await pingHealth(target.origin, 1000);
       if (h) return { ok: true, origin: target.origin, port: target.port, managed: true };
       await sleep(250);
     }
-    stopServer();
-    return { ok: false, error: 'CodeBuddy 本地服务启动超时，请确认已在本机终端完成 codebuddy 登录。' };
-  }
+    return { ok: false, error: `CodeBuddy 本地服务未就绪 (${target.origin})` };
+  })();
 
-  for (let i = 0; i < 20; i++) {
-    const h = await pingHealth(target.origin, 1000);
-    if (h) return { ok: true, origin: target.origin, port: target.port, managed: true };
-    await sleep(250);
+  ensureServerInflight.set(target.origin, task);
+  try {
+    return await task;
+  } finally {
+    if (ensureServerInflight.get(target.origin) === task) {
+      ensureServerInflight.delete(target.origin);
+    }
   }
-  return { ok: false, error: `CodeBuddy 本地服务未就绪 (${target.origin})` };
 }
 
-function stopServer() {
+function stopServer(sync = false) {
   const proc = managedProc;
   managedProc = null;
   managedPort = 0;
   if (!proc || !proc.pid) return;
   try {
     if (process.platform === 'win32') {
-      const tk = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-      tk.on('error', () => {});
+      if (sync) {
+        try {
+          execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 1500 });
+        } catch {
+          try { proc.kill(); } catch { /* ignore */ }
+        }
+      } else {
+        const tk = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        tk.on('error', () => {});
+      }
     } else {
       proc.kill('SIGTERM');
     }
@@ -270,7 +289,7 @@ async function openConnection(origin) {
   if (!connId) throw new Error('ACP connect 未返回 connectionId');
   await acpRpc(origin, connId, 'initialize', {
     protocolVersion: 1,
-    clientInfo: { name: 'SoundBin', version: '3.6.3' },
+    clientInfo: { name: 'SoundBin', version: '3.7.0' },
     clientCapabilities: {}
   }, { timeoutMs: 12000 });
   return connId;
@@ -452,7 +471,7 @@ async function getStatusAndModels(baseUrl, { forceRefresh = false } = {}) {
     let connId = '';
     try {
       connId = await openConnection(srv.origin);
-      const s = await acpRpc(srv.origin, connId, 'session/new', { cwd: process.cwd(), mcpServers: [] }, { timeoutMs: 15000 });
+      const s = await acpRpc(srv.origin, connId, 'session/new', { cwd: cliDiscovery.getEmptyCliCwd(), mcpServers: [] }, { timeoutMs: 15000 });
       const rawModels = s.result?.models?.availableModels || [];
       const models = rawModels.map(normalizeCbModel).filter(Boolean);
       const currentModelId = String(s.result?.models?.currentModelId || (models[0] ? models[0].id : ''));
@@ -498,7 +517,7 @@ async function chat(messages, { baseUrl = '', model = '', effort = '', timeoutMs
     let connId = '';
     try {
       connId = await openConnection(srv.origin);
-      const s = await acpRpc(srv.origin, connId, 'session/new', { cwd: process.cwd(), mcpServers: [] }, { timeoutMs: 15000 });
+      const s = await acpRpc(srv.origin, connId, 'session/new', { cwd: cliDiscovery.getEmptyCliCwd(), mcpServers: [] }, { timeoutMs: 15000 });
       const sessionId = s.result?.sessionId;
       if (!sessionId) throw new Error('CodeBuddy session/new 未返回 sessionId');
 

@@ -137,7 +137,8 @@ export const EN_STUDIO = {
   '3.0 苹果风 · Logic 深色': '3.0 Apple · Logic Dark',
   '深炭磨砂侧栏、1px 极细描边与 Apple Dark 蓝绿配色，柔和耐看的苹果暗黑工作台': 'Deep charcoal frosted sidebar, 1px hairline strokes, and Apple Dark blue/green palette.',
   // 2.6.0 Skip Silence / Varispeed / Multichannel / Perf / Persistent Orb Toolbox
-  '去静音': 'Skip Sil',
+  '去静音': 'Skip Silence',
+  '跳过片头': 'Skip Silence',
   '跳过开头静音：播放时自动跳过开头空白，直接从起音处试听（有裁剪选区时以选区为准）': 'Auto-skip leading silence on audition (non-destructive; trim selection takes priority)',
   '已开启跳过开头静音（自动从有效起音试听）': 'Auto-skip leading silence enabled',
   '已关闭跳过开头静音': 'Auto-skip leading silence disabled',
@@ -215,7 +216,7 @@ export const EN_STUDIO = {
   '重复': 'Dupes',
   '元数据': 'Meta',
   '失败': 'Failed',
-  '扫描': 'Scanning',
+  '扫描': 'Scan',
   // 2.7.0 Playhead F/G Fade + Curves + Bend + Batch
   '淡入淡出：点击选曲线与比例预设 / F 淡入到指针 / G 指针后淡出 / 拖拽顶角与斜线调节': 'Fade In/Out: Click for curves & ratio presets · F fade-in to playhead · G fade-out · Drag corners or curve',
   '淡入淡出曲线与预设': 'Fade Curves & Presets',

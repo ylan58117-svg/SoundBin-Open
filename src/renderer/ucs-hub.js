@@ -167,11 +167,19 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
     } catch { /* ignore */ }
   };
 
+  function escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
   function populateCatOverride(q = '') {
     const cur = elCatOver.value || '__AUTO__';
     const hits = searchUcs(q, 50);
     elCatOver.innerHTML = '<option value="__AUTO__">保持每条各自官方 CatID（推荐）</option>' +
-      hits.map((e) => `<option value="${e.id}">${formatUcsLabel(e)}</option>`).join('');
+      hits.map((e) => `<option value="${escHtml(e.id)}">${escHtml(formatUcsLabel(e))}</option>`).join('');
     if ([...elCatOver.options].some((o) => o.value === cur)) elCatOver.value = cur;
     else if (q && hits.length) elCatOver.value = hits[0].id;
   }
@@ -426,13 +434,25 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
     const fmt = elExportFmt ? elExportFmt.value : 'orig';
     const sr = elExportSr ? (Number(elExportSr.value) || 0) : 0;
     try {
+      let convFailed = 0;
       if (fmt && fmt !== 'orig' && typeof window.__sbConvertAudioBufferToTemp === 'function') {
         for (let i = 0; i < entries.length; i++) {
           elBtnExport.textContent = `正在转换格式 (${i + 1}/${entries.length})…`;
           try {
             const conv = await window.__sbConvertAudioBufferToTemp(entries[i].src, fmt, sr, entries[i].targetName);
-            if (conv && conv.path) entries[i].convertedSrc = conv.path;
-          } catch { /* fallback to original */ }
+            if (conv && conv.path) {
+              entries[i].convertedSrc = conv.path;
+            } else {
+              // 转换未成功：还原源扩展名，绝不把未转换音频伪装成 .wav/.aiff
+              const origExt = (String(entries[i].origName || entries[i].src || '').match(/\.[^.]+$/) || [''])[0];
+              if (origExt) entries[i].targetName = String(entries[i].targetName || '').replace(/\.[^.]+$/, '') + origExt;
+              convFailed++;
+            }
+          } catch {
+            const origExt = (String(entries[i].origName || entries[i].src || '').match(/\.[^.]+$/) || [''])[0];
+            if (origExt) entries[i].targetName = String(entries[i].targetName || '').replace(/\.[^.]+$/, '') + origExt;
+            convFailed++;
+          }
         }
       }
       elBtnExport.textContent = '正在安全复制导出…';
@@ -440,7 +460,11 @@ export function initUcsHub({ sb, state, getSelectedItems, getBasketItems, playIt
       if (res && res.ok) {
         lastExportDir = res.destDir || '';
         elOpenDir.classList.toggle('hidden', !lastExportDir);
-        const fmtNote = fmt && fmt !== 'orig' ? `（已统一转换为 ${fmt.toUpperCase()}${sr ? ' / ' + Math.round(sr / 1000) + 'kHz' : ''}）` : '';
+        const fmtNote = fmt && fmt !== 'orig'
+          ? (convFailed
+            ? `（已转换 ${Math.max(0, entries.length - convFailed)} 条，${convFailed} 条保留原格式）`
+            : `（已统一转换为 ${fmt.toUpperCase()}${sr ? ' / ' + Math.round(sr / 1000) + 'kHz' : ''}）`)
+          : '';
         if (toast) toast(`UCS 导出完成：成功导出 ${res.copied} 条${fmtNote}（原文件完好，已生成 CSV 交接清单）`, { ms: 6000 });
       } else if (res && !res.canceled && toast) {
         toast('导出失败：' + (res.error || '未知错误'));

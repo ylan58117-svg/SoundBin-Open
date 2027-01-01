@@ -83,7 +83,30 @@ export function formatUcsLabel(e) {
 export function searchUcs(query, limit = 24) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) return ucsEntries.slice(0, limit);
-  const toks = q.split(/[\s,，、/|_-]+/).filter(Boolean);
+  const rawToks = q.split(/[\s,，、/|_-]+/).filter(Boolean);
+  const toks = [];
+  const seenTok = new Set();
+  const pushTok = (tk) => {
+    if (!tk || seenTok.has(tk)) return;
+    if (/^\d{1,2}$/.test(tk)) return; // 跳过自然语言数量数字（如「找 5 个爆炸声」中的 5），防止误命中 B-52 / F-15
+    seenTok.add(tk);
+    toks.push(tk);
+  };
+  for (const rt of rawToks) {
+    if (/[\u4e00-\u9fff]/.test(rt)) {
+      const stripped = rt.replace(/^(?:帮我|请帮我|给我|找出|找到|寻找|搜索|筛选|只要|来|找|要|的|个|条|段|款)+/g, '').replace(/(?:声音|音效|声|的|吧|呢|啊)+$/g, '');
+      if (stripped.length >= 2) pushTok(stripped);
+      const runs = stripped.match(/[\u4e00-\u9fff]+/g) || [];
+      for (const r of runs) {
+        if (r.length >= 2 && r.length <= 4) pushTok(r);
+        else if (r.length > 4) {
+          for (let i = 0; i + 2 <= r.length && toks.length < 16; i += 2) pushTok(r.slice(i, i + 2));
+        }
+      }
+    } else if (rt.length >= 2) {
+      pushTok(rt);
+    }
+  }
   if (!toks.length) return ucsEntries.slice(0, limit);
   const scored = [];
   for (const row of searchIndex) {

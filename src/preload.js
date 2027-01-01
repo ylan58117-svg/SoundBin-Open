@@ -17,6 +17,7 @@ const INVOKE = new Set([
   'library:load-meta',
   'library:load-chunk',
   'library:query-page',
+  'library:query-paths',
   'library:sidebar-stats',
   'library:get-by-paths',
   'library:item-detail',
@@ -32,6 +33,7 @@ const INVOKE = new Set([
   'library:relink-apply',
   'library:relink-cancel',
   'library:resolve-paths',
+  'library:scope-items',
   'audio:diagnose-output',
   'audio:open-sound-settings',
   'library:unanalyzed-paths',
@@ -89,6 +91,8 @@ const INVOKE = new Set([
   'audio:peaks-put',
   'audio:window',
   'audio:tags',
+  'audio:cues',
+  'audio:spectrogram',
   'audio:trim',
   'audio:clip',
   'audio:save-wav',
@@ -98,6 +102,8 @@ const INVOKE = new Set([
   'synth:open-folder',
   // 开着效果器时拖出去的版本，离线渲染好之后落到 cache\fx\ 里
   'audio:fx-wav',
+  'audio:vst-temp-wav',
+  'audio:bake-stream',
   'audio:save-converted',
   // 采样器渲染的版本，落到 cache\sampler\ 里
   'audio:sampler-wav',
@@ -106,6 +112,15 @@ const INVOKE = new Set([
   // 找回丢失素材：批量探路径 + 把 UCS 字段写回 WAV
   'fs:exists',
   'audio:write-info',
+  'audio:write-bwf-ixml',
+  'subclips:counts',
+  'subclips:list',
+  'subclips:detect',
+  'subclips:from-cues',
+  'subclips:save',
+  'subclips:update',
+  'subclips:delete',
+  'subclips:export-batch',
   // 批量工作流：复制到工程目录 / 按 UCS 改名 / 导出选片单
   'files:copy',
   'files:rename',
@@ -126,18 +141,6 @@ const INVOKE = new Set([
   'cache:size',
   'cache:clear',
   'cache:prune',
-  // 贴边隐藏：主进程管窗口位置，渲染层只管开关和布局
-  'dock:set',
-  'dock:state',
-  'dock:pin',
-  'dock:toggle',
-  'dock:peek',
-  // 拖边境调宽度 / 把窗口从贴边状态拖走
-  'dock:resize-start',
-  'dock:resize',
-  'dock:resize-end',
-  'window:detach',
-  'window:move-to',
   'window:theme',
   'window:set-icon',
   'window:get-icon',
@@ -178,6 +181,7 @@ const INVOKE = new Set([
   'codebuddy:status',
   'codebuddy:stop',
   'local-agents:scan',
+  'local-agents:models',
   // 云端音频生成：同样只拿 hasKey / keyTail，密钥不出主进程
   'gen:profiles',
   'gen:profile-save',
@@ -216,11 +220,40 @@ const INVOKE = new Set([
   'vst:pin-editor',
   'vst:center-editor',
   'vst:live-cmd',
-  // 3.5.0 DAW 深度联动（全局剪贴板文件流 / REAPER Spot / Pro Tools PTSL Spot）
+  'vst:live-snapshot',
+  // 3.5.0 / 3.7.0 DAW & Wwise 深度联动（Wwise WAAPI / REAPER 真贴轨 / Pro Tools PTSL 25.6+ / 剪贴板）
   'daw:status',
+  'daw:probe-all',
+  'daw:wwise-status',
+  'daw:wwise-import',
   'daw:copy-files',
   'daw:reaper-spot',
   'daw:pt-spot',
+  'daw:deliver',
+  'daw:hud-notify',
+  'daw:quick-deliver',
+  'daw:set-global-hotkey',
+  'daw:undo-last',
+  // 3.7.0 局域网隔空传音 & 本机开放共享仓库
+  'lan:status',
+  'lan:settings-save',
+  'lan:peers',
+  'lan:scan',
+  'lan:probe-manual',
+  'lan:trust-remove',
+  'lan:repo-save',
+  'lan:repo-add-targets',
+  'lan:repo-local-browse',
+  'lan:repo-remove-items',
+  'lan:repo-delete',
+  'lan:send',
+  'lan:offer-respond',
+  'lan:cancel-job',
+  'lan:repo-auth',
+  'lan:repo-browse',
+  'lan:repo-peaks',
+  'lan:repo-download',
+  'lan:pick-folder',
   // Resolves only once the OS drag has ended, which is what tells the renderer
   // its own drag is over.
   'drag:start'
@@ -233,12 +266,11 @@ const SEND = new Set([
   'import:batch-ack'
 ]);
 
-// 主进程推给渲染层的事件（贴边状态变化 / 快捷键没开关时的提示）
+// 主进程推给渲染层的事件
 const EVENTS = new Set([
   'app:lang-changed',
-  'dock:mode',
-  'dock:hint',
   'curtain:mode',
+  'daw:global-deliver',
   'import:scan-progress',
   'import:scan-batch',
   'import:scan-done',
@@ -251,7 +283,13 @@ const EVENTS = new Set([
   'vst:hotkey',
   'vst:live-ready',
   'vst:live-pcm',
-  'vst:live-ended'
+  'vst:live-ended',
+  'lan:status-changed',
+  'lan:peers-changed',
+  'lan:incoming-offer',
+  'lan:transfer-progress',
+  'lan:receive-complete',
+  'lan:history-changed'
 ]);
 
 contextBridge.exposeInMainWorld('sb', {

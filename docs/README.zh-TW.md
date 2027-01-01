@@ -12,7 +12,7 @@
 > 將散落於多顆硬碟中的 TB 級海量音效匯入同一座高速工作台——支援**本機 Agent CLI 免金鑰直連**、雲端 API、多模型分工協作、純本機離線語意與 36 維 FFT 聽感比對；支援 **12 節點 Pro-Q 3 動態 EQ** 與**原廠 VST3/AU 邊聽邊調**；支援**外接硬碟可攜式檔案跨機免重掃**；選取後直接拖進 DAW 時間軸。
 > **匯入絕不複製檔案，編輯絕不改寫原檔**——SoundBin 始終守護你的原始素材庫。
 
-[![Version](https://img.shields.io/badge/version-3.6.3-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.7.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#安裝與快速上手)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-五語系智慧整理與安全匯出)
@@ -32,7 +32,7 @@
 | **三引擎 AI 檢索** | **本機 Agent CLI 免金鑰直連**（CodeBuddy / WorkBuddy、Claude Code、Codex、Gemini CLI、Ollama）+ **雲端 OpenAI 相容 API** + **100% 純本機離線多語語意** + **多模型分工協作**（識圖 / 擴詞路由 / 精排獨立指派模型） |
 | **即時音訊塑形與外掛宿主** | **Pro-Q 3 風格 12 節點 7 形態動態 EQ**、**11 模組內建效果鏈**、**原廠 VST3/AU 真·即時邊聽邊調宿主**（Windows 可攜版內建嵌入式 Python 3.12 + `pedalboard 0.9.26`，零設定）、**1–4 面板同步 XY Control 聯控**、**波形削波標註 + 護耳防爆監聽** |
 | **多 TB 機械硬碟極速體驗** | **6–8 TB / 百萬筆 SQLite WAL + FTS5** 虛擬分頁、主程序記憶體峰值 LRU + AI 結果背景預熱、`<5 ms` SQLite 封面縮圖秒開、**純音訊內容指紋跨名查重**、**外接硬碟可攜式檔案（`.soundbin\catalog.sbcat`）插碟即用** |
-| **DAW 實戰工作流** | **6 軌 A–F 即時疊聽對比**、**四邊磁吸拉簾小窗**、**側邊自動隱藏貼邊欄**、**音訊輸出裝置熱切換**、游標 `F`/`G` 彎折淡入淡出、Quad/5.1/7.1 無損獨聽拆軌、50 步全域復原，以及 **~2.7 MB 應用內一鍵熱更新** |
+| **DAW 與遊戲音訊直連** | **⚡ Wwise WAAPI / REAPER 真貼軌 / Pro Tools 25.6 PTSL 三端非同步一鍵投遞**、**長錄音虛擬拆條 Subclips & WAV Cue**、**20Hz–奈奎斯特彩色頻譜熱力圖（含 96k/192k 超聲）**、**分級安全 BWF `bext` + `iXML <UCS>` 寫回（強制留存 `.bak`）**、6 軌 A–F 對比、5.1/7.1 無損直通與 **Ed25519 驗簽 ~2.7 MB 熱更新** |
 | **架構與隱私** | **零第三方 npm 執行期相依**（Electron 44 + Node 24 原生 `node:sqlite`），100% 非破壞性編輯，系統 DPAPI / Keychain 加密金鑰保險庫，GNU GPL-3.0 開源 |
 
 ---
@@ -88,9 +88,17 @@
 <p align="center">
   <img src="screenshots/06-multitrack-compare.png" alt="6 軌即時疊聽對比" width="100%" />
 </p>
+<p align="center">
+  <img src="screenshots/07-subclips-spectrogram.png" alt="長錄音虛擬拆條 Subclips 與 96kHz 彩色頻譜熱力圖" width="100%" />
+</p>
+<p align="center">
+  <img src="screenshots/08-daw-wwise-deliver.png" alt="Wwise / REAPER / Pro Tools 三端非同步一鍵投遞" width="100%" />
+</p>
 
 - **6 軌即時疊聽對比（A–F）**：分軌/六色疊畫波形、`Tab` 輪切獨聽、`-2s..+2s` 偏移、一鍵峰值響度拉平與六色即時 FFT。
-- **三態視窗**：標準三欄工作台 / **四邊磁吸拉簾小窗（`Ctrl+Alt+C`）** / **自動隱藏貼邊欄（`Ctrl+Alt+S`）**。
+- **雙態視窗**：標準三欄工作台 / **四邊磁吸拉簾小窗（`Ctrl+Alt+C`）**（收起浮條內建 `⚡` 一鍵直貼 DAW 按鈕）。
+- **⚡ Wwise / REAPER / Pro Tools 三端非同步一鍵投遞（全域 `F9` / `Ctrl+Alt+Enter` / `Ctrl+Shift+D`）**：零相依 WebSocket 直連 **Wwise WAAPI** 匯入 Sound SFX、Web Remote / 單實例 Lua 橋接 **REAPER 真貼軌**、原生 HTTP/2 Protobuf 直連 **Pro Tools 25.6+ PTSL**（遵循 Pro Tools 原生軌道聲道規範、立體聲/多聲道自動拆入相鄰單聲道軌且單步原子撤回、預設多選同起點縱向並行鋪軌，並支援游標/BWF Timecode/自訂 Sync Point `P` 對齊）。
+- **長錄音虛擬拆條（Subclips）、彩色頻譜熱力圖與 BWF/iXML 安全寫回**：解析內嵌 WAV `cue ` / `LIST adtl` 並支援毫秒級自動拆條（0 位元組改動原檔，獨立打星與批次編號匯出）；波形台一鍵切換 `20 Hz – 96k/192k` 彩色頻譜熱力圖；分級保護 BWF `bext` + `iXML <UCS>` 寫回預設僅寫 `.soundbin.meta.json`，二次確認寫回原 WAV 時強制保留 `.wav.bak` 備份。
 - **多選直拖進 DAW & 聲音收集籃（`B`）**：支援 Pro Tools / Reaper / Cubase / Nuendo / Ableton Live 等，逐筆雜湊隔離烘焙 24-bit WAV。**懸停試聽自 v3.6.1 起預設關閉**，可在 `設定 → 常規` 隨時開啟。
 
 ---
@@ -111,10 +119,10 @@
 
 ## 安裝與快速上手
 
-- **Windows x64 可攜版**：自 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下載 `SoundBin-3.6.3-Windows-x64.zip`，解壓至純英文路徑（如 `D:\SoundBin`）後執行 `SoundBin.exe`（已內建 Electron 44.9.1 與嵌入式 Python 3.12 + `pedalboard 0.9.26`）。
+- **Windows x64 可攜版**：自 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下載 `SoundBin-3.7.0-Windows-x64.zip`，解壓至純英文路徑（如 `D:\SoundBin`）後執行 `SoundBin.exe`（已內建 Electron 44.9.1 與嵌入式 Python 3.12 + `pedalboard 0.9.26`）。
 - **macOS（`arm64` / `x64`）**：
   - Homebrew：`brew install --cask ./packaging/homebrew/soundbin.rb`
-  - 或下載 `SoundBin-3.6.3-macOS-arm64.dmg` / `SoundBin-3.6.3-macOS-x64.dmg`，拖入 `/Applications` 後執行 `xattr -cr /Applications/SoundBin.app` 即可啟動。
+  - 或下載 `SoundBin-3.7.0-macOS-arm64.dmg` / `SoundBin-3.7.0-macOS-x64.dmg`，拖入 `/Applications` 後執行 `xattr -cr /Applications/SoundBin.app` 即可啟動。
 
 ---
 

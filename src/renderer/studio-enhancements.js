@@ -174,13 +174,13 @@ export const LIST_COL_DEFS = [
   { key: 'art', label: '封面', min: 24, def: '28px', lock: true },
   { key: 'name', label: '名称', min: 80, def: 'minmax(112px, 2.3fr)', lock: true },
   { key: 'desc', label: '描述', min: 40, def: 'minmax(44px, 0.9fr)' },
-  { key: 'rating', label: '评分', min: 68, def: '78px' },
-  { key: 'dur', label: '时长', min: 58, def: '70px' },
+  { key: 'rating', label: '评分', min: 62, def: '68px' },
+  { key: 'dur', label: '时长', min: 58, def: '68px' },
   { key: 'fmt', label: '格式', min: 34, def: '38px' },
-  { key: 'sr', label: '采样率', min: 40, def: '44px' },
-  { key: 'bd', label: '位深', min: 28, def: '32px' },
-  { key: 'ch', label: '声道', min: 26, def: '30px' },
-  { key: 'size', label: '大小', min: 44, def: '50px' },
+  { key: 'sr', label: '采样率', min: 42, def: '48px' },
+  { key: 'bd', label: '位深', min: 30, def: '34px' },
+  { key: 'ch', label: '声道', min: 32, def: '38px' },
+  { key: 'size', label: '大小', min: 62, def: '70px' },
   { key: 'path', label: '路径', min: 44, def: 'minmax(44px, 0.9fr)' }
 ];
 

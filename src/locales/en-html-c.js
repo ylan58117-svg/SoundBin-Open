@@ -35,7 +35,6 @@ export const EN_HTML_C = {
   '悬停即试听': 'Hover Audition',
   '停留': 'Delay',
   '鼠标在列表某一行停 0.3 秒开始播（播 8 秒自动停）；移到同一目录下别的行会直接换过去，不用点。正在手动播放的那条不会被抢。': 'Pausing the cursor on a row for 0.3s starts preview (auto-stops after 8s). Moving across rows switches preview without clicking; active manual playback is never interrupted.',
-  '贴边隐藏': 'Edge Auto-Hide Dock',
   '关闭': 'Off',
   '贴哪边': 'Side',
   '左': 'Left',

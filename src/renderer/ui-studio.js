@@ -5,7 +5,7 @@
    
    职责分离：独立于 app.js，负责：
    1. 4 套专业主题（Studio Pro / Modern Minimal / Cyber Audio / Light Studio）切换与持久化
-   2. 顶栏「普通 / 置顶悬浮 / 贴边隐藏」三态窗口工作流切换器
+   2. 顶栏「普通 / 拉帘悬浮」双态窗口工作流切换器
    3. 实时对数频谱仪（Live Spectrum MVP）与底部总输出实时电平表（Output Meter）
    ========================================================================== */
 
@@ -487,12 +487,11 @@ export function initThemePopover({ btnTheme, sb, wave, toast }) {
 }
 
 /**
- * 顶栏三态窗口工作流切换器：
+ * 顶栏双态窗口工作流切换器：
  * - normal：普通独立窗口
- * - float：始终置顶悬浮（与 DAW 同屏对轨时不掉到后台）
- * - dock：贴边自动隐藏侧栏
+ * - float：四边吸附拉帘悬浮窗（与 DAW 同屏对轨时不掉到后台）
  */
-export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toast }) {
+export function initWindowModeBar({ bar, sb, toast }) {
   if (!bar) return { sync: () => {}, setMode: async () => {} };
   let curtainEnabled = false;
   let curtainCollapsed = false;
@@ -500,20 +499,18 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
 
   const pill = document.getElementById('curtainPill');
   const handle = document.getElementById('curtainHandle');
-  const dockExitBtn = document.getElementById('dockExitBtn');
 
   let savedListScrollTop = 0;
   let wasCurtainCollapsed = false;
 
   const sync = () => {
-    const docked = !!(getDockEnabled && getDockEnabled());
-    const mode = docked ? 'dock' : (curtainEnabled ? 'float' : 'normal');
+    const mode = curtainEnabled ? 'float' : 'normal';
     for (const btn of bar.querySelectorAll('[data-win-mode]')) {
       const on = btn.dataset.winMode === mode;
       btn.classList.toggle('active', on);
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
-    const cActive = curtainEnabled && !docked;
+    const cActive = curtainEnabled;
     const nowCollapsed = cActive && curtainCollapsed;
     const listBody = document.getElementById('listBody');
     if (nowCollapsed && !wasCurtainCollapsed && listBody) {
@@ -547,19 +544,6 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
   };
 
   const setMode = async (want, silent = false) => {
-    const docked = !!(getDockEnabled && getDockEnabled());
-    if (want === 'dock') {
-      curtainEnabled = false;
-      curtainCollapsed = false;
-      if (sb) await sb.invoke('window:curtain-set', { enabled: false }).catch(() => {});
-      if (!docked && setDockEnabled) await setDockEnabled(true);
-      sync();
-      if (!silent && toast) toast('已进入贴边侧栏模式（鼠标移开自动收起）');
-      return;
-    }
-    if (docked && setDockEnabled) {
-      await setDockEnabled(false);
-    }
     if (want === 'float') {
       curtainEnabled = true;
       curtainCollapsed = false;
@@ -591,7 +575,6 @@ export function initWindowModeBar({ bar, sb, getDockEnabled, setDockEnabled, toa
   });
   if (pill) pill.addEventListener('click', () => void toggleCurtain());
   if (handle) handle.addEventListener('click', () => void toggleCurtain());
-  if (dockExitBtn) dockExitBtn.addEventListener('click', () => void setMode('normal'));
 
   if (sb && typeof sb.on === 'function') {
     sb.on('curtain:mode', (m) => {

@@ -216,8 +216,14 @@ export function parseOfflineQuery(rawQuery, { smart = true } = {}) {
     }
   }
 
-  // 4) Split remaining text into whitespace tokens; expand CJK natural phrases & synonyms
-  const rawTokens = rest.toLowerCase().split(/[\s,，、;；]+/).filter(Boolean);
+  // 4) Split remaining text into whitespace/bracket/punctuation tokens & split CJK/ASCII boundaries;
+  // strip NUL/control chars so queries like "【大众 Polo】" never collapse into a single unmatchable token.
+  const cleanedRest = rest
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/[【】\[\]()（）{}《》<>「」『』"'`~|\\/+=*^%$#@!?！？。：:，、;；·—–]+/g, ' ')
+    .replace(/([\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af])([a-zA-Z0-9])/g, '$1 $2')
+    .replace(/([a-zA-Z0-9])([\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af])/g, '$1 $2');
+  const rawTokens = cleanedRest.toLowerCase().split(/\s+/).filter(Boolean);
   for (const tok of rawTokens) {
     if (!smart) {
       groups.push({ raw: tok, exact: true, alts: [tok] });

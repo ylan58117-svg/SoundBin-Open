@@ -28,6 +28,12 @@ HANDOFF.md
 任务列表.txt
 声音合成_开工资料.md
 
+# 离线签名密钥（绝对严禁提交仓库）
+*.pem
+*.key
+--priv/
+release-keys*/
+
 # 临时文件与系统垃圾
 *.bak*
 *.tmp

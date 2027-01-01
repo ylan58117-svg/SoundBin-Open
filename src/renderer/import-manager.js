@@ -16,8 +16,12 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
   let active = null;
   let interruptedSession = null;
   let alwaysVisible = toolbox && typeof toolbox.isAlwaysVisible === 'function' ? !!toolbox.isAlwaysVisible() : true;
+  let lanPendingOffers = 0;
   let seq = 0;
   let expanded = false;
+  let activeTab = 'copilot'; // 'copilot' | 'toolbox'
+  let wideMode = false;
+  let copilotEmpty = true;
   let dockRaf = 0;
   let dockTimer = 0;
   let lastDockPaint = 0;
@@ -34,10 +38,11 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     if (el) return el;
     el = document.createElement('div');
     el.id = 'importDock';
-    el.className = 'import-float';
+    el.className = 'import-float cop-empty';
     el.dataset.state = 'idle';
+    el.dataset.orbTab = 'copilot';
     el.innerHTML = [
-      '<button type="button" class="imp-orb" id="impOrb" aria-label="快捷悬浮球与导入进度">',
+      '<button type="button" class="imp-orb" id="impOrb" aria-label="AI 助手与快捷悬浮球">',
       '  <svg class="imp-ring" viewBox="0 0 42 42" aria-hidden="true">',
       '    <circle class="imp-ring-bg" cx="21" cy="21" r="17"/>',
       `    <circle class="imp-ring-fg" id="impRingFg" cx="21" cy="21" r="17" stroke-dasharray="${RING_CIRC.toFixed(2)}" stroke-dashoffset="${RING_CIRC.toFixed(2)}"/>`,
@@ -46,14 +51,18 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
       '  <span class="imp-orb-dot hidden" id="impOrbDot" aria-hidden="true">!</span>',
       '</button>',
       '<div class="imp-hover-tip" id="impHoverTip" aria-hidden="true">',
-      '  <div class="imp-tip-head"><span id="impTipStage">快捷工具箱</span><b class="mono" id="impTipPct"></b></div>',
-      '  <div class="imp-tip-stats mono" id="impTipStats">备份 · 清缓存 · 快捷效果器与导入续传</div>',
-      '  <div class="imp-tip-hint">点击展开工具箱 · 按住拖动位置</div>',
+      '  <div class="imp-tip-head"><span id="impTipStage">✦ AI 助手 · 工具箱</span><b class="mono" id="impTipPct"></b></div>',
+      '  <div class="imp-tip-stats mono" id="impTipStats">自然语言检索、调效、导出与局域网工具</div>',
+      '  <div class="imp-tip-hint">点击展开 AI 助手 (Ctrl+J) · 按住拖动</div>',
       '</div>',
       '<div class="imp-card hidden" id="impCard">',
       '  <div class="imp-head" id="impDragBar" title="按住此处拖动悬浮面板">',
       '    <span class="imp-grip" aria-hidden="true">⋮⋮</span>',
-      '    <span class="imp-stage" id="impStage">快捷工具箱</span>',
+      '    <div class="orb-mode-tabs" id="orbModeTabs" role="tablist">',
+      '      <button type="button" class="orb-mode-tab active" data-orb-tab="copilot" role="tab" aria-selected="true">✦ AI 助手</button>',
+      '      <button type="button" class="orb-mode-tab" data-orb-tab="toolbox" role="tab" aria-selected="false">工具箱</button>',
+      '    </div>',
+      '    <span class="imp-stage hidden" id="impStage">✦ AI 助手</span>',
       '    <span class="imp-pct mono" id="impPct"></span>',
       '    <div class="imp-ops">',
       '      <button type="button" class="imp-btn" id="impPause" style="display:none" title="暂停 / 继续">暂停</button>',
@@ -61,7 +70,8 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
       '      <button type="button" class="imp-btn" id="impRetry" style="display:none" title="重试失败条目">重试</button>',
       '      <button type="button" class="imp-btn" id="impLogBtn" style="display:none" title="查看详细日志">日志</button>',
       '      <button type="button" class="imp-btn danger" id="impCancel" style="display:none" title="取消导入（取消后仍可点继续导入）">取消</button>',
-      '      <button type="button" class="imp-btn" id="impMinBtn" title="收起为悬浮球">◯</button>',
+      '      <button type="button" class="imp-btn" id="impWideBtn" title="放大 / 还原面板尺寸">⤢</button>',
+      '      <button type="button" class="imp-btn" id="impMinBtn" title="收起为悬浮球 (Ctrl+J)">◯</button>',
       '      <button type="button" class="imp-btn" id="impClose" style="display:none" title="清除已完成记录">✕</button>',
       '    </div>',
       '  </div>',
@@ -80,27 +90,14 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
       '      <button type="button" class="imp-btn" id="orbRecoverDiscard">忽略</button>',
       '    </div>',
       '  </div>',
-      '  <div class="orb-toolbox" id="orbToolbox">',
-      '    <div class="orb-sec-head"><span>便携音频修改</span><span class="orb-cur-name mono" id="orbCurTrack">未选择音频</span></div>',
-      '    <div class="orb-fx-row">',
-      '      <select class="orb-fx-sel" id="orbFxPreset" aria-label="快捷切换效果器预设"></select>',
-      '      <button type="button" class="imp-btn" id="orbFxBypass" title="旁通 / 启用效果器">旁通</button>',
-      '      <button type="button" class="imp-btn" id="orbFxOpen" title="打开效果器面板">效果器</button>',
-      '    </div>',
-      '    <div class="orb-chips-row">',
-      '      <button type="button" class="orb-chip" id="orbSkipSilence">去静音</button>',
-      '      <button type="button" class="orb-chip" id="orbFadeCycle">淡入淡出</button>',
-      '      <button type="button" class="orb-chip" id="orbPitchBtn">变调</button>',
-      '    </div>',
-      '    <div class="orb-sec-head"><span>高频维护与防卡顿</span><span class="mono" id="orbLibMeta"></span></div>',
+      '  <div class="orb-copilot-pane" id="orbCopilotMount"></div>',
+      '  <div class="orb-toolbox hidden" id="orbToolbox">',
+      '    <div class="orb-sec-head"><span>局域网与快捷入口</span><span class="mono" id="orbLibMeta"></span></div>',
       '    <div class="orb-util-grid">',
+      '      <button type="button" class="orb-util" id="orbLanDropBtn"><b>📡 局域网传音</b><span class="mono" id="orbLanPeerMeta">扫描设备</span></button>',
+      '      <button type="button" class="orb-util" id="orbLanRepoBtn"><b>📦 开放仓库</b><span class="mono" id="orbLanRepoMeta">浏览与共享</span></button>',
       '      <button type="button" class="orb-util" id="orbImportBtn"><b>＋ 导入目录</b><span>流式扫描建树</span></button>',
-      '      <button type="button" class="orb-util" id="orbBackupBtn"><b>立即备份</b><span>保存素材库快照</span></button>',
-      '      <button type="button" class="orb-util" id="orbCacheBtn"><b>清空缓存</b><span class="mono" id="orbCacheMeta">—</span></button>',
-      '      <button type="button" class="orb-util" id="orbSpectralBtn"><b>后台听感</b><span class="mono" id="orbSpectralMeta">—</span></button>',
-      '    </div>',
-      '    <div class="orb-foot-row">',
-      '      <button type="button" class="orb-chip" id="orbLowSpecBtn">低配保护：标准</button>',
+      '      <button type="button" class="orb-util" id="orbPerfSettingsBtn"><b>⚙ 数据与性能</b><span>备份 · 缓存 · 防卡顿</span></button>',
       '    </div>',
       '  </div>',
       '</div>'
@@ -119,6 +116,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     tipStats: root.querySelector('#impTipStats'),
     card: root.querySelector('#impCard'),
     dragBar: root.querySelector('#impDragBar'),
+    modeTabs: root.querySelector('#orbModeTabs'),
     stage: root.querySelector('#impStage'),
     pct: root.querySelector('#impPct'),
     progWrap: root.querySelector('#impProgWrap'),
@@ -129,6 +127,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     retry: root.querySelector('#impRetry'),
     logBtn: root.querySelector('#impLogBtn'),
     cancel: root.querySelector('#impCancel'),
+    wideBtn: root.querySelector('#impWideBtn'),
     minBtn: root.querySelector('#impMinBtn'),
     close: root.querySelector('#impClose'),
     log: root.querySelector('#impLog'),
@@ -136,22 +135,15 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     recoverSub: root.querySelector('#orbRecoverSub'),
     recoverResume: root.querySelector('#orbRecoverResume'),
     recoverDiscard: root.querySelector('#orbRecoverDiscard'),
+    copilotMount: root.querySelector('#orbCopilotMount'),
     toolbox: root.querySelector('#orbToolbox'),
-    curTrack: root.querySelector('#orbCurTrack'),
-    fxPreset: root.querySelector('#orbFxPreset'),
-    fxBypass: root.querySelector('#orbFxBypass'),
-    fxOpen: root.querySelector('#orbFxOpen'),
-    skipSilence: root.querySelector('#orbSkipSilence'),
-    fadeCycle: root.querySelector('#orbFadeCycle'),
-    pitchBtn: root.querySelector('#orbPitchBtn'),
     libMeta: root.querySelector('#orbLibMeta'),
     importBtn: root.querySelector('#orbImportBtn'),
-    backupBtn: root.querySelector('#orbBackupBtn'),
-    cacheBtn: root.querySelector('#orbCacheBtn'),
-    cacheMeta: root.querySelector('#orbCacheMeta'),
-    spectralBtn: root.querySelector('#orbSpectralBtn'),
-    spectralMeta: root.querySelector('#orbSpectralMeta'),
-    lowSpecBtn: root.querySelector('#orbLowSpecBtn')
+    perfSettingsBtn: root.querySelector('#orbPerfSettingsBtn'),
+    lanDropBtn: root.querySelector('#orbLanDropBtn'),
+    lanPeerMeta: root.querySelector('#orbLanPeerMeta'),
+    lanRepoBtn: root.querySelector('#orbLanRepoBtn'),
+    lanRepoMeta: root.querySelector('#orbLanRepoMeta')
   };
 
   function safeWaveCeiling() {
@@ -165,8 +157,8 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
 
   function clampPos(left, top) {
     const r = root.getBoundingClientRect();
-    const w = Math.max(44, r.width || (expanded ? 390 : 44));
-    const h = Math.max(44, r.height || (expanded ? 220 : 44));
+    const w = Math.max(44, r.width || (expanded ? (wideMode ? 660 : (copilotEmpty ? 442 : 476)) : 44));
+    const h = Math.max(44, r.height || (expanded ? (activeTab === 'copilot' ? (copilotEmpty ? 225 : 540) : 200) : 44));
     const ceil = safeWaveCeiling();
     const maxTop = Math.max(46, Math.min(window.innerHeight - h - 10, ceil - h - 10));
     return {
@@ -182,20 +174,22 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
   }
 
   function placeAtSidebarDefault() {
-    if (root.classList.contains('custom-pos')) { syncTipSide(); return; }
-    // 3.5.0 默认停靠在主列表右下角（避开行号 # 与滚动条），展开工具箱严格向上生长，绝不遮挡波形台
-    const listEl = document.querySelector('.list-body') || document.querySelector('.content');
     const waveTop = safeWaveCeiling();
+    if (ui.card && expanded) {
+      ui.card.style.maxHeight = Math.max(260, waveTop - 54) + 'px';
+    }
+    if (root.classList.contains('custom-pos')) { syncTipSide(); return; }
+    const listEl = document.querySelector('.list-body') || document.querySelector('.content');
     const r = root.getBoundingClientRect();
-    const w = Math.max(44, r.width || (expanded ? 390 : 44));
-    const h = Math.max(44, r.height || (expanded ? 220 : 44));
-    let left = Math.round(window.innerWidth - w - 22);
-    let top = Math.max(54, Math.round(waveTop - h - 12));
+    const w = Math.max(44, r.width || (expanded ? (wideMode ? 660 : 476) : 44));
+    const h = Math.max(44, r.height || (expanded ? (activeTab === 'copilot' ? 540 : 200) : 44));
+    let left = Math.round(window.innerWidth - w - 18);
+    let top = Math.max(50, Math.round(waveTop - h - 10));
     if (listEl) {
       const lr = listEl.getBoundingClientRect();
       if (lr.width > 120 && lr.height > 70) {
-        left = Math.round(lr.right - w - 18);
-        top = Math.round(Math.min(lr.bottom, waveTop) - h - 12);
+        left = Math.round(lr.right - w - 16);
+        top = Math.round(Math.min(lr.bottom, waveTop) - h - 10);
       }
     }
     const p = clampPos(left, top);
@@ -286,23 +280,91 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     root.classList.toggle('hidden', !show);
   }
 
-  function setExpanded(want) {
+  function setCopilotEmpty(empty) {
+    const next = !!empty;
+    if (copilotEmpty === next) return;
+    const anchorBefore = expanded ? root.getBoundingClientRect() : null;
+    copilotEmpty = next;
+    root.classList.toggle('cop-empty', copilotEmpty);
+    if (expanded) {
+      requestAnimationFrame(() => {
+        if (root.classList.contains('custom-pos') && anchorBefore) {
+          const r = root.getBoundingClientRect();
+          applyCustomPos({
+            left: Math.round(anchorBefore.right - r.width),
+            top: Math.round(anchorBefore.bottom - r.height)
+          });
+        } else {
+          placeAtSidebarDefault();
+        }
+      });
+    }
+  }
+
+  function setActiveTab(tab) {
+    activeTab = tab === 'toolbox' ? 'toolbox' : 'copilot';
+    root.dataset.orbTab = activeTab;
+    if (ui.modeTabs) {
+      for (const b of ui.modeTabs.querySelectorAll('[data-orb-tab]')) {
+        const on = b.dataset.orbTab === activeTab;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      }
+    }
+    if (ui.copilotMount) ui.copilotMount.classList.toggle('hidden', activeTab !== 'copilot');
+    if (ui.toolbox) ui.toolbox.classList.toggle('hidden', activeTab !== 'toolbox');
+    if (ui.wideBtn) ui.wideBtn.classList.toggle('hidden', activeTab !== 'copilot');
+    if (expanded) {
+      refreshToolbox();
+      requestAnimationFrame(() => {
+        if (root.classList.contains('custom-pos')) {
+          const r = root.getBoundingClientRect();
+          applyCustomPos({ left: r.left, top: r.top });
+        } else {
+          placeAtSidebarDefault();
+        }
+        if (activeTab === 'copilot' && toolbox && typeof toolbox.onCopilotShow === 'function') {
+          toolbox.onCopilotShow();
+        }
+      });
+    }
+  }
+
+  function toggleWide(force) {
+    wideMode = typeof force === 'boolean' ? force : !wideMode;
+    if (ui.card) ui.card.classList.toggle('cop-wide', wideMode);
+    if (ui.wideBtn) ui.wideBtn.textContent = wideMode ? '⤡' : '⤢';
+    requestAnimationFrame(() => {
+      if (root.classList.contains('custom-pos')) {
+        const r = root.getBoundingClientRect();
+        applyCustomPos({ left: r.left, top: r.top });
+      } else {
+        placeAtSidebarDefault();
+      }
+    });
+  }
+
+  function setExpanded(want, opts = {}) {
     const anchorBefore = root.getBoundingClientRect();
     expanded = !!want;
+    if (expanded && opts && opts.tab) setActiveTab(opts.tab);
     ui.orb.classList.toggle('hidden', expanded);
     ui.card.classList.toggle('hidden', !expanded);
     root.classList.toggle('expanded', expanded);
+    document.body.classList.toggle('orb-expanded', expanded);
     syncVisibility();
     if (expanded) refreshToolbox();
     requestAnimationFrame(() => {
       if (root.classList.contains('custom-pos')) {
         const r = root.getBoundingClientRect();
-        // 保持锚点底边/右边对齐：展开工具箱时向上/向左生长，绝不盖住底部波形台
         const nextLeft = expanded ? Math.round(anchorBefore.right - r.width) : Math.round(anchorBefore.right - 44);
         const nextTop = expanded ? Math.round(anchorBefore.bottom - r.height) : Math.round(anchorBefore.bottom - 44);
         applyCustomPos({ left: nextLeft, top: nextTop });
       } else {
         placeAtSidebarDefault();
+      }
+      if (expanded && activeTab === 'copilot' && toolbox && typeof toolbox.onCopilotShow === 'function') {
+        toolbox.onCopilotShow();
       }
     });
     scheduleDockRender(true);
@@ -311,12 +373,25 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
   bindDrag(ui.orb, () => setExpanded(true));
   bindDrag(ui.dragBar, null);
   ui.minBtn.addEventListener('click', () => setExpanded(false));
+  if (ui.wideBtn) ui.wideBtn.addEventListener('click', () => toggleWide());
+  if (ui.modeTabs) {
+    ui.modeTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-orb-tab]');
+      if (!btn) return;
+      setActiveTab(btn.dataset.orbTab);
+    });
+  }
   document.addEventListener('pointerdown', (e) => {
     if (!expanded || root.contains(e.target)) return;
+    if (e.target && e.target.closest && (e.target.closest('#aiModelMenu') || e.target.closest('#sbSelectMenu'))) return;
+    // AI 助手展开时允许用户直接在主列表点选/试听音频而不收起对话框；工具箱页保持点外部即收起
+    if (activeTab === 'copilot') return;
     if (active && !active.done) return;
     setExpanded(false);
   });
   const repositionIfDefault = () => {
+    const waveTop = safeWaveCeiling();
+    if (ui.card && expanded) ui.card.style.maxHeight = Math.max(260, waveTop - 54) + 'px';
     if (root.classList.contains('custom-pos')) {
       const r = root.getBoundingClientRect();
       applyCustomPos({ left: r.left, top: r.top });
@@ -353,7 +428,10 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
   function renderDock() {
     syncVisibility();
     const hasRec = !!(interruptedSession && (!active || active.done));
-    ui.orbDot.classList.toggle('hidden', !hasRec);
+    const showDot = hasRec || (!active && lanPendingOffers > 0);
+    ui.orbDot.classList.toggle('hidden', !showDot);
+    if (!hasRec && lanPendingOffers > 0) ui.orbDot.textContent = String(lanPendingOffers);
+    else if (hasRec) ui.orbDot.textContent = '!';
     ui.recover.classList.toggle('hidden', !hasRec);
     if (hasRec) {
       const s = interruptedSession;
@@ -367,12 +445,13 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
       ui.ringFg.style.strokeDashoffset = (hasRec ? RING_CIRC * 0.25 : RING_CIRC).toFixed(2);
       ui.orbTxt.textContent = hasRec ? '!' : '✦';
       ui.progWrap.classList.add('hidden');
-      ui.stage.textContent = hasRec ? t('上次导入意外中断') : t('快捷工具箱');
+      ui.stage.classList.add('hidden');
+      ui.stage.textContent = hasRec ? t('上次导入意外中断') : t('✦ AI 助手');
       ui.stage.dataset.state = stKey;
       ui.pct.textContent = '';
-      ui.tipStage.textContent = hasRec ? t('检测到上次导入意外中断') : t('快捷工具箱');
+      ui.tipStage.textContent = hasRec ? t('检测到上次导入意外中断') : t('✦ AI 助手 · 工具箱');
       ui.tipPct.textContent = hasRec ? '!' : '';
-      ui.tipStats.textContent = hasRec ? t('点击一键继续导入剩余音频') : t('备份 · 清缓存 · 快捷效果器与导入续传');
+      ui.tipStats.textContent = hasRec ? t('点击一键继续导入剩余音频') : t('自然语言检索、调效、导出与局域网工具');
       ui.pause.style.display = 'none';
       ui.resume.style.display = 'none';
       ui.cancel.style.display = 'none';
@@ -384,6 +463,7 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
 
     const j = active;
     ui.progWrap.classList.remove('hidden');
+    ui.stage.classList.remove('hidden');
     ui.logBtn.style.display = '';
     const stKey = j.canceled ? 'cancel' : (j.done ? 'done' : (j.paused ? 'paused' : 'run'));
     const stageText = j.canceled ? t('已取消')
@@ -790,56 +870,12 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
 
   function refreshToolbox() {
     if (!toolbox) return;
-    const cur = toolbox.getCurrentItem ? toolbox.getCurrentItem() : null;
-    ui.curTrack.textContent = cur ? cur.name : t('未选择音频');
-    ui.curTrack.setAttribute('data-i18n-skip', cur ? '1' : '0');
-    const fxOn = !!(toolbox.isFxOn && toolbox.isFxOn());
-    const presets = toolbox.getFxPresets ? toolbox.getFxPresets() : [];
-    const curPreset = toolbox.getActiveFxPresetId ? toolbox.getActiveFxPresetId() : '';
-    const frag = document.createDocumentFragment();
-    const offOpt = document.createElement('option');
-    offOpt.value = '';
-    offOpt.textContent = fxOn ? t('切换效果器预设…') : t('效果器：关闭');
-    frag.appendChild(offOpt);
-    for (const p of presets) {
-      const opt = document.createElement('option');
-      opt.value = p.id;
-      opt.textContent = p.user ? `★ ${p.name}` : t(p.name);
-      frag.appendChild(opt);
+    if (ui.libMeta) {
+      const totalCnt = toolbox.getLibraryCount ? toolbox.getLibraryCount() : 0;
+      ui.libMeta.textContent = `${totalCnt.toLocaleString()} ${t('条素材')}`;
     }
-    ui.fxPreset.replaceChildren(frag);
-    if (fxOn && curPreset) ui.fxPreset.value = curPreset;
-    ui.fxBypass.classList.toggle('resume', fxOn);
-    ui.fxBypass.textContent = fxOn ? t('已启用') : t('已旁通');
-
-    const skipOn = !!(toolbox.isSkipSilence && toolbox.isSkipSilence());
-    ui.skipSilence.classList.toggle('on', skipOn);
-    ui.skipSilence.textContent = t('去静音');
-    const fadeOn = !!(toolbox.hasCurrentFade && toolbox.hasCurrentFade());
-    ui.fadeCycle.classList.toggle('on', fadeOn);
-    ui.fadeCycle.textContent = t('淡入淡出');
-    const pSt = toolbox.getCurrentPitchSt ? toolbox.getCurrentPitchSt() : 0;
-    ui.pitchBtn.classList.toggle('on', Math.abs(pSt) >= 0.05);
-    ui.pitchBtn.textContent = Math.abs(pSt) >= 0.05 ? `${pSt > 0 ? '+' : ''}${pSt} st` : t('变调');
-
-    const totalCnt = toolbox.getLibraryCount ? toolbox.getLibraryCount() : 0;
-    ui.libMeta.textContent = `${totalCnt.toLocaleString()} ${t('条')}`;
-    const perf = toolbox.getPerf ? toolbox.getPerf() : {};
-    ui.spectralBtn.classList.toggle('on', !!perf.autoSpectral);
-    ui.lowSpecBtn.classList.toggle('on', !!perf.lowSpec);
-    ui.lowSpecBtn.textContent = perf.lowSpec ? t('低配防卡顿：开启') : t('低配防卡顿：标准');
-    if (expanded) {
-      if (toolbox.getCacheSize) {
-        toolbox.getCacheSize().then((b) => {
-          ui.cacheMeta.textContent = toolbox.fmtSize ? toolbox.fmtSize(b) : `${Math.round((b || 0) / 1048576)} MB`;
-        }).catch(() => {});
-      }
-      if (toolbox.getSpectralStats) {
-        toolbox.getSpectralStats().then((st) => {
-          const idx = (st && st.indexed) || 0;
-          ui.spectralMeta.textContent = `${perf.autoSpectral ? t('开') : t('关')} · ${idx.toLocaleString()}`;
-        }).catch(() => {});
-      }
+    if (toolbox && typeof toolbox.onToolboxRefresh === 'function') {
+      toolbox.onToolboxRefresh();
     }
   }
 
@@ -864,40 +900,40 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
 
   ui.recoverResume.addEventListener('click', () => void resumeInterrupted());
   ui.recoverDiscard.addEventListener('click', () => discardInterrupted());
-  ui.fxPreset.addEventListener('change', () => {
-    if (toolbox && toolbox.applyFxPreset) toolbox.applyFxPreset(ui.fxPreset.value);
-    refreshToolbox();
-  });
-  ui.fxBypass.addEventListener('click', () => { if (toolbox && toolbox.toggleFxBypass) toolbox.toggleFxBypass(); refreshToolbox(); });
-  ui.fxOpen.addEventListener('click', () => { if (toolbox && toolbox.openFxPanel) toolbox.openFxPanel(); setExpanded(false); });
-  ui.skipSilence.addEventListener('click', () => { if (toolbox && toolbox.toggleSkipSilence) toolbox.toggleSkipSilence(); refreshToolbox(); });
-  ui.fadeCycle.addEventListener('click', () => { if (toolbox && toolbox.cycleFade) toolbox.cycleFade(); refreshToolbox(); });
-  ui.pitchBtn.addEventListener('click', () => {
-    setExpanded(false);
-    if (toolbox && toolbox.openPitchPop) toolbox.openPitchPop();
-  });
-  ui.pitchBtn.addEventListener('contextmenu', (e) => {
-    e.preventDefault();
-    if (toolbox && toolbox.resetPitch) toolbox.resetPitch();
-    refreshToolbox();
-  });
-  ui.importBtn.addEventListener('click', () => { setExpanded(false); if (toolbox && toolbox.importFolder) void toolbox.importFolder(); });
-  ui.backupBtn.addEventListener('click', () => { if (toolbox && toolbox.backupNow) void toolbox.backupNow(); });
-  ui.cacheBtn.addEventListener('click', async () => { if (toolbox && toolbox.clearCache) await toolbox.clearCache(); refreshToolbox(); });
-  ui.spectralBtn.addEventListener('click', async () => {
-    if (!toolbox || !toolbox.getPerf || !toolbox.setPerf) return;
-    const next = !toolbox.getPerf().autoSpectral;
-    await toolbox.setPerf({ autoSpectral: next });
-    if (toast) toast(next ? '后台静默听感学习：开' : '后台静默听感学习：关');
-    refreshToolbox();
-  });
-  ui.lowSpecBtn.addEventListener('click', async () => {
-    if (!toolbox || !toolbox.getPerf || !toolbox.setPerf) return;
-    const next = !toolbox.getPerf().lowSpec;
-    await toolbox.setPerf({ lowSpecMode: next ? 'on' : 'off' });
-    if (toast) toast(next ? '低配防卡顿保护已开启（降低后台并发）' : '已切换为标准性能模式');
-    refreshToolbox();
-  });
+  if (ui.importBtn) ui.importBtn.addEventListener('click', () => { setExpanded(false); if (toolbox && toolbox.importFolder) void toolbox.importFolder(); });
+  if (ui.perfSettingsBtn) ui.perfSettingsBtn.addEventListener('click', () => { setExpanded(false); if (toolbox && toolbox.openPerfSettings) toolbox.openPerfSettings(); });
+  if (ui.lanDropBtn) {
+    ui.lanDropBtn.addEventListener('click', () => {
+      setExpanded(false);
+      if (toolbox && toolbox.openLanDrop) toolbox.openLanDrop();
+    });
+  }
+  if (ui.lanRepoBtn) {
+    ui.lanRepoBtn.addEventListener('click', () => {
+      setExpanded(false);
+      if (toolbox && toolbox.openLanRepos) toolbox.openLanRepos();
+    });
+  }
+  function setLanBadge(info = {}) {
+    const pCnt = Number(info.peerCount) || 0;
+    const rCnt = Number(info.remoteRepoCount) || 0;
+    const pend = Number(info.pendingOffers) || 0;
+    lanPendingOffers = pend;
+    if (ui.lanPeerMeta) {
+      if (pend > 0) ui.lanPeerMeta.textContent = `${t('待接收')} ${pend}`;
+      else if (pCnt > 0) ui.lanPeerMeta.textContent = `${pCnt} ${t('台在线')}`;
+      else ui.lanPeerMeta.textContent = info.visibility === 'off' ? t('已关闭') : t('扫描设备');
+    }
+    if (ui.lanDropBtn) ui.lanDropBtn.classList.toggle('on', pCnt > 0 || pend > 0);
+    if (ui.lanRepoMeta) {
+      ui.lanRepoMeta.textContent = rCnt > 0 ? `${rCnt} ${t('个可浏览')}` : t('浏览与共享');
+    }
+    if (ui.lanRepoBtn) ui.lanRepoBtn.classList.toggle('on', rCnt > 0);
+    if (ui.orbDot && !interruptedSession && !active) {
+      ui.orbDot.classList.toggle('hidden', pend === 0);
+      if (pend > 0) ui.orbDot.textContent = String(pend);
+    }
+  }
 
   function setAlwaysVisible(on) {
     alwaysVisible = !!on;
@@ -925,8 +961,18 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
     discardInterrupted,
     hasInterruptedSession: () => !!interruptedSession,
     setExpanded,
+    toggleExpanded: (tab) => {
+      if (expanded && (!tab || activeTab === tab)) setExpanded(false);
+      else setExpanded(true, tab ? { tab } : {});
+    },
+    setActiveTab,
+    getActiveTab: () => activeTab,
+    setCopilotEmpty,
+    toggleWide,
+    getCopilotMount: () => ui.copilotMount,
     setAlwaysVisible,
     refreshToolbox,
+    setLanBadge,
     placeAtSidebarDefault,
     getOrbRect: () => {
       const r = root.getBoundingClientRect();
@@ -942,6 +988,8 @@ export function createImportManager({ sb, state, addFilesChunk, probeItem, probe
         canResume: !!(active.done && active.canceled && active.targets && active.targets.length)
       } : { idle: true }),
       expanded,
+      activeTab,
+      wideMode,
       alwaysVisible,
       hasInterrupted: !!interruptedSession
     })

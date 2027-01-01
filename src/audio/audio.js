@@ -49,6 +49,170 @@ function isDecodableExt(p) {
   return DECODABLE_EXTS.has(path.extname(p).toLowerCase());
 }
 
+function isGhostAudioFile(p) {
+  const base = path.basename(String(p || ''));
+  return !base || base.startsWith('._');
+}
+
+const UTF8_FATAL_DEC = new TextDecoder('utf-8', { fatal: true });
+let GB18030_DEC = null;
+try { GB18030_DEC = new TextDecoder('gb18030'); } catch { GB18030_DEC = null; }
+
+/** 优先严格 UTF-8 合法性校验，回退 GB18030，最后 Latin-1 */
+function decodeMetaBytes(buf, start = 0, len = buf.length - start) {
+  const from = Math.max(0, start | 0);
+  const to = Math.min(buf.length, from + Math.max(0, len | 0));
+  if (to <= from) return '';
+  let end = to;
+  while (end > from && buf[end - 1] === 0) end--;
+  if (end <= from) return '';
+  const slice = buf.subarray(from, end);
+  try {
+    return UTF8_FATAL_DEC.decode(slice);
+  } catch { /* fallback below */ }
+  if (GB18030_DEC) {
+    try {
+      const s = GB18030_DEC.decode(slice);
+      if (s && !s.includes('\uFFFD')) return s;
+    } catch { /* fallback to latin1 */ }
+  }
+  return slice.toString('latin1');
+}
+
+/** 校验 PCM 解码参数，防止畸形头导致 ERR_BUFFER_OUT_OF_BOUNDS / Buffer.allocUnsafe(NaN) / 数十 GB OOM */
+function validatePcmForDecode(pcm) {
+  if (!pcm || typeof pcm !== 'object') return null;
+  const sampleRate = Number(pcm.sampleRate);
+  const channels = Number(pcm.channels);
+  const blockAlign = Number(pcm.blockAlign);
+  const dataOffset = Number(pcm.dataOffset);
+  const dataSize = Number(pcm.dataSize);
+  const isFloat = !!pcm.isFloat;
+  if (!Number.isFinite(sampleRate) || sampleRate < 100 || sampleRate > 10000000) return null;
+  if (!Number.isInteger(channels) || channels < 1 || channels > 64) return null;
+  if (!Number.isInteger(blockAlign) || blockAlign < channels || blockAlign > channels * 16) return null;
+  if (blockAlign % channels !== 0) return null;
+  const bytesPerSample = blockAlign / channels;
+  if (isFloat) {
+    if (bytesPerSample !== 4 && bytesPerSample !== 8) return null;
+  } else if (bytesPerSample !== 1 && bytesPerSample !== 2 && bytesPerSample !== 3 && bytesPerSample !== 4) {
+    return null;
+  }
+  if (!Number.isFinite(dataOffset) || dataOffset < 0) return null;
+  if (!Number.isFinite(dataSize) || dataSize < blockAlign) return null;
+  const maxFrames = Math.floor(dataSize / blockAlign);
+  if (!Number.isFinite(maxFrames) || maxFrames <= 0) return null;
+  const rawFrames = Number(pcm.frames);
+  const frames = (Number.isFinite(rawFrames) && rawFrames > 0) ? Math.min(Math.floor(rawFrames), maxFrames) : maxFrames;
+  if (frames <= 0) return null;
+  return {
+    sampleRate,
+    channels,
+    blockAlign,
+    bytesPerSample,
+    dataOffset: Math.floor(dataOffset),
+    dataSize: Math.min(Math.floor(dataSize), frames * blockAlign),
+    frames,
+    isFloat,
+    bigEndian: !!pcm.bigEndian
+  };
+}
+
+/** 全生命周期保持 error 常驻监听的安全流写入器（防 ENOSPC / EBUSY / EACCES 触发未捕获异常炸毁主进程） */
+function createSafeFileWriter(destPath) {
+  const out = fs.createWriteStream(destPath);
+  let fatalErr = null;
+  let closed = false;
+  const waiters = new Set();
+
+  const onError = (err) => {
+    if (!fatalErr) fatalErr = err || new Error('write-stream-error');
+    for (const w of waiters) w.reject(fatalErr);
+    waiters.clear();
+  };
+  out.on('error', onError);
+  out.once('close', () => { closed = true; });
+
+  function write(chunk) {
+    if (fatalErr) return Promise.reject(fatalErr);
+    if (closed || out.destroyed) return Promise.reject(new Error('write-stream-closed'));
+    let ok = false;
+    try {
+      ok = out.write(chunk);
+    } catch (err) {
+      onError(err);
+      return Promise.reject(fatalErr);
+    }
+    if (ok) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      if (fatalErr) return reject(fatalErr);
+      const entry = {
+        reject: (e) => {
+          out.removeListener('drain', onDrain);
+          out.removeListener('close', onClose);
+          reject(e);
+        }
+      };
+      const onDrain = () => {
+        waiters.delete(entry);
+        out.removeListener('close', onClose);
+        if (fatalErr) reject(fatalErr);
+        else resolve();
+      };
+      const onClose = () => {
+        waiters.delete(entry);
+        out.removeListener('drain', onDrain);
+        reject(fatalErr || new Error('write-stream-closed'));
+      };
+      waiters.add(entry);
+      out.once('drain', onDrain);
+      out.once('close', onClose);
+    });
+  }
+
+  function finish() {
+    if (fatalErr) return Promise.reject(fatalErr);
+    return new Promise((resolve, reject) => {
+      if (fatalErr) return reject(fatalErr);
+      const entry = {
+        reject: (e) => {
+          out.removeListener('finish', onFinish);
+          out.removeListener('close', onClose);
+          reject(e);
+        }
+      };
+      const onFinish = () => {
+        waiters.delete(entry);
+        out.removeListener('close', onClose);
+        if (fatalErr) reject(fatalErr);
+        else resolve();
+      };
+      const onClose = () => {
+        waiters.delete(entry);
+        out.removeListener('finish', onFinish);
+        if (fatalErr) reject(fatalErr);
+        else resolve();
+      };
+      waiters.add(entry);
+      out.once('finish', onFinish);
+      out.once('close', onClose);
+      try {
+        out.end();
+      } catch (err) {
+        onError(err);
+      }
+    });
+  }
+
+  async function abortAndCleanup() {
+    try { out.destroy(); } catch { /* ignore */ }
+    await new Promise((r) => setImmediate(r));
+    await fsp.unlink(destPath).catch(() => {});
+  }
+
+  return { write, finish, abortAndCleanup, getError: () => fatalErr };
+}
+
 // ---------------------------------------------------------------------------
 // 80-bit IEEE extended float (AIFF sample rate field)
 // ---------------------------------------------------------------------------
@@ -149,6 +313,68 @@ function parseFmtChunk(buf, off, size) {
   };
 }
 
+function buildWavPcmResult(riff, fmt, dataOffset, rawDataSize, fileSize, isBWF, hasIXML) {
+  if (!fmt || dataOffset < 0 || dataOffset > fileSize) return null;
+  const isFloat = fmt.subFormat === 3;
+  const isIntPcm = fmt.subFormat === 1;
+  if (!isIntPcm && !isFloat) {
+    return {
+      kind: 'unsupported',
+      reason: 'compressed-wav',
+      container: riff === 'RF64' ? 'RF64' : (riff === 'BW64' ? 'BW64' : (riff === 'W64' ? 'W64' : 'WAV')),
+      codec: fmt.codec,
+      sampleRate: fmt.sampleRate,
+      channels: fmt.channels,
+      bitDepth: fmt.bitsPerSample,
+      duration: 0
+    };
+  }
+  if (!Number.isFinite(fmt.sampleRate) || fmt.sampleRate < 100 || fmt.sampleRate > 10000000) {
+    return { kind: 'malformed', reason: 'invalid-sample-rate' };
+  }
+  if (!Number.isInteger(fmt.channels) || fmt.channels < 1 || fmt.channels > 64) {
+    return { kind: 'malformed', reason: 'invalid-channels' };
+  }
+  const effectiveBits = fmt.containerBits || fmt.bitsPerSample;
+  if (isFloat && effectiveBits !== 32 && effectiveBits !== 64) {
+    return { kind: 'malformed', reason: 'invalid-float-bits' };
+  }
+  if (isIntPcm && (effectiveBits < 1 || effectiveBits > 32)) {
+    return { kind: 'malformed', reason: 'invalid-pcm-bits' };
+  }
+  const bytesPerSample = Math.ceil(effectiveBits / 8);
+  const expectedBlock = bytesPerSample * fmt.channels;
+  const blockAlign = fmt.blockAlign || expectedBlock;
+  if (!Number.isInteger(blockAlign) || blockAlign !== expectedBlock) {
+    return { kind: 'malformed', reason: 'invalid-block-align' };
+  }
+  const availBytes = Math.max(0, fileSize - dataOffset);
+  const dataSize = Math.max(0, Math.min(Number(rawDataSize) || 0, availBytes));
+  const frames = blockAlign > 0 ? Math.floor(dataSize / blockAlign) : 0;
+  const container = riff === 'RF64' ? 'RF64' : (riff === 'BW64' ? 'BW64' : (riff === 'W64' ? 'W64' : 'WAV'));
+
+  return {
+    kind: 'pcm',
+    container,
+    codec: fmt.codec,
+    sampleRate: fmt.sampleRate,
+    channels: fmt.channels,
+    bitDepth: fmt.bitsPerSample || effectiveBits,
+    containerBits: effectiveBits,
+    frames,
+    duration: fmt.sampleRate > 0 ? frames / fmt.sampleRate : 0,
+    dataOffset,
+    dataSize: frames * blockAlign,
+    blockAlign,
+    isFloat,
+    bigEndian: false,
+    isBWF,
+    hasIXML,
+    layout: channelLayout(fmt.channels, fmt.channelMask),
+    nativePlayback: container !== 'W64' && (fmt.subFormat === 1 || fmt.subFormat === 3)
+  };
+}
+
 function parseWav(buf, fileSize) {
   if (buf.length < 12) return null;
   const riff = buf.toString('latin1', 0, 4);
@@ -171,55 +397,244 @@ function parseWav(buf, fileSize) {
     if (id === 'ds64' && body + 24 <= buf.length) {
       ds64DataSize = Number(buf.readBigUInt64LE(body + 8));
     } else if (id === 'fmt ') {
+      if (body + Math.min(size, 40) > buf.length) return null; // need file seek
       fmt = parseFmtChunk(buf, body, Math.min(size, buf.length - body));
     } else if (id === 'bext') {
       isBWF = true;
-    } else if (id === 'iXML') {
+    } else if (id === 'iXML' || id === 'ixml') {
       hasIXML = true;
     } else if (id === 'data') {
       dataOffset = body;
-      dataSize = (size === 0xffffffff || size === 0) && ds64DataSize
-        ? ds64DataSize
-        : size;
+      if (size === 0xffffffff || size === 0) {
+        dataSize = ds64DataSize > 0 ? ds64DataSize : Math.max(0, fileSize - body);
+      } else {
+        dataSize = size;
+      }
       break;
     }
 
-    if (size === 0xffffffff) break; // truncated read; stop scanning
-    off = body + size + (size & 1);
+    if (size === 0xffffffff) break;
+    const nextOff = body + size + (size & 1);
+    if (nextOff <= off) break;
+    off = nextOff;
   }
 
   if (!fmt || dataOffset < 0) return null;
-  if (dataOffset > fileSize) return null;
-  dataSize = Math.min(dataSize, fileSize - dataOffset);
+  return buildWavPcmResult(riff, fmt, dataOffset, dataSize, fileSize, isBWF, hasIXML);
+}
 
-  const blockAlign = fmt.blockAlign || (Math.ceil(fmt.bitsPerSample / 8) * fmt.channels);
-  const frames = blockAlign > 0 ? Math.floor(dataSize / blockAlign) : 0;
+/** 支持跳过 >1MB 封面/XMP/JUNK 块的流式 WAV/BWF/RF64 块寻道解析 */
+async function parseWavFromFile(fh, fileSize) {
+  if (fileSize < 12) return null;
+  const h12 = Buffer.alloc(12);
+  if (await readAt(fh, h12, 0, 12, 0) < 12) return null;
+  const riff = h12.toString('latin1', 0, 4);
+  if (riff !== 'RIFF' && riff !== 'RF64' && riff !== 'BW64') return null;
+  if (h12.toString('latin1', 8, 12) !== 'WAVE') return null;
 
-  return {
-    kind: 'pcm',
-    container: riff === 'RF64' ? 'RF64' : (riff === 'BW64' ? 'BW64' : 'WAV'),
-    codec: fmt.codec,
-    sampleRate: fmt.sampleRate,
-    channels: fmt.channels,
-    bitDepth: fmt.bitsPerSample,
-    containerBits: fmt.containerBits,
-    frames,
-    duration: fmt.sampleRate > 0 ? frames / fmt.sampleRate : 0,
-    dataOffset,
-    dataSize,
-    blockAlign,
-    isFloat: fmt.subFormat === 3,
-    bigEndian: false,
-    isBWF,
-    hasIXML,
-    layout: channelLayout(fmt.channels, fmt.channelMask),
-    nativePlayback: fmt.subFormat === 1 || fmt.subFormat === 3
-  };
+  let fmt = null;
+  let dataOffset = -1;
+  let dataSize = 0;
+  let ds64DataSize = 0;
+  let isBWF = false;
+  let hasIXML = false;
+
+  const chHdr = Buffer.alloc(8);
+  let off = 12;
+  let guard = 0;
+  while (off + 8 <= fileSize && guard++ < 512) {
+    if (await readAt(fh, chHdr, 0, 8, off) < 8) break;
+    const id = chHdr.toString('latin1', 0, 4);
+    const size = chHdr.readUInt32LE(4);
+    const body = off + 8;
+
+    if (id === 'ds64' && size >= 24 && size <= 65536 && body + 24 <= fileSize) {
+      const b = Buffer.alloc(Math.min(size, 64));
+      if (await readAt(fh, b, 0, b.length, body) >= 24) {
+        ds64DataSize = Number(b.readBigUInt64LE(8));
+      }
+    } else if (id === 'fmt ' && size >= 16 && size <= 65536 && body + 16 <= fileSize) {
+      const b = Buffer.alloc(Math.min(size, 64));
+      const got = await readAt(fh, b, 0, b.length, body);
+      fmt = parseFmtChunk(b, 0, got);
+    } else if (id === 'bext') {
+      isBWF = true;
+    } else if (id === 'iXML' || id === 'ixml') {
+      hasIXML = true;
+    } else if (id === 'data') {
+      dataOffset = body;
+      if (size === 0xffffffff || size === 0) {
+        dataSize = ds64DataSize > 0 ? ds64DataSize : Math.max(0, fileSize - body);
+      } else {
+        dataSize = size;
+      }
+      break;
+    }
+
+    if (size === 0xffffffff) break;
+    const nextOff = body + size + (size & 1);
+    if (nextOff <= off || nextOff > fileSize) break;
+    off = nextOff;
+  }
+
+  if (!fmt || dataOffset < 0) return null;
+  return buildWavPcmResult(riff, fmt, dataOffset, dataSize, fileSize, isBWF, hasIXML);
+}
+
+// ---------------------------------------------------------------------------
+// Sony Wave64 (.w64) 16-byte GUID container
+// ---------------------------------------------------------------------------
+const W64_GUID_RIFF = Buffer.from('726966662e91cf11a5d628db04c10000', 'hex');
+const W64_GUID_WAVE = Buffer.from('77617665f3acd3118cd100c04f8edb8a', 'hex');
+const W64_GUID_FMT  = Buffer.from('666d7420f3acd3118cd100c04f8edb8a', 'hex');
+const W64_GUID_DATA = Buffer.from('64617461f3acd3118cd100c04f8edb8a', 'hex');
+const W64_GUID_BEXT = Buffer.from('62657874f3acd3118cd100c04f8edb8a', 'hex');
+
+function parseW64(buf, fileSize) {
+  if (buf.length < 40) return null;
+  if (!buf.subarray(0, 16).equals(W64_GUID_RIFF)) return null;
+  if (!buf.subarray(24, 40).equals(W64_GUID_WAVE)) return null;
+
+  let fmt = null;
+  let dataOffset = -1;
+  let dataSize = 0;
+  let isBWF = false;
+
+  let off = 40;
+  let guard = 0;
+  while (off + 24 <= buf.length && guard++ < 512) {
+    const guid = buf.subarray(off, off + 16);
+    const chunkSize = Number(buf.readBigUInt64LE(off + 16));
+    if (!Number.isFinite(chunkSize) || chunkSize < 24) break;
+    const body = off + 24;
+    const bodySize = chunkSize - 24;
+
+    if (guid.equals(W64_GUID_FMT)) {
+      if (body + Math.min(bodySize, 40) > buf.length) return null;
+      fmt = parseFmtChunk(buf, body, Math.min(bodySize, buf.length - body));
+    } else if (guid.equals(W64_GUID_BEXT)) {
+      isBWF = true;
+    } else if (guid.equals(W64_GUID_DATA)) {
+      dataOffset = body;
+      dataSize = bodySize;
+      break;
+    }
+
+    const padded = chunkSize + ((8 - (chunkSize % 8)) % 8);
+    if (padded <= 0) break;
+    off += padded;
+  }
+
+  if (!fmt || dataOffset < 0) return null;
+  return buildWavPcmResult('W64', fmt, dataOffset, dataSize, fileSize, isBWF, false);
+}
+
+async function parseW64FromFile(fh, fileSize) {
+  if (fileSize < 40) return null;
+  const h40 = Buffer.alloc(40);
+  if (await readAt(fh, h40, 0, 40, 0) < 40) return null;
+  if (!h40.subarray(0, 16).equals(W64_GUID_RIFF)) return null;
+  if (!h40.subarray(24, 40).equals(W64_GUID_WAVE)) return null;
+
+  let fmt = null;
+  let dataOffset = -1;
+  let dataSize = 0;
+  let isBWF = false;
+
+  const chHdr = Buffer.alloc(24);
+  let off = 40;
+  let guard = 0;
+  while (off + 24 <= fileSize && guard++ < 512) {
+    if (await readAt(fh, chHdr, 0, 24, off) < 24) break;
+    const guid = chHdr.subarray(0, 16);
+    const chunkSize = Number(chHdr.readBigUInt64LE(16));
+    if (!Number.isFinite(chunkSize) || chunkSize < 24) break;
+    const body = off + 24;
+    const bodySize = chunkSize - 24;
+
+    if (guid.equals(W64_GUID_FMT) && bodySize >= 16 && bodySize <= 65536 && body + 16 <= fileSize) {
+      const b = Buffer.alloc(Math.min(bodySize, 64));
+      const got = await readAt(fh, b, 0, b.length, body);
+      fmt = parseFmtChunk(b, 0, got);
+    } else if (guid.equals(W64_GUID_BEXT)) {
+      isBWF = true;
+    } else if (guid.equals(W64_GUID_DATA)) {
+      dataOffset = body;
+      dataSize = bodySize;
+      break;
+    }
+
+    const padded = chunkSize + ((8 - (chunkSize % 8)) % 8);
+    if (padded <= 0 || off + padded > fileSize) break;
+    off += padded;
+  }
+
+  if (!fmt || dataOffset < 0) return null;
+  return buildWavPcmResult('W64', fmt, dataOffset, dataSize, fileSize, isBWF, false);
 }
 
 // ---------------------------------------------------------------------------
 // AIFF / AIFC
 // ---------------------------------------------------------------------------
+function buildAiffResult(formType, comm, ssnd, fileSize) {
+  if (!comm || !ssnd) return null;
+  if (!Number.isFinite(comm.sampleRate) || comm.sampleRate < 100 || comm.sampleRate > 10000000) {
+    return { kind: 'malformed', reason: 'invalid-sample-rate' };
+  }
+  if (!Number.isInteger(comm.channels) || comm.channels < 1 || comm.channels > 64) {
+    return { kind: 'malformed', reason: 'invalid-channels' };
+  }
+  // AIFC compression types that are still linear PCM.
+  const pcmCompressions = new Set(['NONE', 'twos', 'sowt', 'raw ', 'in24', 'in32', 'fl32', 'FL32', 'fl64', 'FL64']);
+  const isPcm = formType === 'AIFF' || pcmCompressions.has(comm.compression);
+  const isFloat = comm.compression === 'fl32' || comm.compression === 'FL32' ||
+                  comm.compression === 'fl64' || comm.compression === 'FL64';
+  const bigEndian = comm.compression !== 'sowt';
+
+  let bitDepth = comm.sampleSize;
+  if (comm.compression === 'fl32' || comm.compression === 'FL32') bitDepth = 32;
+  else if (comm.compression === 'fl64' || comm.compression === 'FL64') bitDepth = 64;
+
+  if (isPcm) {
+    if (isFloat && bitDepth !== 32 && bitDepth !== 64) {
+      return { kind: 'malformed', reason: 'invalid-float-bits' };
+    }
+    if (!isFloat && (bitDepth < 1 || bitDepth > 32)) {
+      return { kind: 'malformed', reason: 'invalid-pcm-bits' };
+    }
+  }
+
+  const bytesPerSample = Math.ceil(bitDepth / 8) || 2;
+  const blockAlign = bytesPerSample * comm.channels;
+  if (ssnd.dataOffset < 0 || ssnd.dataOffset > fileSize) {
+    return { kind: 'malformed', reason: 'invalid-ssnd-offset' };
+  }
+  const availDataBytes = Math.max(0, Math.min(Number(ssnd.dataSize) || 0, fileSize - ssnd.dataOffset));
+  const maxFramesByFile = blockAlign > 0 ? Math.floor(availDataBytes / blockAlign) : 0;
+  // 按实际文件字节钳制帧数，防 frames=0xFFFFFFFF 畸形头引发数十 GB OOM
+  const clampedFrames = (comm.frames > 0 && comm.frames <= maxFramesByFile) ? comm.frames : maxFramesByFile;
+
+  return {
+    kind: isPcm ? 'pcm' : 'unsupported',
+    container: formType,
+    codec: isPcm ? (isFloat ? 'Float' : 'PCM') : 'AIFC ' + comm.compression,
+    sampleRate: comm.sampleRate,
+    channels: comm.channels,
+    bitDepth,
+    frames: clampedFrames,
+    duration: comm.sampleRate > 0 ? clampedFrames / comm.sampleRate : 0,
+    dataOffset: ssnd.dataOffset,
+    dataSize: clampedFrames * blockAlign,
+    blockAlign,
+    isFloat,
+    bigEndian,
+    layout: channelLayout(comm.channels, 0),
+    // Chromium cannot decode AIFF at all; we transcode to WAV on demand.
+    nativePlayback: false,
+    compression: comm.compression
+  };
+}
+
 function parseAiff(buf, fileSize) {
   if (buf.length < 12) return null;
   if (buf.toString('latin1', 0, 4) !== 'FORM') return null;
@@ -245,51 +660,80 @@ function parseAiff(buf, fileSize) {
         compression = buf.toString('latin1', body + 18, body + 22);
       }
       comm = { channels, frames, sampleSize, sampleRate, compression };
-    } else if (id === 'SSND' && size >= 8) {
+    } else if (id === 'SSND' && size >= 8 && body + 8 <= buf.length) {
       const dataOffsetInSSND = buf.readUInt32BE(body);
       const blockSize = buf.readUInt32BE(body + 4);
       const dataStart = body + 8 + dataOffsetInSSND;
+      const declaredPayload = Math.max(0, size - 8 - dataOffsetInSSND);
       ssnd = {
         dataOffset: dataStart,
-        dataSize: Math.min(size - 8 - dataOffsetInSSND, fileSize - dataStart),
+        dataSize: Math.max(0, Math.min(declaredPayload, fileSize - dataStart)),
         blockSize
       };
       break;
     }
 
-    off = body + size + (size & 1);
+    const nextOff = body + size + (size & 1);
+    if (nextOff <= off) break;
+    off = nextOff;
   }
 
-  if (!comm || !ssnd) return null;
+  return buildAiffResult(formType, comm, ssnd, fileSize);
+}
 
-  // AIFC compression types that are still linear PCM.
-  const pcmCompressions = new Set(['NONE', 'twos', 'sowt', 'raw ', 'in24', 'in32', 'fl32', 'FL32', 'fl64', 'FL64']);
-  const isPcm = formType === 'AIFF' || pcmCompressions.has(comm.compression);
-  const isFloat = comm.compression === 'fl32' || comm.compression === 'FL32' ||
-                  comm.compression === 'fl64' || comm.compression === 'FL64';
-  const bigEndian = comm.compression !== 'sowt';
+async function parseAiffFromFile(fh, fileSize) {
+  if (fileSize < 12) return null;
+  const h12 = Buffer.alloc(12);
+  if (await readAt(fh, h12, 0, 12, 0) < 12) return null;
+  if (h12.toString('latin1', 0, 4) !== 'FORM') return null;
+  const formType = h12.toString('latin1', 8, 12);
+  if (formType !== 'AIFF' && formType !== 'AIFC') return null;
 
-  const bytesPerSample = Math.ceil(comm.sampleSize / 8) || 2;
+  let comm = null;
+  let ssnd = null;
+  const chHdr = Buffer.alloc(8);
+  let off = 12;
+  let guard = 0;
+  while (off + 8 <= fileSize && guard++ < 512) {
+    if (await readAt(fh, chHdr, 0, 8, off) < 8) break;
+    const id = chHdr.toString('latin1', 0, 4);
+    const size = chHdr.readUInt32BE(4);
+    const body = off + 8;
 
-  return {
-    kind: isPcm ? 'pcm' : 'unsupported',
-    container: formType,
-    codec: isPcm ? (isFloat ? 'Float' : 'PCM') : 'AIFC ' + comm.compression,
-    sampleRate: comm.sampleRate,
-    channels: comm.channels,
-    bitDepth: comm.sampleSize,
-    frames: comm.frames,
-    duration: comm.sampleRate > 0 ? comm.frames / comm.sampleRate : 0,
-    dataOffset: ssnd.dataOffset,
-    dataSize: ssnd.dataSize,
-    blockAlign: bytesPerSample * comm.channels,
-    isFloat,
-    bigEndian,
-    layout: channelLayout(comm.channels, 0),
-    // Chromium cannot decode AIFF at all; we transcode to WAV on demand.
-    nativePlayback: false,
-    compression: comm.compression
-  };
+    if (id === 'COMM' && size >= 18 && body + 18 <= fileSize) {
+      const b = Buffer.alloc(Math.min(size, 64));
+      const got = await readAt(fh, b, 0, b.length, body);
+      if (got >= 18) {
+        const channels = b.readUInt16BE(0);
+        const frames = b.readUInt32BE(2);
+        const sampleSize = b.readUInt16BE(6);
+        const sampleRate = readFloat80(b, 8);
+        let compression = 'NONE';
+        if (formType === 'AIFC' && got >= 22) compression = b.toString('latin1', 18, 22);
+        comm = { channels, frames, sampleSize, sampleRate, compression };
+      }
+    } else if (id === 'SSND' && size >= 8 && body + 8 <= fileSize) {
+      const b = Buffer.alloc(8);
+      if (await readAt(fh, b, 0, 8, body) === 8) {
+        const dataOffsetInSSND = b.readUInt32BE(0);
+        const blockSize = b.readUInt32BE(4);
+        const dataStart = body + 8 + dataOffsetInSSND;
+        const declaredPayload = Math.max(0, size - 8 - dataOffsetInSSND);
+        ssnd = {
+          dataOffset: dataStart,
+          dataSize: Math.max(0, Math.min(declaredPayload, fileSize - dataStart)),
+          blockSize
+        };
+      }
+      break;
+    }
+
+    const nextOff = body + size + (size & 1);
+    if (nextOff <= off || nextOff > fileSize) break;
+    off = nextOff;
+  }
+
+  return buildAiffResult(formType, comm, ssnd, fileSize);
 }
 
 // ---------------------------------------------------------------------------
@@ -314,57 +758,95 @@ async function readHead(filePath) {
  */
 async function inspect(filePath) {
   const ext = path.extname(filePath).toLowerCase();
+  if (isGhostAudioFile(filePath)) {
+    return { ok: false, kind: 'unsupported', ext, reason: 'appledouble' };
+  }
+
+  let fh;
   let head;
   try {
-    head = await readHead(filePath);
-  } catch (err) {
-    return { ok: false, kind: 'unsupported', ext, reason: 'unreadable' };
-  }
+    fh = await fsp.open(filePath, 'r');
+    const stat = await fh.stat();
+    if (!stat.isFile() || stat.size <= 0) {
+      return { ok: false, kind: 'unsupported', ext, reason: 'empty-file' };
+    }
+    const len = Math.min(stat.size, HEAD_READ);
+    const buf = Buffer.alloc(len);
+    if (len > 0) await fh.read(buf, 0, len, 0);
+    head = { buf, size: stat.size };
 
-  let info = null;
-  try {
-    info = parseWav(head.buf, head.size) || parseAiff(head.buf, head.size);
-  } catch (err) {
-    info = null;
-  }
+    let info = null;
+    try {
+      info = parseWav(head.buf, head.size) || parseW64(head.buf, head.size) || parseAiff(head.buf, head.size);
+    } catch {
+      info = null;
+    }
 
-  if (info) {
-    if (info.kind === 'pcm') {
+    // 若头部含 >1MB 封面/XMP/JUNK 块导致 HEAD_READ 内未扫到 fmt/data，改用文件描述符跨块寻道继续读取
+    if (!info && head.size > HEAD_READ && head.buf.length >= 12) {
+      const magic4 = head.buf.toString('latin1', 0, 4);
+      if (magic4 === 'RIFF' || magic4 === 'RF64' || magic4 === 'BW64') {
+        info = await parseWavFromFile(fh, head.size).catch(() => null);
+      } else if (head.buf.length >= 40 && head.buf.subarray(0, 16).equals(W64_GUID_RIFF)) {
+        info = await parseW64FromFile(fh, head.size).catch(() => null);
+      } else if (magic4 === 'FORM') {
+        info = await parseAiffFromFile(fh, head.size).catch(() => null);
+      }
+    }
+
+    if (info) {
+      if (info.kind === 'malformed') {
+        return {
+          ok: false,
+          kind: 'unsupported',
+          ext,
+          format: ext.replace('.', '').toUpperCase(),
+          meta: {},
+          reason: info.reason || 'malformed-header'
+        };
+      }
+      if (info.kind === 'pcm') {
+        return {
+          ok: true,
+          kind: 'pcm',
+          ext,
+          format: info.container,
+          meta: {
+            duration: info.duration,
+            sampleRate: info.sampleRate,
+            channels: info.channels,
+            channelLayout: info.layout || null,
+            bitDepth: info.bitDepth,
+            codec: info.codec,
+            container: info.container,
+            isBWF: !!info.isBWF,
+            hasIXML: !!info.hasIXML,
+            isFloat: !!info.isFloat,
+            frames: info.frames
+          },
+          pcm: info
+        };
+      }
       return {
-        ok: true,
-        kind: 'pcm',
+        ok: false,
+        kind: 'unsupported',
         ext,
         format: info.container,
         meta: {
           duration: info.duration,
           sampleRate: info.sampleRate,
           channels: info.channels,
-          channelLayout: info.layout || null,
           bitDepth: info.bitDepth,
           codec: info.codec,
-          container: info.container,
-          isBWF: !!info.isBWF,
-          isFloat: !!info.isFloat,
-          frames: info.frames
+          container: info.container
         },
-        pcm: info
+        reason: info.reason || 'compressed-aifc'
       };
     }
-    return {
-      ok: false,
-      kind: 'unsupported',
-      ext,
-      format: info.container,
-      meta: {
-        duration: info.duration,
-        sampleRate: info.sampleRate,
-        channels: info.channels,
-        bitDepth: info.bitDepth,
-        codec: info.codec,
-        container: info.container
-      },
-      reason: 'compressed-aifc'
-    };
+  } catch {
+    return { ok: false, kind: 'unsupported', ext, reason: 'unreadable' };
+  } finally {
+    if (fh) await fh.close().catch(() => {});
   }
 
   // Not PCM. Let Chromium try.
@@ -438,12 +920,23 @@ function decodeSampleReader(buf, blockAlign, channels, bytesPerSample, isFloat, 
  *          data layout: bin-major, then [ch0.min, ch0.max, ch1.min, ch1.max, ...]
  */
 async function computePeaks(pcm) {
+  const valid = validatePcmForDecode(pcm);
+  if (!valid) {
+    const chCount = Math.min(Math.max(1, Number(pcm?.channels) || 1), 8);
+    return {
+      binsPerSecond: PEAK_BINS_PER_SECOND,
+      channels: chCount,
+      bins: 1,
+      data: new Int16Array(chCount * 2),
+      zcr: [0],
+      layout: (pcm && pcm.layout) || channelLayout(chCount, 0)
+    };
+  }
   const {
     dataOffset, dataSize, sampleRate, channels, frames,
-    blockAlign, isFloat, bigEndian, container: containerName
-  } = pcm;
+    blockAlign, bytesPerSample, isFloat, bigEndian
+  } = valid;
 
-  const bytesPerSample = Math.max(1, Math.round(blockAlign / Math.max(1, channels)));
   const is8bitUnsigned = !isFloat && bytesPerSample === 1 && !bigEndian &&
                          pcm.container !== 'AIFF' && pcm.container !== 'AIFC';
   const reader = decodeSampleReader(pcm, blockAlign, channels, bytesPerSample,
@@ -454,7 +947,7 @@ async function computePeaks(pcm) {
   // 3.6.0 超长音频自适应包络密度：>10 分钟 80 bins/s，>3 分钟 160 bins/s，其余保持 320 bins/s
   const bps = duration > 600 ? 80 : (duration > 180 ? 160 : PEAK_BINS_PER_SECOND);
   const bins = Math.max(1, Math.min(400000, Math.ceil(duration * bps)));
-  const framesPerBin = frames / bins;
+  const framesPerBin = Math.max(1e-9, frames / bins);
   // 3.6.0 超大 PCM（如 >32MB 的 96kHz 长环境音）智能帧步进：每柱仍保留 >=18 次真采样，CPU 耗时降低 16x~32x
   const maxStride = dataSize > (96 << 20) ? 32 : 16;
   const frameStride = (dataSize > (32 << 20) && framesPerBin >= 48)
@@ -473,7 +966,8 @@ async function computePeaks(pcm) {
 
   const bufBytes = dataSize > (64 << 20) ? (8 << 20) : (dataSize > (32 << 20) ? (4 << 20) : (1 << 20));
   const chunkFrames = Math.max(1, Math.floor(bufBytes / blockAlign));
-  const buf = Buffer.allocUnsafe(Math.min(chunkFrames, Math.max(1, frames)) * blockAlign);
+  const allocFrames = Math.max(1, Math.min(chunkFrames, frames));
+  const buf = Buffer.allocUnsafe(allocFrames * blockAlign);
 
   const fh = await fsp.open(pcm.path || '', 'r').catch(() => null);
   let pos = dataOffset;
@@ -481,8 +975,8 @@ async function computePeaks(pcm) {
   let frameBase = 0;
 
   try {
-    while (remaining > 0) {
-      const wantFrames = Math.min(chunkFrames, Math.floor(remaining / blockAlign));
+    while (fh && remaining > 0) {
+      const wantFrames = Math.min(allocFrames, Math.floor(remaining / blockAlign));
       if (wantFrames <= 0) break;
       const want = wantFrames * blockAlign;
       const n = await readAt(fh, buf, 0, want, pos);
@@ -493,13 +987,16 @@ async function computePeaks(pcm) {
       for (let f = 0; f < nFrames; f += frameStride) {
         const frame = frameBase + f;
         let bin = (frame / framesPerBin) | 0;
+        if (bin < 0) bin = 0;
         if (bin >= bins) bin = bins - 1;
         const base = f * channels;
         let zi = (frame / segFrames) | 0;
+        if (zi < 0) zi = 0;
         if (zi >= zcrBins) zi = zcrBins - 1;
         zcrFrames[zi] += 1;
         for (let c = 0; c < chCount; c++) {
           let v = reader(buf, base + c);
+          if (!Number.isFinite(v)) v = 0;
           if (v > 1) v = 1; else if (v < -1) v = -1;
           const q = (v * 32767) | 0;
           const o = bin * chCount * 2 + c * 2;
@@ -539,12 +1036,13 @@ async function computePeaks(pcm) {
 }
 
 /**
- * 3.6.0 纯音频载荷抽样内容指纹（单文件 ~56KB I/O，耗时 <1~2ms，完全绕过文件名、分类名与 BWF/iXML/LIST/ID3 元数据头差异）。
- * - PCM（WAV/AIFF/RF64/W64）：直接从 dataOffset..dataOffset+dataSize 抽样头/中/尾 3×16KB + 12 点均匀探针；
- * - 压缩格式（MP3/FLAC/OGG/M4A 等）：剥离 ID3v2 / FLAC metadata blocks / ID3v1 后抽样纯音频流。
+ * 3.7.0 纯音频载荷多点内容指纹（防分轨 Stem 相同片头/静音段误判 100% 重复）：
+ * - PCM ≤ 8 MB：分块全载荷精确哈希（0 碰撞）；
+ * - PCM > 8 MB：头尾各 32 KB + 全程 48 个均匀分布 16 KB 窗口（按 blockAlign 对齐）+ 非零能量分布摘要；
+ * - 压缩格式（MP3/FLAC/OGG/M4A 等）：剥离 ID3/FLAC 元数据块后，≤ 4 MB 全量哈希，> 4 MB 头尾 16 KB + 32 点均匀 8 KB 窗口。
  */
 async function computeAudioSig(filePath, infoHint = null, statHint = null) {
-  if (!filePath) return null;
+  if (!filePath || isGhostAudioFile(filePath)) return null;
   let stat = statHint;
   if (!stat) {
     try { stat = await fsp.stat(filePath); } catch { return null; }
@@ -557,10 +1055,8 @@ async function computeAudioSig(filePath, infoHint = null, statHint = null) {
 
   try {
     const h = crypto.createHash('sha256');
-    const SLICE = 16384;
-    const PROBE = 512;
-    const tmpSlice = Buffer.allocUnsafe(SLICE);
-    const tmpProbe = Buffer.allocUnsafe(PROBE);
+    const FULL_PCM_MAX = 8 << 20;
+    const FULL_ENC_MAX = 4 << 20;
 
     if (info && info.ok && info.kind === 'pcm' && info.pcm && info.pcm.dataSize > 0) {
       const pcm = info.pcm;
@@ -569,29 +1065,42 @@ async function computeAudioSig(filePath, infoHint = null, statHint = null) {
       if (avail <= 0) return null;
       const align = Math.max(1, Number(pcm.blockAlign) || 1);
       const durQ = Math.round((Number(pcm.duration) || 0) * 50);
-      h.update(`pcm1|${pcm.sampleRate || 0}|${pcm.channels || 0}|${pcm.bitDepth || 0}|${pcm.isFloat ? 1 : 0}|${pcm.bigEndian ? 1 : 0}|${avail}|${durQ}|`);
+      h.update(`pcm2|${pcm.sampleRate || 0}|${pcm.channels || 0}|${pcm.bitDepth || 0}|${pcm.isFloat ? 1 : 0}|${pcm.bigEndian ? 1 : 0}|${avail}|${durQ}|`);
 
-      if (avail <= SLICE * 3) {
-        const whole = Buffer.allocUnsafe(avail);
-        const n = await readAt(fh, whole, 0, avail, start);
-        if (n > 0) h.update(whole.subarray(0, n));
-      } else {
-        const alignOff = (off) => start + Math.floor(Math.max(0, off) / align) * align;
-        const p0 = start;
-        const p1 = alignOff((avail - SLICE) / 2);
-        const p2 = alignOff(avail - SLICE);
-        for (const p of [p0, p1, p2]) {
-          const n = await readAt(fh, tmpSlice, 0, SLICE, p);
-          if (n > 0) h.update(tmpSlice.subarray(0, n));
+      if (avail <= FULL_PCM_MAX) {
+        const chunk = Buffer.allocUnsafe(Math.min(1 << 20, avail));
+        let off = 0;
+        while (off < avail) {
+          const want = Math.min(chunk.length, avail - off);
+          const n = await readAt(fh, chunk, 0, want, start + off);
+          if (!n || n <= 0) break;
+          h.update(chunk.subarray(0, n));
+          off += n;
         }
-        // 12 点均匀探针，避免头尾静音一致的素材碰撞
-        for (let k = 1; k <= 12; k++) {
-          const p = alignOff(((avail - PROBE) * k) / 13);
-          const n = await readAt(fh, tmpProbe, 0, PROBE, p);
-          if (n > 0) h.update(tmpProbe.subarray(0, n));
+      } else {
+        const EDGE = 32768;
+        const WIN = 16384;
+        const tmpEdge = Buffer.allocUnsafe(EDGE);
+        const tmpWin = Buffer.allocUnsafe(WIN);
+        const alignOff = (off) => start + Math.floor(Math.max(0, Math.min(avail - 1, off)) / align) * align;
+
+        const nStart = await readAt(fh, tmpEdge, 0, Math.min(EDGE, avail), start);
+        if (nStart > 0) h.update(tmpEdge.subarray(0, nStart));
+        const endPos = alignOff(Math.max(0, avail - EDGE));
+        const nEnd = await readAt(fh, tmpEdge, 0, Math.min(EDGE, start + avail - endPos), endPos);
+        if (nEnd > 0) h.update(tmpEdge.subarray(0, nEnd));
+
+        // 48 点跨全时长均匀窗口（含黄金相位抖动防周期静音盲区）
+        const WINDOWS = 48;
+        const span = Math.max(1, avail - WIN);
+        for (let k = 0; k < WINDOWS; k++) {
+          const frac = (k + 0.5) / WINDOWS;
+          const p = alignOff(span * frac);
+          const n = await readAt(fh, tmpWin, 0, Math.min(WIN, start + avail - p), p);
+          if (n > 0) h.update(tmpWin.subarray(0, n));
         }
       }
-      return 'pcm1:' + h.digest('hex').slice(0, 24);
+      return 'pcm2:' + h.digest('hex').slice(0, 24);
     }
 
     // 非 PCM（MP3/FLAC/OGG/M4A 等）：跳过头部标签（ID3v2 / FLAC metadata）与尾部 ID3v1
@@ -602,13 +1111,11 @@ async function computeAudioSig(filePath, infoHint = null, statHint = null) {
     const headRead = await readAt(fh, headBuf, 0, headBuf.length, 0);
 
     if (headRead >= 10 && headBuf[0] === 0x49 && headBuf[1] === 0x44 && headBuf[2] === 0x33) {
-      // ID3v2 header
       const flags = headBuf[5];
       const tagSize = ((headBuf[6] & 0x7f) << 21) | ((headBuf[7] & 0x7f) << 14) | ((headBuf[8] & 0x7f) << 7) | (headBuf[9] & 0x7f);
       const skip = 10 + tagSize + ((flags & 0x10) ? 10 : 0);
       if (skip > 0 && skip < stat.size) payloadStart = skip;
     } else if (headRead >= 8 && headBuf.toString('latin1', 0, 4) === 'fLaC') {
-      // Walk FLAC metadata blocks until last-block bit (0x80)
       let pos = 4;
       const bHdr = Buffer.allocUnsafe(4);
       let guard = 0;
@@ -633,26 +1140,35 @@ async function computeAudioSig(filePath, infoHint = null, statHint = null) {
 
     const avail = Math.max(0, payloadEnd - payloadStart);
     if (avail <= 0) return null;
-    h.update(`enc1|${ext}|${avail}|`);
-    if (avail <= SLICE * 3) {
-      const whole = Buffer.allocUnsafe(avail);
-      const n = await readAt(fh, whole, 0, avail, payloadStart);
-      if (n > 0) h.update(whole.subarray(0, n));
-    } else {
-      const p0 = payloadStart;
-      const p1 = payloadStart + Math.floor((avail - SLICE) / 2);
-      const p2 = payloadEnd - SLICE;
-      for (const p of [p0, p1, p2]) {
-        const n = await readAt(fh, tmpSlice, 0, SLICE, p);
-        if (n > 0) h.update(tmpSlice.subarray(0, n));
+    h.update(`enc2|${ext}|${avail}|`);
+    if (avail <= FULL_ENC_MAX) {
+      const chunk = Buffer.allocUnsafe(Math.min(1 << 20, avail));
+      let off = 0;
+      while (off < avail) {
+        const want = Math.min(chunk.length, avail - off);
+        const n = await readAt(fh, chunk, 0, want, payloadStart + off);
+        if (!n || n <= 0) break;
+        h.update(chunk.subarray(0, n));
+        off += n;
       }
-      for (let k = 1; k <= 8; k++) {
-        const p = payloadStart + Math.floor(((avail - PROBE) * k) / 9);
-        const n = await readAt(fh, tmpProbe, 0, PROBE, p);
-        if (n > 0) h.update(tmpProbe.subarray(0, n));
+    } else {
+      const EDGE = 16384;
+      const WIN = 8192;
+      const tmpEdge = Buffer.allocUnsafe(EDGE);
+      const tmpWin = Buffer.allocUnsafe(WIN);
+      const nStart = await readAt(fh, tmpEdge, 0, Math.min(EDGE, avail), payloadStart);
+      if (nStart > 0) h.update(tmpEdge.subarray(0, nStart));
+      const nEnd = await readAt(fh, tmpEdge, 0, Math.min(EDGE, avail), payloadEnd - Math.min(EDGE, avail));
+      if (nEnd > 0) h.update(tmpEdge.subarray(0, nEnd));
+      const WINDOWS = 32;
+      const span = Math.max(1, avail - WIN);
+      for (let k = 0; k < WINDOWS; k++) {
+        const p = payloadStart + Math.floor((span * (k + 0.5)) / WINDOWS);
+        const n = await readAt(fh, tmpWin, 0, Math.min(WIN, payloadEnd - p), p);
+        if (n > 0) h.update(tmpWin.subarray(0, n));
       }
     }
-    return 'enc1:' + h.digest('hex').slice(0, 24);
+    return 'enc2:' + h.digest('hex').slice(0, 24);
   } catch {
     return null;
   } finally {
@@ -667,13 +1183,14 @@ async function readAt(fh, buf, offset, length, position) {
 }
 
 // ---------------------------------------------------------------------------
-// AIFF -> WAV transcode (playback only; the library file is never touched)
+// AIFF / W64 -> WAV transcode (playback only; the library file is never touched)
 // ---------------------------------------------------------------------------
 async function aiffToWav(pcm, destPath) {
-  const bytesPerSample = Math.max(1, Math.round(pcm.blockAlign / Math.max(1, pcm.channels)));
-  const blockAlign = bytesPerSample * pcm.channels;
-  const frames = pcm.frames;
+  const valid = validatePcmForDecode(pcm);
+  if (!valid) throw new Error('invalid-pcm-for-transcode');
+  const { bytesPerSample, blockAlign, frames, channels, sampleRate, isFloat, bigEndian, dataOffset } = valid;
   const dataBytes = frames * blockAlign;
+  if (dataBytes > 0xFFFFFFFF - 36) throw new Error('wav-exceeds-4gb-limit');
 
   const header = Buffer.alloc(44);
   header.write('RIFF', 0, 'latin1');
@@ -681,10 +1198,10 @@ async function aiffToWav(pcm, destPath) {
   header.write('WAVE', 8, 'latin1');
   header.write('fmt ', 12, 'latin1');
   header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(pcm.isFloat ? 3 : 1, 20);
-  header.writeUInt16LE(pcm.channels, 22);
-  header.writeUInt32LE(pcm.sampleRate, 24);
-  header.writeUInt32LE(pcm.sampleRate * blockAlign, 28);
+  header.writeUInt16LE(isFloat ? 3 : 1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(Math.round(sampleRate), 24);
+  header.writeUInt32LE(Math.round(sampleRate) * blockAlign, 28);
   header.writeUInt16LE(blockAlign, 32);
   header.writeUInt16LE(bytesPerSample * 8, 34);
   header.write('data', 36, 'latin1');
@@ -693,25 +1210,16 @@ async function aiffToWav(pcm, destPath) {
   await fsp.mkdir(path.dirname(destPath), { recursive: true });
 
   const fh = await fsp.open(pcm.path, 'r');
-  const out = fs.createWriteStream(destPath);
-  let outErr = null;
-  out.on('error', (e) => { outErr = e; });
-  const write = (chunk) => new Promise((res, rej) => {
-    if (outErr) return rej(outErr);
-    if (out.write(chunk)) return res();
-    const onErr = (e) => { out.removeListener('drain', onDrain); rej(e); };
-    const onDrain = () => { out.removeListener('error', onErr); res(); };
-    out.once('error', onErr);
-    out.once('drain', onDrain);
-  });
+  const writer = createSafeFileWriter(destPath);
+  let ok = false;
   try {
-    await write(header);
+    await writer.write(header);
 
     const chunkFrames = Math.max(1, Math.floor((1 << 20) / blockAlign));
     const buf = Buffer.allocUnsafe(chunkFrames * blockAlign);
-    let pos = pcm.dataOffset;
+    let pos = dataOffset;
     let remaining = dataBytes;
-    const bigEndian = pcm.bigEndian && !pcm.isFloat;
+    const isAiffSigned8 = !isFloat && bytesPerSample === 1 && (pcm.container === 'AIFF' || pcm.container === 'AIFC');
 
     while (remaining > 0) {
       const wantFrames = Math.min(chunkFrames, Math.floor(remaining / blockAlign));
@@ -720,36 +1228,33 @@ async function aiffToWav(pcm, destPath) {
       const n = await readAt(fh, buf, 0, want, pos);
       if (!n || n <= 0) break;
       const framesRead = Math.floor(n / blockAlign);
-      const slice = buf.subarray(0, framesRead * blockAlign);
+      const outBuf = Buffer.from(buf.subarray(0, framesRead * blockAlign));
 
-      if (bytesPerSample === 1) {
-        for (let i = 0; i < slice.length; i++) slice[i] = (slice[i] + 128) & 0xff;
-        await write(Buffer.from(slice));
-      } else if (bytesPerSample === 2 && bigEndian) {
-        for (let i = 0; i < slice.length; i += 2) { const t = slice[i]; slice[i] = slice[i + 1]; slice[i + 1] = t; }
-        await write(Buffer.from(slice));
-      } else if (bytesPerSample === 3 && bigEndian) {
-        for (let i = 0; i < slice.length; i += 3) {
-          const t = slice[i]; slice[i] = slice[i + 2]; slice[i + 2] = t;
+      if (isAiffSigned8) {
+        for (let i = 0; i < outBuf.length; i++) outBuf[i] = (outBuf[i] + 128) & 0xff;
+      } else if (bigEndian && bytesPerSample === 2) {
+        outBuf.swap16();
+      } else if (bigEndian && bytesPerSample === 3) {
+        for (let i = 0; i < outBuf.length; i += 3) {
+          const t = outBuf[i]; outBuf[i] = outBuf[i + 2]; outBuf[i + 2] = t;
         }
-        await write(Buffer.from(slice));
-      } else if (bytesPerSample === 4 && bigEndian) {
-        for (let i = 0; i < slice.length; i += 4) {
-          const t0 = slice[i], t1 = slice[i + 1];
-          slice[i] = slice[i + 3]; slice[i + 1] = slice[i + 2];
-          slice[i + 2] = t1; slice[i + 3] = t0;
-        }
-        await write(Buffer.from(slice));
-      } else {
-        await write(Buffer.from(slice));
+      } else if (bigEndian && bytesPerSample === 4) {
+        // 含大端 IEEE Float fl32 与 32-bit int
+        outBuf.swap32();
+      } else if (bigEndian && bytesPerSample === 8) {
+        // 大端 IEEE Float fl64
+        outBuf.swap64();
       }
 
+      await writer.write(outBuf);
       pos += framesRead * blockAlign;
       remaining -= framesRead * blockAlign;
     }
+    await writer.finish();
+    ok = true;
   } finally {
-    await new Promise((res) => out.end(res));
     await fh.close().catch(() => {});
+    if (!ok) await writer.abortAndCleanup();
   }
 
   return destPath;
@@ -761,27 +1266,26 @@ async function aiffToWav(pcm, destPath) {
 /**
  * Read only the frames inside [startSec, endSec) and reduce them to `cols`
  * min/max columns. Used when the user zooms past the 320 bins/s envelope.
- * @returns {Promise<{channels:number, cols:number, data:Int16Array,
- *                    startSec:number, endSec:number, stride:number}|null>}
+ * 3.7.0 流式全扫描（≤128MB 窗口 stride=1 绝不跳读漏峰；超长窗口按每列均布子块保包络）。
  */
 async function readWindow(pcm, startSec, endSec, cols) {
-  if (!pcm || !pcm.path || !pcm.blockAlign || !pcm.dataSize) return null;
+  const valid = validatePcmForDecode(pcm);
+  if (!valid || !pcm.path) return null;
   const {
     dataOffset, dataSize, sampleRate, channels, blockAlign,
-    isFloat, bigEndian, container: containerName
-  } = pcm;
+    bytesPerSample, isFloat, bigEndian
+  } = valid;
 
-  const bytesPerSample = Math.max(1, Math.round(blockAlign / Math.max(1, channels)));
   const is8bitUnsigned = !isFloat && bytesPerSample === 1 && !bigEndian &&
-                         containerName !== 'AIFF' && containerName !== 'AIFC';
+                         pcm.container !== 'AIFF' && pcm.container !== 'AIFC';
   const reader = decodeSampleReader(pcm, blockAlign, channels, bytesPerSample,
                                     isFloat, bigEndian, is8bitUnsigned);
   const chCount = Math.min(Math.max(1, channels), 8);
-  const sr = sampleRate || 48000;
-  const totalFrames = Math.max(1, Math.floor(dataSize / blockAlign));
+  const sr = sampleRate;
+  const totalFrames = valid.frames;
 
-  let a = Math.floor(Math.max(0, startSec || 0) * sr);
-  let b = Math.ceil((endSec || 0) * sr);
+  let a = Math.floor(Math.max(0, Number(startSec) || 0) * sr);
+  let b = Math.ceil((Number(endSec) || 0) * sr);
   if (b <= a) b = a + 1;
   if (a > totalFrames - 1) a = totalFrames - 1;
   if (b > totalFrames) b = totalFrames;
@@ -792,42 +1296,75 @@ async function readWindow(pcm, startSec, endSec, cols) {
   for (let i = 0; i < data.length; i += 2) data[i] = 32767;
   for (let i = 1; i < data.length; i += 2) data[i] = -32768;
 
-  // Cap one request at ~12 MB of file data; beyond that, sample with a stride.
-  const MAX_BYTES = 12 << 20;
-  const maxFrames = Math.max(1, Math.floor(MAX_BYTES / blockAlign));
-  const stride = nFrames > maxFrames ? Math.ceil(nFrames / maxFrames) : 1;
-  const wantFrames = Math.ceil(nFrames / stride);
+  // ≤128 MB 窗口按 2 MB 分块全帧流式扫描，保留 100% 瞬态峰值包络，不跳读漏峰
+  const MAX_FULL_BYTES = 128 << 20;
+  const windowBytes = nFrames * blockAlign;
   const framesPerCol = nFrames / outCols;
-
-  const chunkFrames = Math.min(wantFrames, Math.max(1, Math.floor((1 << 20) / blockAlign)));
-  const buf = Buffer.allocUnsafe(chunkFrames * blockAlign);
-
   const fh = await fsp.open(pcm.path, 'r').catch(() => null);
   if (!fh) return null;
-  let emitted = 0;
-  let pos = dataOffset + a * blockAlign;
+
+  let stride = 1;
   try {
-    while (emitted < wantFrames) {
-      const take = Math.min(chunkFrames, wantFrames - emitted);
-      const n = await readAt(fh, buf, 0, take * blockAlign, pos);
-      const got = Math.floor(n / blockAlign);
-      if (got <= 0) break;
-      for (let f = 0; f < got; f++) {
-        const gpos = (emitted + f) * stride;
-        let col = (gpos / framesPerCol) | 0;
-        if (col >= outCols) col = outCols - 1;
-        const base = f * channels;
-        for (let c = 0; c < chCount; c++) {
-          let v = reader(buf, base + c);
-          if (v > 1) v = 1; else if (v < -1) v = -1;
-          const q = (v * 32767) | 0;
-          const o = col * chCount * 2 + c * 2;
-          if (q < data[o]) data[o] = q;
-          if (q > data[o + 1]) data[o + 1] = q;
+    if (windowBytes <= MAX_FULL_BYTES) {
+      const chunkFrames = Math.min(nFrames, Math.max(1, Math.floor((2 << 20) / blockAlign)));
+      const buf = Buffer.allocUnsafe(chunkFrames * blockAlign);
+      let done = 0;
+      let pos = dataOffset + a * blockAlign;
+      while (done < nFrames) {
+        const take = Math.min(chunkFrames, nFrames - done);
+        const n = await readAt(fh, buf, 0, take * blockAlign, pos);
+        const got = Math.floor(n / blockAlign);
+        if (got <= 0) break;
+        for (let f = 0; f < got; f++) {
+          let col = ((done + f) / framesPerCol) | 0;
+          if (col >= outCols) col = outCols - 1;
+          const base = f * channels;
+          for (let c = 0; c < chCount; c++) {
+            let v = reader(buf, base + c);
+            if (!Number.isFinite(v)) v = 0;
+            if (v > 1) v = 1; else if (v < -1) v = -1;
+            const q = (v * 32767) | 0;
+            const o = col * chCount * 2 + c * 2;
+            if (q < data[o]) data[o] = q;
+            if (q > data[o + 1]) data[o + 1] = q;
+          }
+        }
+        done += got;
+        pos += got * blockAlign;
+      }
+    } else {
+      // 超大窗口（>128 MB）：对每一列均匀采样多段连续微窗口（每列取样覆盖，不出现整段多秒盲区）
+      const maxFramesBudget = Math.max(outCols, Math.floor(MAX_FULL_BYTES / blockAlign));
+      stride = Math.max(1, Math.ceil(nFrames / maxFramesBudget));
+      const framesPerColSampled = Math.max(1, Math.floor(maxFramesBudget / outCols));
+      const buf = Buffer.allocUnsafe(Math.min(framesPerColSampled, Math.max(1, Math.floor((1 << 20) / blockAlign))) * blockAlign);
+      for (let col = 0; col < outCols; col++) {
+        const colStart = a + Math.floor(col * framesPerCol);
+        const colEnd = Math.min(b, a + Math.ceil((col + 1) * framesPerCol));
+        const colSpan = Math.max(1, colEnd - colStart);
+        const takeTotal = Math.min(colSpan, Math.floor(buf.length / blockAlign));
+        const subBlocks = Math.min(4, takeTotal);
+        const perBlock = Math.max(1, Math.floor(takeTotal / subBlocks));
+        for (let sb = 0; sb < subBlocks; sb++) {
+          const offsetInCol = Math.floor((colSpan * sb) / subBlocks);
+          const fStart = Math.min(colEnd - 1, colStart + offsetInCol);
+          const count = Math.min(perBlock, colEnd - fStart);
+          const n = await readAt(fh, buf, 0, count * blockAlign, dataOffset + fStart * blockAlign);
+          const got = Math.floor(n / blockAlign);
+          for (let f = 0; f < got; f++) {
+            const base = f * channels;
+            for (let c = 0; c < chCount; c++) {
+              let v = reader(buf, base + c);
+              if (!Number.isFinite(v)) v = 0;
+              if (v > 1) v = 1; else if (v < -1) v = -1;
+              const q = (v * 32767) | 0;
+              const o = col * chCount * 2 + c * 2;
+              if (q < data[o]) data[o] = q;
+              if (q > data[o + 1]) data[o + 1] = q;
+            }
+          }
         }
       }
-      emitted += got;
-      pos += got * stride * blockAlign;
     }
   } finally {
     await fh.close().catch(() => {});
@@ -877,23 +1414,38 @@ function decodeId3Text(buf, start, len) {
   if (n <= 0) return '';
   let s = '';
   if (enc === 1) {
-    // UTF-16 with BOM
-    const be = !(n >= 2 && buf[body] === 0xff && buf[body + 1] === 0xfe);
-    s = buf.toString(be ? 'utf16le' : 'utf16le', body, body + n);
-    // Node only has utf16le: byte-swap for BE payloads.
-    if (be) {
-      const copy = Buffer.from(buf.subarray(body, body + n));
+    // UTF-16 with BOM: 先校验 BOM 并截断到偶数长度再 swap16，彻底防止奇数长度抛 ERR_INVALID_BUFFER_SIZE
+    let off = body;
+    let rem = n;
+    let be = false;
+    if (rem >= 2 && buf[off] === 0xff && buf[off + 1] === 0xfe) {
+      be = false; off += 2; rem -= 2;
+    } else if (rem >= 2 && buf[off] === 0xfe && buf[off + 1] === 0xff) {
+      be = true; off += 2; rem -= 2;
+    } else {
+      be = true;
+    }
+    const evenLen = rem & ~1;
+    if (evenLen > 0) {
+      if (be) {
+        const copy = Buffer.from(buf.subarray(off, off + evenLen));
+        copy.swap16();
+        s = copy.toString('utf16le');
+      } else {
+        s = buf.toString('utf16le', off, off + evenLen);
+      }
+    }
+  } else if (enc === 2) {
+    const evenLen = n & ~1;
+    if (evenLen > 0) {
+      const copy = Buffer.from(buf.subarray(body, body + evenLen));
       copy.swap16();
       s = copy.toString('utf16le');
     }
-  } else if (enc === 2) {
-    const copy = Buffer.from(buf.subarray(body, body + n));
-    if (copy.length % 2 === 0) copy.swap16();
-    s = copy.toString('utf16le');
   } else if (enc === 3) {
     s = buf.toString('utf8', body, body + n);
   } else {
-    s = buf.toString('latin1', body, body + n);
+    s = decodeMetaBytes(buf, body, n);
   }
   return trimNul(s.replace(/\u0000/g, ' '));
 }
@@ -1022,42 +1574,69 @@ function parseInfoList(buf, off, size) {
     const id = latin1(buf, p, 4);
     const sz = buf.readUInt32LE(p + 4);
     if (sz < 0 || p + 8 + sz > end) break;
-    const raw = buf.subarray(p + 8, p + 8 + sz);
-    const utf = trimNul(raw.toString('utf8'));
-    const val = utf.includes('\uFFFD') ? trimNul(raw.toString('latin1')) : utf;
+    const val = trimNul(decodeMetaBytes(buf, p + 8, sz));
     if (val) rows.push([names[id] || id, val]);
     p += 8 + sz + (sz & 1);
   }
   return rows;
 }
 
-function parseBext(buf, off, size) {
-  if (size < 256) return [];
-  // 有些库（例如 BOOM）会在日期/作者字段里写进 \0 和 0x80 之类不可打印字节，
-  // 直接显示会变成一串方块，这里统一只保留可打印字符。
+function parseBextRaw(buf, off, size) {
+  if (size < 256 || off + 256 > buf.length) return null;
   const printable = (str) => {
     let out = '';
     for (let i = 0; i < str.length; i++) {
       const c = str.charCodeAt(i);
-      if (c >= 32 && c !== 127) out += str[i];
+      if (c >= 32 && !(c >= 127 && c <= 159)) out += str[i];
     }
     return out.replace(/\s+/g, ' ').trim();
   };
-  const s = (from, len) => printable(trimNul(latin1(buf, off + from, len)));
-  const desc = printable(trimNul(latin1(buf, off, 256)));
-  const orig = s(256, 32);
-  const origRef = s(288, 32);
-  const date = s(320, 10);
-  const time = s(330, 8);
-  const timeRefLow = buf.readUInt32LE(off + 338);
-  const timeRefHigh = size >= 348 ? buf.readUInt32LE(off + 342) : 0;
-  const version = size >= 348 ? buf.readUInt16LE(off + 346) : 0;
+  const s = (from, len) => (off + from < buf.length ? printable(trimNul(decodeMetaBytes(buf, off + from, Math.min(len, buf.length - (off + from))))) : '');
+  const description = s(0, 256);
+  const originator = s(256, 32);
+  const originatorReference = s(288, 32);
+  const originationDate = s(320, 10);
+  const originationTime = s(330, 8);
+  const timeRefLow = (size >= 342 && off + 342 <= buf.length) ? buf.readUInt32LE(off + 338) : 0;
+  const timeRefHigh = (size >= 346 && off + 346 <= buf.length) ? buf.readUInt32LE(off + 342) : 0;
+  const timeRefSamples = timeRefHigh * 4294967296 + timeRefLow;
+  const version = (size >= 348 && off + 348 <= buf.length) ? buf.readUInt16LE(off + 346) : 0;
+  const umidBuf = (size >= 412 && off + 412 <= buf.length) ? Buffer.from(buf.subarray(off + 348, off + 412)) : null;
+  const loudnessBuf = (size >= 422 && off + 422 <= buf.length) ? Buffer.from(buf.subarray(off + 412, off + 422)) : null;
+  const codingHistory = (size > 602 && off + 602 < buf.length)
+    ? trimNul(decodeMetaBytes(buf, off + 602, Math.min(size - 602, buf.length - (off + 602)))).trim()
+    : '';
+  return {
+    description,
+    originator,
+    originatorReference,
+    originationDate,
+    originationTime,
+    timeRefLow,
+    timeRefHigh,
+    timeRefSamples,
+    version,
+    umidBuf,
+    loudnessBuf,
+    codingHistory
+  };
+}
+
+function parseBext(buf, off, size) {
+  if (size < 256) return [];
+  const raw = parseBextRaw(buf, off, size);
+  if (!raw) return [];
+  const printable = (str) => {
+    let out = '';
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      if (c >= 32 && !(c >= 127 && c <= 159)) out += str[i];
+    }
+    return out.replace(/\s+/g, ' ').trim();
+  };
   const umid = size >= 412 ? latin1(buf, off + 348, 64) : '';
-  // bext 的固定头到 602 字节为止：UMID(64) + 响度五元组(10) + 保留(180)。
-  // 编码历史在 602 之后，长度不固定，要读到块尾。旧文件（version 0/1）没有响度字段。
-  const coding = size > 602 ? latin1(buf, off + 602, size - 602) : '';
   let loudness = null;
-  if (version >= 2 && size >= 422) {
+  if (raw.version >= 2 && size >= 422) {
     const lv = buf.readInt16LE(off + 412);
     const lr = buf.readInt16LE(off + 414);
     const peak = buf.readInt16LE(off + 416);
@@ -1067,32 +1646,270 @@ function parseBext(buf, off, size) {
   }
 
   const rows = [];
-  if (desc) rows.push(['描述', desc]);
-  if (orig) rows.push(['制作者', orig]);
-  if (origRef) rows.push(['引用', origRef]);
-  if (/\d/.test(date) || /\d/.test(time)) rows.push(['原始时间', `${date} ${time}`.trim()]);
-  const frames = timeRefHigh * 4294967296 + timeRefLow;
-  if (frames) rows.push(['时间参考', `${frames} 帧 = ${(frames / 48000).toFixed(3)} s (48k)`]);
-  if (version) rows.push(['bext 版本', String(version)]);
+  if (raw.description) rows.push(['描述', raw.description]);
+  if (raw.originator) rows.push(['制作者', raw.originator]);
+  if (raw.originatorReference) rows.push(['引用', raw.originatorReference]);
+  if (/\d/.test(raw.originationDate) || /\d/.test(raw.originationTime)) rows.push(['原始时间', `${raw.originationDate} ${raw.originationTime}`.trim()]);
+  if (raw.timeRefSamples) rows.push(['时间参考', `${raw.timeRefSamples} 帧 = ${(raw.timeRefSamples / 48000).toFixed(3)} s (48k)`]);
+  if (raw.version) rows.push(['bext 版本', String(raw.version)]);
   if (umid && /[^\u0000\s]/.test(umid)) rows.push(['UMID', printable(umid)]);
-  const codingText = coding ? printable(coding.replace(/\r?\n/g, ' ')).slice(0, 400) : '';
+  const codingText = raw.codingHistory ? printable(raw.codingHistory.replace(/\r?\n/g, ' ')).slice(0, 400) : '';
   if (loudness) rows.push(['响度', loudness]);
   if (codingText) rows.push(['编码历史', codingText]);
   return rows;
 }
 
-/** 极简 XML → 扁平键值（sound 素材里的 iXML 都是浅层结构，够用） */
-function parseXmlFlat(text, maxRows = 40) {
+function unescapeXmlText(s) {
+  return String(s || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .trim();
+}
+
+function parseIxmlStructured(text) {
+  const clean = String(text || '').replace(/<\?xml[^>]*\?>/i, '').trim();
+  const ucs = {};
+  let syncPointSamples = null;
+  const ucsMatch = clean.match(/<UCS\b[^>]*>([\s\S]*?)<\/UCS>/i);
+  if (ucsMatch) {
+    const inner = ucsMatch[1];
+    const re = /<([A-Za-z_][\w.:-]*)(?:\s[^>]*)?>([^<]*)<\/\1>/g;
+    let m;
+    while ((m = re.exec(inner))) {
+      const k = m[1];
+      const v = unescapeXmlText(m[2]);
+      if (!v) continue;
+      if (/^CatID$/i.test(k)) ucs.catId = v;
+      else if (/^Category$/i.test(k)) ucs.category = v;
+      else if (/^SubCategory$/i.test(k)) ucs.subCategory = v;
+      else if (/^CategoryFull$/i.test(k)) ucs.categoryFull = v;
+      else if (/^FXName$/i.test(k)) ucs.fxName = v;
+      else if (/^VendorCategory$/i.test(k)) ucs.vendorCategory = v;
+      else if (/^Keywords$/i.test(k)) ucs.keywords = v;
+      else if (/^Designer$/i.test(k)) ucs.designer = v;
+      else if (/^Library$/i.test(k)) ucs.library = v;
+    }
+  }
+  const spMatch = clean.match(/<SYNC_POINT\b[^>]*>([\s\S]*?)<\/SYNC_POINT>/i);
+  if (spMatch) {
+    const lowM = spMatch[1].match(/<SYNC_POINT_LOW[^>]*>\s*(\d+)\s*<\/SYNC_POINT_LOW>/i);
+    const hiM = spMatch[1].match(/<SYNC_POINT_HIGH[^>]*>\s*(\d+)\s*<\/SYNC_POINT_HIGH>/i);
+    if (lowM) {
+      const lo = Number(lowM[1]) || 0;
+      const hi = hiM ? (Number(hiM[1]) || 0) : 0;
+      const total = hi * 4294967296 + lo;
+      if (Number.isFinite(total) && total >= 0) syncPointSamples = total;
+    }
+  }
+  return { ucs: Object.keys(ucs).length ? ucs : null, syncPointSamples };
+}
+
+/** 极简 XML → 扁平键值（支持嵌套 <UCS> 与 <SYNC_POINT_LIST> 标准节点提取） */
+function parseXmlFlat(text, maxRows = 56) {
   const rows = [];
-  const clean = text.replace(/<\?xml[^>]*\?>/i, '').trim();
+  const clean = String(text || '').replace(/<\?xml[^>]*\?>/i, '').trim();
+  const structured = parseIxmlStructured(clean);
+  if (structured.ucs) {
+    const u = structured.ucs;
+    if (u.catId) rows.push(['UCS CatID', u.catId]);
+    if (u.category) rows.push(['UCS Category', u.category]);
+    if (u.subCategory) rows.push(['UCS SubCategory', u.subCategory]);
+    if (u.fxName) rows.push(['UCS FXName', u.fxName]);
+    if (u.keywords) rows.push(['UCS Keywords', u.keywords]);
+    if (u.designer) rows.push(['UCS Designer', u.designer]);
+    if (u.library) rows.push(['UCS Library', u.library]);
+  }
+  if (structured.syncPointSamples != null) {
+    rows.push(['Sync Point', `${structured.syncPointSamples} samples`]);
+  }
+  const stripped = clean
+    .replace(/<UCS\b[^>]*>[\s\S]*?<\/UCS>/gi, '')
+    .replace(/<SYNC_POINT_LIST\b[^>]*>[\s\S]*?<\/SYNC_POINT_LIST>/gi, '');
   const re = /<([A-Za-z_][\w.:-]*)(?:\s[^>]*)?>([^<]*)<\/\1>/g;
+  const seen = new Set(rows.map(([k, v]) => `${k}=${v}`));
   let m;
-  while ((m = re.exec(clean)) && rows.length < maxRows) {
+  while ((m = re.exec(stripped)) && rows.length < maxRows) {
     const tag = m[1];
-    const val = m[2].trim();
-    if (val) rows.push([tag, val]);
+    const val = unescapeXmlText(m[2]);
+    if (val && !seen.has(`${tag}=${val}`)) {
+      seen.add(`${tag}=${val}`);
+      rows.push([tag, val]);
+    }
   }
   return rows;
+}
+
+/** 3.7.0 Phase 3: WAV cue 块与 LIST adtl (labl / note / ltxt) 标记与区域解析 */
+function parseWavCueChunk(buf, off = 0, size = buf.length) {
+  const pts = [];
+  const end = Math.min(buf.length, off + size);
+  if (end - off < 4) return pts;
+  const count = Math.min(4096, buf.readUInt32LE(off));
+  let p = off + 4;
+  for (let i = 0; i < count && p + 24 <= end; i++, p += 24) {
+    const id = buf.readUInt32LE(p);
+    const position = buf.readUInt32LE(p + 4);
+    const fccChunk = latin1(buf, p + 8, 4);
+    const sampleOffset = buf.readUInt32LE(p + 20);
+    const frame = sampleOffset > 0 ? sampleOffset : position;
+    pts.push({ id, position, fccChunk, sampleOffset, frame });
+  }
+  return pts;
+}
+
+function parseAdtlList(buf, off = 0, size = buf.length) {
+  const labels = new Map();
+  const notes = new Map();
+  const regions = new Map();
+  const end = Math.min(buf.length, off + size);
+  if (end - off < 4) return { labels, notes, regions };
+  if (latin1(buf, off, 4).toLowerCase() !== 'adtl') return { labels, notes, regions };
+  let p = off + 4;
+  while (p + 8 <= end) {
+    const subId = latin1(buf, p, 4).toLowerCase();
+    const sz = buf.readUInt32LE(p + 4);
+    if (sz < 0 || p + 8 + sz > end) break;
+    const body = p + 8;
+    if ((subId === 'labl' || subId === 'note') && sz >= 4) {
+      const cueId = buf.readUInt32LE(body);
+      const txt = trimNul(decodeMetaBytes(buf, body + 4, sz - 4)).trim();
+      if (txt) {
+        if (subId === 'labl') labels.set(cueId, txt);
+        else notes.set(cueId, txt);
+      }
+    } else if (subId === 'ltxt' && sz >= 20) {
+      const cueId = buf.readUInt32LE(body);
+      const sampleLength = buf.readUInt32LE(body + 4);
+      const purpose = latin1(buf, body + 8, 4);
+      const txt = sz > 20 ? trimNul(decodeMetaBytes(buf, body + 20, sz - 20)).trim() : '';
+      regions.set(cueId, { sampleLength, purpose, text: txt });
+    }
+    p = body + sz + (sz & 1);
+  }
+  return { labels, notes, regions };
+}
+
+function combineWavCues(cuePoints, adtlList, sampleRate) {
+  if (!Array.isArray(cuePoints) || !cuePoints.length) return [];
+  const sr = Number(sampleRate) > 0 ? Number(sampleRate) : 48000;
+  const labels = new Map();
+  const notes = new Map();
+  const regions = new Map();
+  for (const a of (Array.isArray(adtlList) ? adtlList : [adtlList])) {
+    if (!a) continue;
+    for (const [k, v] of (a.labels || [])) if (!labels.has(k)) labels.set(k, v);
+    for (const [k, v] of (a.notes || [])) if (!notes.has(k)) notes.set(k, v);
+    for (const [k, v] of (a.regions || [])) if (!regions.has(k)) regions.set(k, v);
+  }
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < cuePoints.length; i++) {
+    const pt = cuePoints[i];
+    const rgn = regions.get(pt.id) || null;
+    const sampleLength = rgn && Number(rgn.sampleLength) > 0 ? Number(rgn.sampleLength) : 0;
+    const startSec = Math.max(0, pt.frame / sr);
+    const endSec = sampleLength > 0 ? Math.max(startSec, (pt.frame + sampleLength) / sr) : startSec;
+    const label = labels.get(pt.id) || (rgn && rgn.text) || notes.get(pt.id) || `Cue ${i + 1}`;
+    const note = notes.get(pt.id) || '';
+    const sig = `${pt.frame}|${sampleLength}|${label}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    out.push({
+      id: pt.id,
+      sampleOffset: pt.frame,
+      sampleLength,
+      startSec,
+      endSec,
+      isRegion: sampleLength > 0,
+      label,
+      note
+    });
+  }
+  out.sort((a, b) => (a.startSec - b.startSec) || (a.id - b.id));
+  return out;
+}
+
+async function readWavCues(filePath, sampleRateHint = 0) {
+  let fh = null;
+  try {
+    fh = await fsp.open(filePath, 'r');
+    const st = await fh.stat();
+    if (!st.isFile() || st.size < 20) return { ok: false, cues: [] };
+    const h12 = Buffer.alloc(12);
+    if (await readAt(fh, h12, 0, 12, 0) < 12) return { ok: false, cues: [] };
+    const magic = latin1(h12, 0, 4);
+    if ((magic !== 'RIFF' && magic !== 'RF64' && magic !== 'BW64') || latin1(h12, 8, 4) !== 'WAVE') {
+      return { ok: false, cues: [] };
+    }
+    let sr = Number(sampleRateHint) > 0 ? Number(sampleRateHint) : 0;
+    let ds64DataSize = 0;
+    const cuePoints = [];
+    const adtls = [];
+    let bwf = null;
+    let ixmlMeta = null;
+
+    const hdr = Buffer.alloc(8);
+    let pos = 12;
+    let guard = 0;
+    while (pos + 8 <= st.size && guard++ < 512) {
+      if (await readAt(fh, hdr, 0, 8, pos) < 8) break;
+      const id = latin1(hdr, 0, 4);
+      let sz = hdr.readUInt32LE(4);
+      const body = pos + 8;
+      if (id === 'ds64' && sz >= 24 && sz <= 4096 && body + sz <= st.size) {
+        const b = Buffer.alloc(sz);
+        if (await readAt(fh, b, 0, sz, body) >= 24) {
+          ds64DataSize = b.readUInt32LE(12) * 4294967296 + b.readUInt32LE(8);
+        }
+      } else if (id === 'fmt ' && !sr && sz >= 16 && sz <= 4096 && body + 16 <= st.size) {
+        const b = Buffer.alloc(Math.min(sz, 64));
+        const got = await readAt(fh, b, 0, b.length, body);
+        const fmt = parseFmtChunk(b, 0, got);
+        if (fmt && fmt.sampleRate > 0) sr = fmt.sampleRate;
+      } else if (id === 'cue ' && sz >= 4 && sz <= (4 << 20) && body + sz <= st.size) {
+        const b = Buffer.alloc(sz);
+        const got = await readAt(fh, b, 0, sz, body);
+        cuePoints.push(...parseWavCueChunk(b, 0, got));
+      } else if (id === 'LIST' && sz >= 4 && sz <= (4 << 20) && body + sz <= st.size) {
+        const tag4 = Buffer.alloc(4);
+        if (await readAt(fh, tag4, 0, 4, body) === 4 && latin1(tag4, 0, 4).toLowerCase() === 'adtl') {
+          const b = Buffer.alloc(sz);
+          const got = await readAt(fh, b, 0, sz, body);
+          adtls.push(parseAdtlList(b, 0, got));
+        }
+      } else if (id === 'bext' && sz >= 256 && sz <= (2 << 20) && body + sz <= st.size) {
+        const b = Buffer.alloc(sz);
+        const got = await readAt(fh, b, 0, sz, body);
+        bwf = parseBextRaw(b, 0, got);
+      } else if ((id === 'iXML' || id === 'ixml') && sz > 0 && sz <= (4 << 20) && body + sz <= st.size) {
+        const b = Buffer.alloc(sz);
+        const got = await readAt(fh, b, 0, sz, body);
+        ixmlMeta = parseIxmlStructured(b.subarray(0, got).toString('utf8'));
+      }
+      if (id === 'data' && sz === 0xffffffff && ds64DataSize > 0) sz = ds64DataSize;
+      if (sz === 0xffffffff || sz < 0 || body + sz > st.size + 2) break;
+      pos = body + sz + (sz & 1);
+    }
+    const effSr = sr > 0 ? sr : 48000;
+    const cues = combineWavCues(cuePoints, adtls, effSr);
+    const syncSamples = ixmlMeta && ixmlMeta.syncPointSamples != null ? ixmlMeta.syncPointSamples : null;
+    return {
+      ok: true,
+      sampleRate: effSr,
+      cues,
+      bwf,
+      ucs: ixmlMeta ? ixmlMeta.ucs : null,
+      syncPointSamples: syncSamples,
+      syncPointSec: syncSamples != null ? syncSamples / effSr : null
+    };
+  } catch {
+    return { ok: false, cues: [] };
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
 }
 
 function parseXmpFlat(text, maxRows = 24) {
@@ -1436,9 +2253,24 @@ async function readTags(filePath, sliceBytes = 4 << 20, opts = null) {
     const form = latin1(buf, 0, 4) === 'FORM';
 
     if (riff) {
-      const want = new Set(['bext', 'iXML', 'ixml', 'LIST', 'id3 ', 'ID3 ', 'XMP ', 'XMP_']);
+      const want = new Set(['bext', 'iXML', 'ixml', 'LIST', 'cue ', 'id3 ', 'ID3 ', 'XMP ', 'XMP_']);
       const chunks = skipTrailingChunks ? [] : await readContainerMetaChunks(filePath, false, new Set(['data', 'fmt ', 'JUNK', 'PAD ', 'FLLR']), want, maxChunkBytes);
-      const infoRows = [], bextGroups = [], ixmlRows = [], xmpRows = [], id3rows = [];
+      const infoRows = [], bextGroups = [], ixmlRows = [], xmpRows = [], id3rows = [], cuePoints = [], adtls = [];
+      let wavSr = 48000;
+      {
+        let fp = 12;
+        while (fp + 8 <= buf.length) {
+          const cid = latin1(buf, fp, 4);
+          const csz = buf.readUInt32LE(fp + 4);
+          if (cid === 'fmt ' && csz >= 16 && fp + 24 <= buf.length) {
+            const f = parseFmtChunk(buf, fp + 8, Math.min(csz, buf.length - (fp + 8)));
+            if (f && f.sampleRate > 0) wavSr = f.sampleRate;
+            break;
+          }
+          if (cid === 'data' || csz < 0) break;
+          fp += 8 + csz + (csz & 1);
+        }
+      }
       if (skipTrailingChunks) {
         let p = 12;
         while (p + 8 <= buf.length) {
@@ -1451,15 +2283,55 @@ async function readTags(filePath, sliceBytes = 4 << 20, opts = null) {
         }
       }
       for (const ch of chunks) {
-        if (ch.id === 'bext') bextGroups.push(...parseBext(ch.buf, 0, ch.buf.length));
-        else if (ch.id === 'iXML' || ch.id === 'ixml') ixmlRows.push(...parseXmlFlat(ch.buf.toString('utf8')));
-        else if (ch.id === 'LIST') infoRows.push(...parseInfoList(ch.buf, 0, ch.buf.length));
-        else if (ch.id === 'id3 ' || ch.id === 'ID3 ') {
+        if (ch.id === 'bext') {
+          bextGroups.push(...parseBext(ch.buf, 0, ch.buf.length));
+          const rawB = parseBextRaw(ch.buf, 0, ch.buf.length);
+          if (rawB && rawB.timeRefSamples > 0) flat.timeRefSamples = rawB.timeRefSamples;
+        } else if (ch.id === 'iXML' || ch.id === 'ixml') {
+          const xmlStr = ch.buf.toString('utf8');
+          ixmlRows.push(...parseXmlFlat(xmlStr));
+          const stIxml = parseIxmlStructured(xmlStr);
+          if (stIxml.syncPointSamples != null) {
+            flat.syncPointSamples = stIxml.syncPointSamples;
+            flat.syncPointSec = stIxml.syncPointSamples / wavSr;
+          }
+          if (stIxml.ucs) {
+            if (stIxml.ucs.catId && !flat.ucsCatId) flat.ucsCatId = stIxml.ucs.catId;
+            if (stIxml.ucs.category && !flat.genre) flat.genre = stIxml.ucs.category;
+            if (stIxml.ucs.subCategory && !flat.subCategory) flat.subCategory = stIxml.ucs.subCategory;
+            if (stIxml.ucs.fxName && !flat.title) flat.title = stIxml.ucs.fxName;
+            if (stIxml.ucs.keywords && !flat.keywords) flat.keywords = stIxml.ucs.keywords;
+            if (stIxml.ucs.designer && !flat.artist) flat.artist = stIxml.ucs.designer;
+            if (stIxml.ucs.library && !flat.album) flat.album = stIxml.ucs.library;
+          }
+        } else if (ch.id === 'cue ') {
+          cuePoints.push(...parseWavCueChunk(ch.buf, 0, ch.buf.length));
+        } else if (ch.id === 'LIST') {
+          if (ch.buf.length >= 4 && latin1(ch.buf, 0, 4).toLowerCase() === 'adtl') {
+            adtls.push(parseAdtlList(ch.buf, 0, ch.buf.length));
+          } else {
+            infoRows.push(...parseInfoList(ch.buf, 0, ch.buf.length));
+          }
+        } else if (ch.id === 'id3 ' || ch.id === 'ID3 ') {
           parseId3Frames(ch.buf, 0, ch.buf.length, {
             text: (label, val) => { if (val) id3rows.push([label, val]); },
             picture: (pic) => sink.picture(pic)
           });
         } else if (ch.id === 'XMP ' || ch.id === 'XMP_') xmpRows.push(...parseXmpFlat(ch.buf.toString('utf8')));
+      }
+      if (cuePoints.length) {
+        const cues = combineWavCues(cuePoints, adtls, wavSr);
+        if (cues.length) {
+          flat.cues = cues;
+          groups.push({
+            key: 'cue',
+            title: `WAV Cue / Regions (${cues.length})`,
+            rows: cues.slice(0, 32).map((c, idx) => [
+              c.label || `Cue ${idx + 1}`,
+              c.isRegion ? `${c.startSec.toFixed(3)}s – ${c.endSec.toFixed(3)}s` : `${c.startSec.toFixed(3)}s`
+            ])
+          });
+        }
       }
       if (id3rows.length) groups.push({ key: 'id3', title: 'ID3', rows: id3rows });
       if (bextGroups.length) groups.push({ key: 'bext', title: 'BWF bext', rows: bextGroups });
@@ -1689,32 +2561,33 @@ async function extractCover(filePath) {
  * @returns {Promise<{path:string, frames:number, bytes:number}|null>}
  */
 async function writeWavRegion(pcm, startSec, endSec, destPath) {
-  const sr = pcm.sampleRate | 0;
-  const channels = pcm.channels | 0;
-  const inBlock = pcm.blockAlign | 0;
-  if (!sr || !channels || !inBlock) return null;
-
-  const bytesPerSample = Math.max(1, Math.round(inBlock / channels));
-  const framesTotal = pcm.frames || Math.floor(pcm.dataSize / inBlock);
-  const from = Math.max(0, Math.min(framesTotal, Math.floor(Math.max(0, startSec) * sr)));
-  const to = Math.max(from, Math.min(framesTotal, Math.ceil(Math.max(0, endSec) * sr)));
+  const valid = validatePcmForDecode(pcm);
+  if (!valid || !pcm.path) return null;
+  const sr = Math.round(valid.sampleRate);
+  const channels = valid.channels;
+  const inBlock = valid.blockAlign;
+  const bytesPerSample = valid.bytesPerSample;
+  const framesTotal = valid.frames;
+  const from = Math.max(0, Math.min(framesTotal, Math.floor(Math.max(0, Number(startSec) || 0) * sr)));
+  const to = Math.max(from, Math.min(framesTotal, Math.ceil(Math.max(0, Number(endSec) || 0) * sr)));
   const frames = to - from;
   if (frames <= 0) return null;
 
-  const isFloat = !!pcm.isFloat;
+  const isFloat = valid.isFloat;
   const outBits = isFloat ? 32 : Math.min(32, Math.max(16, pcm.bitDepth || bytesPerSample * 8));
   const outBytes = outBits / 8;
   const outBlock = outBytes * channels;
   const dataBytes = frames * outBlock;
+  if (dataBytes > 0xFFFFFFFF - 36) return null;
 
-  // AIFF 8-bit is signed, WAV 8-bit is unsigned — decodeSampleReader needs to know.
-  const is8bitUnsigned = !isFloat && bytesPerSample === 1 && !pcm.bigEndian;
+  const is8bitUnsigned = !isFloat && bytesPerSample === 1 && !valid.bigEndian &&
+                         pcm.container !== 'AIFF' && pcm.container !== 'AIFC';
   const reader = decodeSampleReader(pcm, inBlock, channels, bytesPerSample,
-                                    isFloat, pcm.bigEndian, is8bitUnsigned);
+                                    isFloat, valid.bigEndian, is8bitUnsigned);
 
   // Bit-exact fast path: same integer width going out as coming in.
   const rawCopy = !isFloat && outBits === bytesPerSample * 8 && bytesPerSample >= 2;
-  const swapEndian = rawCopy && !!pcm.bigEndian;
+  const swapEndian = rawCopy && valid.bigEndian;
 
   const header = Buffer.alloc(44);
   header.write('RIFF', 0, 'latin1');
@@ -1733,33 +2606,21 @@ async function writeWavRegion(pcm, startSec, endSec, destPath) {
 
   await fsp.mkdir(path.dirname(destPath), { recursive: true });
   const fh = await fsp.open(pcm.path, 'r');
-  const out = fs.createWriteStream(destPath);
-  let outErr = null;
-  out.on('error', (e) => { outErr = e; });
-  const put = (chunk) => new Promise((res, rej) => {
-    if (outErr) return rej(outErr);
-    if (out.write(chunk)) return res();
-    const onErr = (e) => { out.removeListener('drain', onDrain); rej(e); };
-    const onDrain = () => { out.removeListener('error', onErr); res(); };
-    out.once('error', onErr);
-    out.once('drain', onDrain);
-  });
-
+  const writer = createSafeFileWriter(destPath);
   const chunkFrames = Math.max(1, Math.floor((1 << 20) / inBlock));
   const inBuf = Buffer.allocUnsafe(chunkFrames * inBlock);
-  let pos = pcm.dataOffset + from * inBlock;
+  let pos = valid.dataOffset + from * inBlock;
   let left = frames;
+  let ok = false;
 
   try {
-    await put(header);
+    await writer.write(header);
     while (left > 0) {
       const wantFrames = Math.min(chunkFrames, left);
       const n = await readAt(fh, inBuf, 0, wantFrames * inBlock, pos);
       const got = Math.floor(n / inBlock);
       if (got <= 0) break;
 
-      // 同宽整型直接搬字节：16/24/32 bit 的裁剪应该是逐位相同，
-      // 走一遍 float 只会引入 ±1 LSB 的舍入误差。
       if (rawCopy) {
         const outBuf = Buffer.from(inBuf.subarray(0, got * inBlock));
         if (swapEndian) {
@@ -1771,7 +2632,7 @@ async function writeWavRegion(pcm, startSec, endSec, destPath) {
             }
           }
         }
-        await put(outBuf);
+        await writer.write(outBuf);
         pos += got * inBlock;
         left -= got;
         continue;
@@ -1782,64 +2643,72 @@ async function writeWavRegion(pcm, startSec, endSec, destPath) {
       for (let f = 0; f < got; f++) {
         for (let c = 0; c < channels; c++) {
           let v = reader(inBuf, f * channels + c);
-          if (v > 1) v = 1; else if (v < -1) v = -1;
+          if (!Number.isFinite(v)) v = 0;
           if (isFloat) {
+            // 32-bit Float 取消 [-1, 1] 硬削波，保留 >0 dBFS 动态余量
             outBuf.writeFloatLE(v, o);
             o += 4;
-          } else if (outBytes === 2) {
-            outBuf.writeInt16LE(Math.round(v * 32767), o);
-            o += 2;
-          } else if (outBytes === 3) {
-            const q = Math.round(v * 8388607);
-            outBuf[o] = q & 0xff;
-            outBuf[o + 1] = (q >> 8) & 0xff;
-            outBuf[o + 2] = (q >> 16) & 0xff;
-            o += 3;
           } else {
-            outBuf.writeInt32LE(Math.round(v * 2147483647), o);
-            o += 4;
+            if (v > 1) v = 1; else if (v < -1) v = -1;
+            if (outBytes === 2) {
+              outBuf.writeInt16LE(Math.round(v * 32767), o);
+              o += 2;
+            } else if (outBytes === 3) {
+              const q = Math.round(v * 8388607);
+              outBuf[o] = q & 0xff;
+              outBuf[o + 1] = (q >> 8) & 0xff;
+              outBuf[o + 2] = (q >> 16) & 0xff;
+              o += 3;
+            } else {
+              outBuf.writeInt32LE(Math.round(v * 2147483647), o);
+              o += 4;
+            }
           }
         }
       }
-      await put(outBuf);
+      await writer.write(outBuf);
       pos += got * inBlock;
       left -= got;
     }
+    await writer.finish();
+    ok = true;
   } finally {
-    await new Promise((res) => out.end(res));
     await fh.close().catch(() => {});
+    if (!ok) await writer.abortAndCleanup();
   }
 
   return { path: destPath, frames: frames - left, bytes: dataBytes };
 }
 
 /**
- * 2.6.0 多声道无损拆单声道 WAV（流式分块提取，支持 5.1 / 7.1 / Quad / Stereo / 任意 PCM 声道数）。
- * 保持原始采样率与位深（16/24/32-bit int 或 32-bit float），零解码整文件内存开销。
+ * 2.6.0 / 3.7.0 多声道无损拆单声道 WAV（流式分块提取 + 全生命周期 error 常驻监听 + 32-bit Float 保留 >0 dBFS 动态余量）。
  */
 async function writeWavChannel(pcm, chIndex, destPath) {
-  const sr = pcm.sampleRate | 0;
-  const channels = pcm.channels | 0;
-  const inBlock = pcm.blockAlign | 0;
+  const valid = validatePcmForDecode(pcm);
+  if (!valid || !pcm.path) return null;
+  const sr = Math.round(valid.sampleRate);
+  const channels = valid.channels;
+  const inBlock = valid.blockAlign;
   const targetCh = Math.floor(Number(chIndex));
-  if (!sr || !channels || !inBlock || targetCh < 0 || targetCh >= channels) return null;
+  if (targetCh < 0 || targetCh >= channels) return null;
 
-  const bytesPerSample = Math.max(1, Math.round(inBlock / channels));
-  const frames = pcm.frames || Math.floor(pcm.dataSize / inBlock);
+  const bytesPerSample = valid.bytesPerSample;
+  const frames = valid.frames;
   if (frames <= 0) return null;
 
-  const isFloat = !!pcm.isFloat;
+  const isFloat = valid.isFloat;
   const outBits = isFloat ? 32 : Math.min(32, Math.max(16, pcm.bitDepth || bytesPerSample * 8));
   const outBytes = outBits / 8;
   const outBlock = outBytes; // mono: 1 channel
   const dataBytes = frames * outBlock;
   if (dataBytes > 0x7fffffff) return null;
 
-  const is8bitUnsigned = !isFloat && bytesPerSample === 1 && !pcm.bigEndian;
+  const is8bitUnsigned = !isFloat && bytesPerSample === 1 && !valid.bigEndian &&
+                         pcm.container !== 'AIFF' && pcm.container !== 'AIFC';
   const reader = decodeSampleReader(pcm, inBlock, channels, bytesPerSample,
-                                    isFloat, pcm.bigEndian, is8bitUnsigned);
+                                    isFloat, valid.bigEndian, is8bitUnsigned);
   const rawCopy = !isFloat && outBits === bytesPerSample * 8 && bytesPerSample >= 2;
-  const swapEndian = rawCopy && !!pcm.bigEndian;
+  const swapEndian = rawCopy && valid.bigEndian;
 
   const header = Buffer.alloc(44);
   header.write('RIFF', 0, 'latin1');
@@ -1858,20 +2727,15 @@ async function writeWavChannel(pcm, chIndex, destPath) {
 
   await fsp.mkdir(path.dirname(destPath), { recursive: true });
   const fh = await fsp.open(pcm.path, 'r');
-  const out = fs.createWriteStream(destPath);
-  const put = (chunk) => new Promise((res, rej) => {
-    out.once('error', rej);
-    if (out.write(chunk)) { out.removeListener('error', rej); res(); }
-    else out.once('drain', () => { out.removeListener('error', rej); res(); });
-  });
-
+  const writer = createSafeFileWriter(destPath);
   const chunkFrames = Math.max(1, Math.floor((1 << 20) / inBlock));
   const inBuf = Buffer.allocUnsafe(chunkFrames * inBlock);
-  let pos = pcm.dataOffset;
+  let pos = valid.dataOffset;
   let left = frames;
+  let ok = false;
 
   try {
-    await put(header);
+    await writer.write(header);
     while (left > 0) {
       const wantFrames = Math.min(chunkFrames, left);
       const n = await readAt(fh, inBuf, 0, wantFrames * inBlock, pos);
@@ -1894,23 +2758,31 @@ async function writeWavChannel(pcm, chIndex, destPath) {
         let o = 0;
         for (let f = 0; f < got; f++) {
           let v = reader(inBuf, f * channels + targetCh);
-          if (v > 1) v = 1; else if (v < -1) v = -1;
-          if (isFloat) { outBuf.writeFloatLE(v, o); o += 4; }
-          else if (outBytes === 2) { outBuf.writeInt16LE(Math.round(v * 32767), o); o += 2; }
-          else if (outBytes === 3) {
-            const q = Math.round(v * 8388607);
-            outBuf[o] = q & 0xff; outBuf[o + 1] = (q >> 8) & 0xff; outBuf[o + 2] = (q >> 16) & 0xff;
-            o += 3;
-          } else { outBuf.writeInt32LE(Math.round(v * 2147483647), o); o += 4; }
+          if (!Number.isFinite(v)) v = 0;
+          if (isFloat) {
+            // 32-bit Float 取消 [-1, 1] 硬削波，保留 >0 dBFS 动态余量
+            outBuf.writeFloatLE(v, o);
+            o += 4;
+          } else {
+            if (v > 1) v = 1; else if (v < -1) v = -1;
+            if (outBytes === 2) { outBuf.writeInt16LE(Math.round(v * 32767), o); o += 2; }
+            else if (outBytes === 3) {
+              const q = Math.round(v * 8388607);
+              outBuf[o] = q & 0xff; outBuf[o + 1] = (q >> 8) & 0xff; outBuf[o + 2] = (q >> 16) & 0xff;
+              o += 3;
+            } else { outBuf.writeInt32LE(Math.round(v * 2147483647), o); o += 4; }
+          }
         }
       }
-      await put(outBuf);
+      await writer.write(outBuf);
       pos += got * inBlock;
       left -= got;
     }
+    await writer.finish();
+    ok = true;
   } finally {
-    await new Promise((res) => out.end(res));
     await fh.close().catch(() => {});
+    if (!ok) await writer.abortAndCleanup();
   }
   return { path: destPath, frames: frames - left, bytes: dataBytes, channel: targetCh };
 }
@@ -2017,13 +2889,25 @@ const SPECTRUM_ROWS = 96;
 const SPECTRUM_FFT = 2048;
 
 async function analyzeDeep(pcm, opts = {}) {
+  const valid = validatePcmForDecode(pcm);
+  if (!valid || !pcm.path) {
+    return {
+      ok: false,
+      reason: 'malformed-pcm',
+      duration: 0,
+      channels: 0,
+      sampleRate: 0,
+      loudness: { integrated: -Infinity, peakDb: -Infinity, lra: 0, blocks: 0, segments: 0 },
+      health: null,
+      spectrum: null
+    };
+  }
   const {
     dataOffset, dataSize, sampleRate, channels, frames,
-    blockAlign, isFloat, bigEndian, container: containerName
-  } = pcm;
-  const bytesPerSample = Math.max(1, Math.round(blockAlign / Math.max(1, channels)));
+    blockAlign, bytesPerSample, isFloat, bigEndian
+  } = valid;
   const is8bitUnsigned = !isFloat && bytesPerSample === 1 && !bigEndian &&
-                         containerName !== 'AIFF' && containerName !== 'AIFC';
+                         pcm.container !== 'AIFF' && pcm.container !== 'AIFC';
   const reader = decodeSampleReader(pcm, blockAlign, channels, bytesPerSample,
                                     isFloat, bigEndian, is8bitUnsigned);
   const chCount = Math.min(Math.max(1, channels), 8);
@@ -2035,13 +2919,14 @@ async function analyzeDeep(pcm, opts = {}) {
   }
 
   const segFrames = Math.max(1, Math.round(sampleRate * 0.1));
-  const segCount = Math.max(1, Math.ceil(frames / segFrames));
+  const segCount = Math.max(1, Math.min(720000, Math.ceil(frames / segFrames)));
   const segSq = new Float64Array(segCount * chCount);
   const segCnt = new Float64Array(segCount);
   let peak = 0;
 
   const chunkFrames = Math.max(1, Math.floor((1 << 20) / blockAlign));
-  const buf = Buffer.allocUnsafe(Math.min(chunkFrames, Math.max(1, frames)) * blockAlign);
+  const allocFrames = Math.max(1, Math.min(chunkFrames, frames));
+  const buf = Buffer.allocUnsafe(allocFrames * blockAlign);
   const fh = await fsp.open(pcm.path || '', 'r').catch(() => null);
   let pos = dataOffset;
   let remaining = dataSize;
@@ -2049,7 +2934,7 @@ async function analyzeDeep(pcm, opts = {}) {
   let failed = !fh;
   try {
     while (!failed && remaining > 0) {
-      const wantFrames = Math.min(chunkFrames, Math.floor(remaining / blockAlign));
+      const wantFrames = Math.min(allocFrames, Math.floor(remaining / blockAlign));
       if (wantFrames <= 0) break;
       const n = await readAt(fh, buf, 0, wantFrames * blockAlign, pos);
       if (!n || n <= 0) break;
@@ -2061,11 +2946,13 @@ async function analyzeDeep(pcm, opts = {}) {
         segCnt[seg] += 1;
         for (let c = 0; c < chCount; c++) {
           let v = reader(buf, base + c);
+          if (!Number.isFinite(v)) v = 0;
           const a = v < 0 ? -v : v;
           if (a > peak) peak = a;
           const st = states[c];
           v = biquadRun(k.shelf, v, st.shelf);
           v = biquadRun(k.hp, v, st.hp);
+          if (!Number.isFinite(v)) v = 0;
           segSq[seg * chCount + c] += v * v;
         }
       }
@@ -2116,19 +3003,11 @@ async function analyzeDeep(pcm, opts = {}) {
   const pct = (arr, p) => (arr.length ? arr[Math.min(arr.length - 1, Math.floor(p * arr.length))] : -Infinity);
   const lra = st.length >= 5 ? Math.max(0, pct(st, 0.95) - pct(st, 0.1)) : 0;
 
-  // ---- 体检：块电平起伏与安静段占比（A2）----
-  // 稀疏环境声和「一整条厚噪声」听起来差别很大，但 LUFS 可能一样；
-  // 块间落差（max − median）和安静块占比正好把这两者分开。
   let health = null;
   if (blocks.length >= 4) {
     const db = blocks.map((b) => b.l).filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
     if (db.length >= 4) {
       const median = pct(db, 0.5);
-      // 「安静段」= 比最响块低 20 dB 以上的时间占比。
-      // 这个口径能分开两种 LUFS 相同、听感完全不同的素材：
-      //   稀疏环境声（少数事件 + 大段安静）→ quietPct 很高（测试素材约 92%）
-      //   一整条厚噪声                      → quietPct 接近 0
-      // 干净响亮的一段音乐/底噪也不会被误判成「有安静段」。
       const gate = pct(db, 1) - 20;
       const quiet = db.filter((v) => v < gate).length / db.length;
       health = {
@@ -2158,7 +3037,7 @@ async function analyzeDeep(pcm, opts = {}) {
         for (let i = 0; i < n; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1));
         const nyq = sampleRate / 2;
         const fLo = 30;
-        const fHi = Math.min(20000, nyq * 0.98);
+        const fHi = Math.max(fLo + 10, Math.min(20000, nyq * 0.98));
         const logLo = Math.log(fLo);
         const logHi = Math.log(fHi);
         const bandEdges = new Int32Array(rows + 1);
@@ -2176,7 +3055,10 @@ async function analyzeDeep(pcm, opts = {}) {
           for (let f = 0; f < n; f++) {
             let v = 0;
             if (f < gotFrames) {
-              for (let c = 0; c < Math.min(chCount, channels); c++) v += reader(readBuf, f * channels + c);
+              for (let c = 0; c < Math.min(chCount, channels); c++) {
+                const sv = reader(readBuf, f * channels + c);
+                if (Number.isFinite(sv)) v += sv;
+              }
               v /= Math.min(chCount, channels);
             }
             re[f] = v * win[f];
@@ -2192,7 +3074,6 @@ async function analyzeDeep(pcm, opts = {}) {
             }
             const db = 20 * Math.log10(m + 1e-9);
             const q = Math.max(0, Math.min(255, Math.round(((db + 96) / 96) * 255)));
-            // row 0 = 低频，渲染时翻转
             out[col * rows + r] = q;
           }
         }
@@ -2221,13 +3102,11 @@ async function analyzeDeep(pcm, opts = {}) {
 }
 
 // 2.1.7 极速多频段频谱指纹提取（16 帧随机定位 1024-pt FFT，单文件仅 2~6ms，返回 36 维 Float32Array）
-// [0..15]: 16 段对数频谱均方能量(L2) | [16..23]: 8 段时域能量包络(L2)
-// [24..31]: 8 段频谱动态起伏(L2) | [32]: 亮度质心 | [33]: 85%滚降 | [34]: 频谱平坦度 | [35]: 瞬态冲击度
 async function computeSpectralFeatures(pcm) {
-  const { dataOffset, dataSize, sampleRate, channels, frames, blockAlign, isFloat, bigEndian, container } = pcm;
-  if (!pcm.path || !sampleRate || !frames || !blockAlign) return { ok: false, reason: 'bad-pcm' };
-  const bytesPerSample = Math.max(1, Math.round(blockAlign / Math.max(1, channels)));
-  const is8u = !isFloat && bytesPerSample === 1 && !bigEndian && container !== 'AIFF' && container !== 'AIFC';
+  const valid = validatePcmForDecode(pcm);
+  if (!valid || !pcm.path) return { ok: false, reason: 'bad-pcm' };
+  const { dataOffset, dataSize, sampleRate, channels, frames, blockAlign, bytesPerSample, isFloat, bigEndian } = valid;
+  const is8u = !isFloat && bytesPerSample === 1 && !bigEndian && pcm.container !== 'AIFF' && pcm.container !== 'AIFC';
   const reader = decodeSampleReader(pcm, blockAlign, channels, bytesPerSample, isFloat, bigEndian, is8u);
   const chCount = Math.min(Math.max(1, channels), 8);
   const N = 1024, BANDS = 16, M = 16;
@@ -2262,7 +3141,10 @@ async function computeSpectralFeatures(pcm) {
       for (let f = 0; f < N; f++) {
         let v = 0;
         if (f < gotF) {
-          for (let c = 0; c < chCount; c++) v += reader(readBuf, f * channels + c);
+          for (let c = 0; c < chCount; c++) {
+            const sv = reader(readBuf, f * channels + c);
+            if (Number.isFinite(sv)) v += sv;
+          }
           v /= chCount;
         }
         const av = v < 0 ? -v : v;
@@ -2385,9 +3267,8 @@ function buildInfoChunk(fields) {
     if (raw == null) continue;
     const text = String(raw);
     if (!text) continue;
-    // INFO 文本按 Windows-1252 写；中文转成 UTF-8 字节会让别的软件读成乱码，
-    // 这里用 Buffer.from(latin1) 兜底，调用方负责给出 ASCII 或转写过的值。
-    const body = Buffer.from(text + '\0', 'latin1');
+    // 3.7.0 统一 UTF-8 编码写回，完整保留中/日/韩等 Unicode 元数据，不再被 latin1 截断损毁
+    const body = Buffer.from(text + '\0', 'utf8');
     const head = Buffer.alloc(8);
     head.write(id, 0, 'latin1');
     head.writeUInt32LE(body.length, 4);
@@ -2403,39 +3284,70 @@ function buildInfoChunk(fields) {
   return Buffer.concat([head, body]);
 }
 
-async function writeWavInfo(filePath, fields) {
+async function writeWavInfo(filePath, fields, opts = {}) {
   const info = buildInfoChunk(fields);
   if (!info) return { ok: false, reason: 'no-fields' };
 
   const fh = await fsp.open(filePath, 'r').catch(() => null);
   if (!fh) return { ok: false, reason: 'open-failed' };
-  let chunks = [];
+  const chunks = [];
+  let hasFmt = false;
+  let hasData = false;
   try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size < 20) return { ok: false, reason: 'not-wav' };
     const head = Buffer.alloc(12);
-    await fh.read(head, 0, 12, 0);
-    if (head.toString('latin1', 0, 4) !== 'RIFF' || head.toString('latin1', 8, 12) !== 'WAVE') {
+    const rdHead = await fh.read(head, 0, 12, 0);
+    if (rdHead.bytesRead < 12) return { ok: false, reason: 'not-wav' };
+    const magic = head.toString('latin1', 0, 4);
+    if (magic === 'RF64' || magic === 'BW64') return { ok: false, reason: 'rf64-unsupported' };
+    if (magic !== 'RIFF' || head.toString('latin1', 8, 12) !== 'WAVE') {
       return { ok: false, reason: 'not-wav' };
     }
+    const riffSize = head.readUInt32LE(4);
+    if (riffSize === 0xffffffff) return { ok: false, reason: 'unclosed-riff' };
+
     let pos = 12;
-    const st = await fh.stat();
-    while (pos + 8 <= st.size) {
+    let guard = 0;
+    while (pos < st.size) {
+      if (guard++ > 2048) return { ok: false, reason: 'too-many-chunks' };
+      // 尾部单字节对齐填充容忍，其余不足 8 字节则视为截断文件，拒绝原地覆盖
+      if (st.size - pos === 1) break;
+      if (pos + 8 > st.size) return { ok: false, reason: 'truncated-chunk-header' };
       const ch = Buffer.alloc(8);
       const n = await fh.read(ch, 0, 8, pos).then((r) => r.bytesRead).catch(() => 0);
-      if (n < 8) break;
+      if (n < 8) return { ok: false, reason: 'truncated-chunk-header' };
       const id = ch.toString('latin1', 0, 4);
       const size = ch.readUInt32LE(4);
-      chunks.push({ id, size, pos, dataPos: pos + 8 });
-      pos += 8 + size + (size % 2);
-      if (size > st.size) break;
+      // 严格校验 RIFF 块 ID、未封口 0xFFFFFFFF 块及越界块，异常直接安全中止不改动原文件
+      if (!/^[\x20-\x7e]{4}$/.test(id)) return { ok: false, reason: 'invalid-chunk-id' };
+      if (size === 0xffffffff) return { ok: false, reason: 'unclosed-chunk' };
+      const dataPos = pos + 8;
+      if (dataPos + size > st.size) return { ok: false, reason: 'truncated-chunk' };
+
+      chunks.push({ id, size, pos, dataPos });
+      if (id === 'fmt ') hasFmt = true;
+      if (id === 'data') hasData = true;
+      const pad = size % 2;
+      const nextPos = dataPos + size + pad;
+      if (nextPos > st.size) {
+        if (pad === 1 && dataPos + size === st.size) {
+          pos = st.size;
+          break;
+        }
+        return { ok: false, reason: 'truncated-chunk' };
+      }
+      pos = nextPos;
     }
   } finally {
     await fh.close().catch(() => {});
   }
-  if (!chunks.length) return { ok: false, reason: 'no-chunks' };
+  if (!chunks.length || !hasFmt || !hasData) return { ok: false, reason: 'incomplete-wav' };
 
-  const tmp = filePath + '.sb-tmp';
+  const tmp = `${filePath}.sb-tmp-${process.pid}-${Date.now()}`;
   const out = await fsp.open(tmp, 'w').catch(() => null);
   if (!out) return { ok: false, reason: 'tmp-failed' };
+  let writeOk = false;
   try {
     const header = Buffer.alloc(12);
     header.write('RIFF', 0, 'latin1');
@@ -2449,24 +3361,23 @@ async function writeWavInfo(filePath, fields) {
       let inserted = false;
       for (const c of chunks) {
         if (c.id === 'LIST' && c.size >= 4) {
-          // 仅替换 LIST-INFO，保留 LIST-adtl（Cue/Marker 标签）等其他 LIST 子块
           const listTag = Buffer.alloc(4);
           const gotTag = await src.read(listTag, 0, 4, c.dataPos);
           if (gotTag.bytesRead === 4 && listTag.toString('latin1') === 'INFO') {
             continue;
           }
         }
-        const head = Buffer.alloc(8);
-        head.write(c.id, 0, 'latin1');
-        head.writeUInt32LE(c.size, 4);
-        await out.write(head, 0, 8, written);
+        const chHead = Buffer.alloc(8);
+        chHead.write(c.id, 0, 'latin1');
+        chHead.writeUInt32LE(c.size, 4);
+        await out.write(chHead, 0, 8, written);
         written += 8;
         let left = c.size;
         let at = c.dataPos;
         while (left > 0) {
           const want = Math.min(cache.length, left);
           const got = await src.read(cache, 0, want, at);
-          if (!got.bytesRead) break;
+          if (!got.bytesRead) throw new Error('unexpected-eof');
           await out.write(cache, 0, got.bytesRead, written);
           written += got.bytesRead;
           at += got.bytesRead;
@@ -2493,25 +3404,727 @@ async function writeWavInfo(filePath, fields) {
       throw new Error('wav-exceeds-4gb-riff-limit');
     }
     const fix = Buffer.alloc(4);
-    fix.writeUInt32LE(written - 8, 0);
+    fix.writeUInt32LE(written - 8, 4 - 4);
     await out.write(fix, 0, 4, 4);
     await out.sync().catch(() => {});
-  } finally {
+    writeOk = true;
+  } catch (err) {
     await out.close().catch(() => {});
+    await fsp.unlink(tmp).catch(() => {});
+    return { ok: false, reason: String((err && err.message) || 'write-failed') };
+  }
+  await out.close().catch(() => {});
+  if (!writeOk) {
+    await fsp.unlink(tmp).catch(() => {});
+    return { ok: false, reason: 'write-failed' };
   }
 
-  const bak = filePath + '.sb-bak';
+  // 替换原文件前先校验临时 WAV 完整可解析
+  let verified = false;
+  const vfh = await fsp.open(tmp, 'r').catch(() => null);
+  if (vfh) {
+    try {
+      const vst = await vfh.stat();
+      const vinfo = await parseWavFromFile(vfh, vst.size);
+      verified = !!(vinfo && vinfo.kind === 'pcm' && vinfo.frames >= 0);
+    } finally {
+      await vfh.close().catch(() => {});
+    }
+  }
+  if (!verified) {
+    await fsp.unlink(tmp).catch(() => {});
+    return { ok: false, reason: 'verify-failed' };
+  }
+
+  const keepBackup = opts && opts.keepBackup !== false;
+  const bak = filePath + '.bak';
+  const swapBak = `${filePath}.sb-swap-${process.pid}-${Date.now()}`;
   try {
-    await fsp.rename(filePath, bak);
-    await fsp.rename(tmp, filePath);
-    await fsp.unlink(bak).catch(() => {});
-  } catch (err) {
-    await fsp.rename(bak, filePath).catch(() => {});
+    if (keepBackup) {
+      // 保留一份原文件备份；若尚无 .bak 则保留初始原版，否则更新前先移至临时槽再替换
+      if (!fs.existsSync(bak)) {
+        await fsp.rename(filePath, bak);
+        await fsp.rename(tmp, filePath);
+      } else {
+        await fsp.rename(filePath, swapBak);
+        await fsp.rename(tmp, filePath);
+        await fsp.unlink(swapBak).catch(() => {});
+      }
+    } else {
+      await fsp.rename(filePath, swapBak);
+      await fsp.rename(tmp, filePath);
+      await fsp.unlink(swapBak).catch(() => {});
+    }
+  } catch {
+    if (fs.existsSync(swapBak) && !fs.existsSync(filePath)) {
+      await fsp.rename(swapBak, filePath).catch(() => {});
+    } else if (fs.existsSync(bak) && !fs.existsSync(filePath)) {
+      await fsp.rename(bak, filePath).catch(() => {});
+    }
     await fsp.unlink(tmp).catch(() => {});
     return { ok: false, reason: 'replace-failed' };
   }
   const st = await fsp.stat(filePath).catch(() => null);
-  return { ok: true, bytes: st ? st.size : 0, infoBytes: info.length };
+  return { ok: true, bytes: st ? st.size : 0, infoBytes: info.length, backupPath: keepBackup ? bak : '' };
+}
+
+// ---------------------------------------------------------------------------
+// 3.7.0 Phase 3: 毫秒级瞬态/静音阈值自动拆条（基于峰值包络，0 改原文件，0 磁盘膨胀）
+// ---------------------------------------------------------------------------
+function detectSubclipsFromPeaks(peaks, durationHint = 0, opts = {}) {
+  const thresholdDb = Number.isFinite(Number(opts.thresholdDb)) ? Math.max(-90, Math.min(-3, Number(opts.thresholdDb))) : -42;
+  const minSilenceMs = Number.isFinite(Number(opts.minSilenceMs)) ? Math.max(10, Math.min(10000, Number(opts.minSilenceMs))) : 180;
+  const minClipMs = Number.isFinite(Number(opts.minClipMs)) ? Math.max(10, Math.min(30000, Number(opts.minClipMs))) : 80;
+  const preRollMs = Number.isFinite(Number(opts.preRollMs)) ? Math.max(0, Math.min(2000, Number(opts.preRollMs))) : 8;
+  const tailMs = Number.isFinite(Number(opts.tailMs)) ? Math.max(0, Math.min(5000, Number(opts.tailMs))) : 60;
+
+  if (!peaks || !peaks.data || !(peaks.bins > 0)) {
+    return { ok: false, subclips: [], params: { thresholdDb, minSilenceMs, minClipMs, preRollMs, tailMs } };
+  }
+  const bins = peaks.bins | 0;
+  const bps = Number(peaks.binsPerSecond) > 0 ? Number(peaks.binsPerSecond) : PEAK_BINS_PER_SECOND;
+  const ch = Math.max(1, Math.min(8, Number(peaks.channels) || 1));
+  const data = peaks.data instanceof Int16Array
+    ? peaks.data
+    : (ArrayBuffer.isView(peaks.data)
+      ? new Int16Array(peaks.data.buffer, peaks.data.byteOffset, Math.floor(peaks.data.byteLength / 2))
+      : Int16Array.from(peaks.data));
+  const duration = Number(durationHint) > 0 ? Number(durationHint) : (bins / bps);
+  if (!(duration > 0)) {
+    return { ok: false, subclips: [], params: { thresholdDb, minSilenceMs, minClipMs, preRollMs, tailMs } };
+  }
+
+  const thrAmp = Math.max(1, Math.round(Math.pow(10, thresholdDb / 20) * 32767));
+  const minSilBins = Math.max(1, Math.round((minSilenceMs / 1000) * bps));
+  const minClipBins = Math.max(1, Math.round((minClipMs / 1000) * bps));
+  const env = new Int32Array(bins);
+  for (let b = 0; b < bins; b++) {
+    let m = 0;
+    const base = b * ch * 2;
+    for (let c = 0; c < ch; c++) {
+      const lo = Math.abs(data[base + c * 2] || 0);
+      const hi = Math.abs(data[base + c * 2 + 1] || 0);
+      if (lo > m) m = lo;
+      if (hi > m) m = hi;
+    }
+    env[b] = m;
+  }
+
+  const rawSegs = [];
+  let inSeg = false;
+  let segStart = 0;
+  let lastActive = 0;
+  for (let b = 0; b < bins; b++) {
+    if (env[b] >= thrAmp) {
+      if (!inSeg) {
+        if (rawSegs.length && (b - rawSegs[rawSegs.length - 1].endBin) < minSilBins) {
+          const prev = rawSegs.pop();
+          segStart = prev.startBin;
+        } else {
+          segStart = b;
+        }
+        inSeg = true;
+      }
+      lastActive = b;
+    } else if (inSeg && (b - lastActive) >= minSilBins) {
+      rawSegs.push({ startBin: segStart, endBin: lastActive + 1 });
+      inSeg = false;
+    }
+  }
+  if (inSeg) rawSegs.push({ startBin: segStart, endBin: lastActive + 1 });
+
+  const kept = rawSegs.filter((s) => (s.endBin - s.startBin) >= minClipBins);
+  const preSec = preRollMs / 1000;
+  const tailSec = tailMs / 1000;
+  const padded = kept.map((s) => ({
+    rawStartBin: s.startBin,
+    rawEndBin: s.endBin,
+    startSec: Math.max(0, (s.startBin / bps) - preSec),
+    endSec: Math.min(duration, (s.endBin / bps) + tailSec)
+  }));
+
+  // 相邻子片段加上 Pre-roll / Tail 后若发生重叠，在两段之间的最低能量谷底处干净切开
+  for (let i = 1; i < padded.length; i++) {
+    const prev = padded[i - 1];
+    const cur = padded[i];
+    if (prev.endSec > cur.startSec) {
+      const b0 = Math.max(0, Math.min(bins - 1, prev.rawEndBin));
+      const b1 = Math.max(b0, Math.min(bins - 1, cur.rawStartBin));
+      let quietBin = Math.round((b0 + b1) * 0.5);
+      let quietVal = 0x7fffffff;
+      for (let b = b0; b <= b1; b++) {
+        if (env[b] < quietVal) {
+          quietVal = env[b];
+          quietBin = b;
+        }
+      }
+      const splitSec = Math.max(prev.startSec + 0.005, Math.min(cur.endSec - 0.005, quietBin / bps));
+      prev.endSec = splitSec;
+      cur.startSec = splitSec;
+    }
+  }
+
+  const subclips = [];
+  for (let i = 0; i < padded.length; i++) {
+    const p = padded[i];
+    if (p.endSec - p.startSec < Math.max(0.01, (minClipMs / 1000) * 0.5)) continue;
+    const sb0 = Math.max(0, Math.floor(p.startSec * bps));
+    const sb1 = Math.min(bins, Math.ceil(p.endSec * bps));
+    let pkAmp = 0;
+    let pkBin = sb0;
+    for (let b = sb0; b < sb1; b++) {
+      if (env[b] > pkAmp) {
+        pkAmp = env[b];
+        pkBin = b;
+      }
+    }
+    const subIndex = subclips.length + 1;
+    const startSec = Math.round(p.startSec * 10000) / 10000;
+    const endSec = Math.round(p.endSec * 10000) / 10000;
+    const syncOffset = Math.max(0, Math.min(endSec - startSec, Math.round(((pkBin / bps) - startSec) * 10000) / 10000));
+    const peakDb = pkAmp > 0 ? Math.round(20 * Math.log10(pkAmp / 32767) * 10) / 10 : -96;
+    subclips.push({
+      subIndex,
+      startSec,
+      endSec,
+      durationSec: Math.round((endSec - startSec) * 10000) / 10000,
+      peakDb,
+      syncOffset,
+      label: `#${String(subIndex).padStart(2, '0')}`
+    });
+  }
+
+  return {
+    ok: true,
+    subclips,
+    params: { thresholdDb, minSilenceMs, minClipMs, preRollMs, tailMs }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3.7.0 Phase 3: 全奈奎斯特高分辨率彩色频谱热力图计算（20Hz → Nyquist，支持 50Hz 嗡声与 96k/192k 超声）
+// ---------------------------------------------------------------------------
+async function computeSpectrogram(pcm, opts = {}) {
+  const valid = validatePcmForDecode(pcm);
+  if (!valid || !pcm.path) return { ok: false, reason: 'malformed-pcm' };
+  const {
+    dataOffset, sampleRate, channels, frames,
+    blockAlign, bytesPerSample, isFloat, bigEndian
+  } = valid;
+  if (frames < 128 || !(sampleRate > 0)) return { ok: false, reason: 'too-short' };
+
+  const totalDur = frames / sampleRate;
+  const startSec = Math.max(0, Math.min(totalDur, Number(opts.startSec) || 0));
+  const endSec = opts.endSec > startSec ? Math.min(totalDur, Number(opts.endSec)) : totalDur;
+  const startFrameBase = Math.max(0, Math.min(frames - 1, Math.floor(startSec * sampleRate)));
+  const endFrameBase = Math.max(startFrameBase + 1, Math.min(frames, Math.ceil(endSec * sampleRate)));
+  const spanFrames = endFrameBase - startFrameBase;
+
+  let fftSize = 4096;
+  while (fftSize > 256 && spanFrames < fftSize) fftSize >>= 1;
+  const cols = Math.max(96, Math.min(960, Number(opts.cols) || 640));
+  const rows = Math.max(96, Math.min(240, Number(opts.rows) || 160));
+  const chCount = Math.min(Math.max(1, channels), 8);
+
+  const is8bitUnsigned = !isFloat && bytesPerSample === 1 && !bigEndian &&
+                         pcm.container !== 'AIFF' && pcm.container !== 'AIFC';
+  const reader = decodeSampleReader(pcm, blockAlign, channels, bytesPerSample,
+                                    isFloat, bigEndian, is8bitUnsigned);
+
+  const nyq = sampleRate / 2;
+  const fLo = 20;
+  const fHi = Math.max(fLo + 50, nyq * 0.995);
+  const logLo = Math.log(fLo);
+  const logHi = Math.log(fHi);
+  const logSpan = Math.max(1e-9, logHi - logLo);
+  const linSpan = Math.max(1e-9, fHi - fLo);
+  const fracToHz = (u) => {
+    const t = Math.max(0, Math.min(1, u));
+    let lo = fLo, hi = fHi;
+    for (let i = 0; i < 18; i++) {
+      const mid = 0.5 * (lo + hi);
+      const val = 0.68 * ((Math.log(mid) - logLo) / logSpan) + 0.32 * ((mid - fLo) / linSpan);
+      if (val < t) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+  };
+  const halfN = fftSize >> 1;
+  const bandStart = new Int32Array(rows);
+  const bandEnd = new Int32Array(rows);
+  const bandFrac = new Float32Array(rows);
+  for (let r = 0; r < rows; r++) {
+    const hz0 = fracToHz(r / rows);
+    const hz1 = fracToHz((r + 1) / rows);
+    const fk0 = (hz0 / nyq) * halfN;
+    const fk1 = (hz1 / nyq) * halfN;
+    const k0 = Math.max(1, Math.min(halfN - 1, Math.floor(fk0)));
+    const k1 = Math.max(k0, Math.min(halfN - 1, Math.ceil(fk1) - 1));
+    bandStart[r] = k0;
+    bandEnd[r] = k1;
+    bandFrac[r] = k0 === k1 ? Math.max(0, Math.min(1, fk0 - k0)) : -1;
+  }
+
+  const win = new Float64Array(fftSize);
+  for (let i = 0; i < fftSize; i++) {
+    win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (fftSize - 1));
+  }
+  const re = new Float64Array(fftSize);
+  const im = new Float64Array(fftSize);
+  const mag = new Float32Array(halfN);
+  const out = new Uint8Array(cols * rows);
+  const readBuf = Buffer.allocUnsafe(fftSize * blockAlign);
+  const normScale = 1 / (fftSize * 0.25);
+
+  const fh = await fsp.open(pcm.path, 'r').catch(() => null);
+  if (!fh) return { ok: false, reason: 'open-failed' };
+  try {
+    const maxStartOffset = Math.max(0, spanFrames - fftSize);
+    for (let col = 0; col < cols; col++) {
+      const fOff = startFrameBase + (cols > 1 ? Math.round((col * maxStartOffset) / (cols - 1)) : 0);
+      const got = await readAt(fh, readBuf, 0, fftSize * blockAlign, dataOffset + fOff * blockAlign);
+      const gotFrames = Math.floor(got / blockAlign);
+      re.fill(0);
+      im.fill(0);
+      const invCh = 1 / chCount;
+      for (let f = 0; f < gotFrames; f++) {
+        let sum = 0;
+        const base = f * channels;
+        for (let c = 0; c < chCount; c++) {
+          const sv = reader(readBuf, base + c);
+          if (Number.isFinite(sv)) sum += sv;
+        }
+        re[f] = (sum * invCh) * win[f];
+      }
+      fftInPlace(re, im);
+      for (let k = 1; k < halfN; k++) {
+        mag[k] = Math.hypot(re[k], im[k]) * normScale;
+      }
+      const colBase = col * rows;
+      for (let r = 0; r < rows; r++) {
+        const a = bandStart[r];
+        const b = bandEnd[r];
+        let m = 0;
+        if (bandFrac[r] >= 0 && a + 1 < halfN) {
+          const t = bandFrac[r];
+          m = mag[a] * (1 - t) + mag[a + 1] * t;
+        } else {
+          for (let k = a; k <= b; k++) {
+            if (mag[k] > m) m = mag[k];
+          }
+        }
+        const db = 20 * Math.log10(m + 1e-9);
+        const q = Math.max(0, Math.min(255, Math.round(((db + 102) / 102) * 255)));
+        out[colBase + r] = q;
+      }
+    }
+  } finally {
+    await fh.close().catch(() => {});
+  }
+
+  return {
+    ok: true,
+    cols,
+    rows,
+    fLo,
+    fHi,
+    scale: 'hybrid',
+    sampleRate,
+    duration: totalDur,
+    startSec,
+    endSec,
+    data: out
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3.7.0 Phase 3: 工业级 BWF bext + iXML（含 <UCS> 与 <SYNC_POINT_LIST>）安全无损写回
+// ---------------------------------------------------------------------------
+function writeFixedUtf8Field(targetBuf, offset, maxBytes, str) {
+  targetBuf.fill(0, offset, offset + maxBytes);
+  if (!str) return;
+  const clean = String(str).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ' ').trim();
+  if (!clean) return;
+  let acc = '';
+  let byteLen = 0;
+  for (const ch of clean) {
+    const bLen = Buffer.byteLength(ch, 'utf8');
+    if (byteLen + bLen > maxBytes) break;
+    acc += ch;
+    byteLen += bLen;
+  }
+  if (acc) targetBuf.write(acc, offset, byteLen, 'utf8');
+}
+
+function escapeXml(str) {
+  return String(str == null ? '' : str)
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function buildBextChunk(meta = {}, prevBext = null, fmtInfo = null) {
+  const now = new Date();
+  const isoDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const isoTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+
+  const desc = meta.description != null ? String(meta.description) : (prevBext?.description || '');
+  const originator = meta.originator != null ? String(meta.originator) : (prevBext?.originator || 'SoundBin 3.7');
+  const originatorRef = meta.originatorReference != null ? String(meta.originatorReference) : (prevBext?.originatorReference || '');
+  const origDate = (meta.originationDate && /^\d{4}-\d{2}-\d{2}$/.test(meta.originationDate))
+    ? meta.originationDate
+    : ((prevBext?.originationDate && /\d/.test(prevBext.originationDate)) ? prevBext.originationDate : isoDate);
+  const origTime = (meta.originationTime && /^\d{2}:\d{2}:\d{2}$/.test(meta.originationTime))
+    ? meta.originationTime
+    : ((prevBext?.originationTime && /\d/.test(prevBext.originationTime)) ? prevBext.originationTime : isoTime);
+
+  let timeRef = Number.isFinite(Number(meta.timeRefSamples)) && Number(meta.timeRefSamples) >= 0
+    ? Math.round(Number(meta.timeRefSamples))
+    : (prevBext?.timeRefSamples || 0);
+  if (timeRef < 0 || !Number.isFinite(timeRef)) timeRef = 0;
+  const timeRefLow = timeRef >>> 0;
+  const timeRefHigh = Math.floor(timeRef / 4294967296) >>> 0;
+  const version = Math.max(1, prevBext?.version || 1);
+
+  const sr = (fmtInfo && fmtInfo.sampleRate) || 48000;
+  const bits = (fmtInfo && fmtInfo.bitDepth) || 24;
+  const ch = (fmtInfo && fmtInfo.channels) || 2;
+  const modeStr = ch === 1 ? 'mono' : (ch === 2 ? 'stereo' : `${ch}ch`);
+  const sbCodingLine = `A=PCM,F=${sr},W=${bits},M=${modeStr},T=SoundBin 3.7`;
+  let coding = prevBext?.codingHistory ? prevBext.codingHistory.trim() : '';
+  if (!coding) coding = sbCodingLine + '\r\n';
+  else if (!/SoundBin/i.test(coding)) coding = coding + '\r\n' + sbCodingLine + '\r\n';
+  else coding = coding + '\r\n';
+  const codingBuf = Buffer.from(coding + '\0', 'utf8');
+
+  const bodyLen = 602 + codingBuf.length;
+  const body = Buffer.alloc(bodyLen);
+  writeFixedUtf8Field(body, 0, 256, desc);
+  writeFixedUtf8Field(body, 256, 32, originator);
+  writeFixedUtf8Field(body, 288, 32, originatorRef);
+  writeFixedUtf8Field(body, 320, 10, origDate);
+  writeFixedUtf8Field(body, 330, 8, origTime);
+  body.writeUInt32LE(timeRefLow, 338);
+  body.writeUInt32LE(timeRefHigh, 342);
+  body.writeUInt16LE(version, 346);
+  if (prevBext?.umidBuf && prevBext.umidBuf.length === 64) {
+    prevBext.umidBuf.copy(body, 348);
+  }
+  if (prevBext?.loudnessBuf && prevBext.loudnessBuf.length === 10) {
+    prevBext.loudnessBuf.copy(body, 412);
+  }
+  codingBuf.copy(body, 602);
+
+  const head = Buffer.alloc(8);
+  head.write('bext', 0, 'latin1');
+  head.writeUInt32LE(body.length, 4);
+  const pad = body.length % 2 ? Buffer.alloc(1) : Buffer.alloc(0);
+  return Buffer.concat([head, body, pad]);
+}
+
+function buildIxmlChunk(meta = {}, sampleRate = 48000) {
+  const sr = Number(sampleRate) > 0 ? Math.round(Number(sampleRate)) : 48000;
+  const ucs = meta.ucs || {};
+  const catId = String(ucs.catId || meta.ucsCatId || '').trim();
+  const category = String(ucs.category || meta.category || '').trim();
+  const subCategory = String(ucs.subCategory || meta.subCategory || '').trim();
+  const categoryFull = category && subCategory ? `${category}-${subCategory}` : (category || subCategory);
+  const fxName = String(ucs.fxName || meta.fxName || meta.title || '').trim();
+  const vendorCategory = String(ucs.vendorCategory || meta.vendorCategory || '').trim();
+  const keywords = String(meta.keywords || ucs.keywords || '').trim();
+  const designer = String(meta.designer || meta.originator || ucs.designer || '').trim();
+  const library = String(meta.library || ucs.library || '').trim();
+  const project = String(meta.project || '').trim();
+  const note = String(meta.notes || meta.description || '').trim();
+  const microphone = String(meta.microphone || '').trim();
+  const location = String(meta.location || '').trim();
+
+  let syncSamples = null;
+  if (meta.syncPointSamples != null && Number.isFinite(Number(meta.syncPointSamples)) && Number(meta.syncPointSamples) >= 0) {
+    syncSamples = Math.round(Number(meta.syncPointSamples));
+  } else if (meta.syncPointSec != null && Number.isFinite(Number(meta.syncPointSec)) && Number(meta.syncPointSec) >= 0) {
+    syncSamples = Math.round(Number(meta.syncPointSec) * sr);
+  }
+
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<BWFXML>',
+    '  <IXML_VERSION>1.5</IXML_VERSION>'
+  ];
+  if (project) lines.push(`  <PROJECT>${escapeXml(project)}</PROJECT>`);
+  if (note) lines.push(`  <NOTE>${escapeXml(note)}</NOTE>`);
+  if (catId || category || subCategory || fxName || keywords || designer || library) {
+    lines.push('  <UCS>');
+    if (catId) lines.push(`    <CatID>${escapeXml(catId)}</CatID>`);
+    if (category) lines.push(`    <Category>${escapeXml(category)}</Category>`);
+    if (subCategory) lines.push(`    <SubCategory>${escapeXml(subCategory)}</SubCategory>`);
+    if (categoryFull) lines.push(`    <CategoryFull>${escapeXml(categoryFull)}</CategoryFull>`);
+    if (fxName) lines.push(`    <FXName>${escapeXml(fxName)}</FXName>`);
+    if (vendorCategory) lines.push(`    <VendorCategory>${escapeXml(vendorCategory)}</VendorCategory>`);
+    if (keywords) lines.push(`    <Keywords>${escapeXml(keywords)}</Keywords>`);
+    if (designer) lines.push(`    <Designer>${escapeXml(designer)}</Designer>`);
+    if (library) lines.push(`    <Library>${escapeXml(library)}</Library>`);
+    lines.push('  </UCS>');
+  }
+  lines.push('  <USER>');
+  if (catId) lines.push(`    <CATID>${escapeXml(catId)}</CATID>`);
+  if (category) lines.push(`    <CATEGORY>${escapeXml(category)}</CATEGORY>`);
+  if (subCategory) lines.push(`    <SUBCATEGORY>${escapeXml(subCategory)}</SUBCATEGORY>`);
+  if (categoryFull) lines.push(`    <CATEGORYFULL>${escapeXml(categoryFull)}</CATEGORYFULL>`);
+  if (fxName) lines.push(`    <FXNAME>${escapeXml(fxName)}</FXNAME>`);
+  if (note) lines.push(`    <DESCRIPTION>${escapeXml(note)}</DESCRIPTION>`);
+  if (keywords) lines.push(`    <KEYWORDS>${escapeXml(keywords)}</KEYWORDS>`);
+  if (designer) lines.push(`    <DESIGNER>${escapeXml(designer)}</DESIGNER>`);
+  if (library) lines.push(`    <LIBRARY>${escapeXml(library)}</LIBRARY>`);
+  if (microphone) lines.push(`    <MICROPHONE>${escapeXml(microphone)}</MICROPHONE>`);
+  if (location) lines.push(`    <LOCATION>${escapeXml(location)}</LOCATION>`);
+  lines.push('  </USER>');
+
+  if (syncSamples != null) {
+    const lo = syncSamples >>> 0;
+    const hi = Math.floor(syncSamples / 4294967296) >>> 0;
+    lines.push('  <SYNC_POINT_LIST>');
+    lines.push('    <SYNC_POINT_COUNT>1</SYNC_POINT_COUNT>');
+    lines.push('    <SYNC_POINT>');
+    lines.push('      <SYNC_POINT_TYPE>RELATIVE</SYNC_POINT_TYPE>');
+    lines.push('      <SYNC_POINT_FUNCTION>SLATE_GENERIC</SYNC_POINT_FUNCTION>');
+    lines.push('      <SYNC_POINT_COMMENT>SoundBin Sync Point</SYNC_POINT_COMMENT>');
+    lines.push(`      <SYNC_POINT_LOW>${lo}</SYNC_POINT_LOW>`);
+    lines.push(`      <SYNC_POINT_HIGH>${hi}</SYNC_POINT_HIGH>`);
+    lines.push('      <SYNC_POINT_EVENT_DURATION>0</SYNC_POINT_EVENT_DURATION>');
+    lines.push('    </SYNC_POINT>');
+    lines.push('  </SYNC_POINT_LIST>');
+  }
+  lines.push('</BWFXML>');
+
+  const xmlBody = Buffer.from(lines.join('\n') + '\n', 'utf8');
+  const head = Buffer.alloc(8);
+  head.write('iXML', 0, 'latin1');
+  head.writeUInt32LE(xmlBody.length, 4);
+  const pad = xmlBody.length % 2 ? Buffer.alloc(1) : Buffer.alloc(0);
+  return Buffer.concat([head, xmlBody, pad]);
+}
+
+async function writeWavBwfIxml(filePath, payload = {}, opts = {}) {
+  if (!opts || opts.confirmWriteOriginal !== true) {
+    return { ok: false, reason: 'confirm-required' };
+  }
+  const fh = await fsp.open(filePath, 'r').catch(() => null);
+  if (!fh) return { ok: false, reason: 'open-failed' };
+  const chunks = [];
+  let hasFmt = false;
+  let hasData = false;
+  let fmtParsed = null;
+  let prevBext = null;
+  try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size < 20) return { ok: false, reason: 'not-wav' };
+    const head = Buffer.alloc(12);
+    const rdHead = await fh.read(head, 0, 12, 0);
+    if (rdHead.bytesRead < 12) return { ok: false, reason: 'not-wav' };
+    const magic = head.toString('latin1', 0, 4);
+    if (magic === 'RF64' || magic === 'BW64') return { ok: false, reason: 'rf64-unsupported' };
+    if (magic !== 'RIFF' || head.toString('latin1', 8, 12) !== 'WAVE') {
+      return { ok: false, reason: 'not-wav' };
+    }
+    const riffSize = head.readUInt32LE(4);
+    if (riffSize === 0xffffffff) return { ok: false, reason: 'unclosed-riff' };
+
+    let pos = 12;
+    let guard = 0;
+    while (pos < st.size) {
+      if (guard++ > 2048) return { ok: false, reason: 'too-many-chunks' };
+      if (st.size - pos === 1) break;
+      if (pos + 8 > st.size) return { ok: false, reason: 'truncated-chunk-header' };
+      const ch = Buffer.alloc(8);
+      const n = await fh.read(ch, 0, 8, pos).then((r) => r.bytesRead).catch(() => 0);
+      if (n < 8) return { ok: false, reason: 'truncated-chunk-header' };
+      const id = ch.toString('latin1', 0, 4);
+      const size = ch.readUInt32LE(4);
+      if (!/^[\x20-\x7e]{4}$/.test(id)) return { ok: false, reason: 'invalid-chunk-id' };
+      if (size === 0xffffffff) return { ok: false, reason: 'unclosed-chunk' };
+      const dataPos = pos + 8;
+      if (dataPos + size > st.size) return { ok: false, reason: 'truncated-chunk' };
+
+      if (id === 'fmt ' && size >= 16 && size <= 4096) {
+        hasFmt = true;
+        const fb = Buffer.alloc(Math.min(size, 64));
+        const got = await fh.read(fb, 0, fb.length, dataPos).then((r) => r.bytesRead).catch(() => 0);
+        fmtParsed = parseFmtChunk(fb, 0, got);
+      } else if (id === 'bext' && size >= 256 && size <= (2 << 20)) {
+        const bb = Buffer.alloc(size);
+        const got = await fh.read(bb, 0, size, dataPos).then((r) => r.bytesRead).catch(() => 0);
+        prevBext = parseBextRaw(bb, 0, got);
+      } else if (id === 'data') {
+        hasData = true;
+      }
+
+      chunks.push({ id, size, pos, dataPos });
+      const pad = size % 2;
+      const nextPos = dataPos + size + pad;
+      if (nextPos > st.size) {
+        if (pad === 1 && dataPos + size === st.size) {
+          pos = st.size;
+          break;
+        }
+        return { ok: false, reason: 'truncated-chunk' };
+      }
+      pos = nextPos;
+    }
+  } finally {
+    await fh.close().catch(() => {});
+  }
+  if (!chunks.length || !hasFmt || !hasData) return { ok: false, reason: 'incomplete-wav' };
+
+  const sr = (fmtParsed && fmtParsed.sampleRate) || 48000;
+  const writeBext = payload.writeBext !== false;
+  const writeIxml = payload.writeIxml !== false;
+  const writeInfo = payload.writeInfo !== false;
+
+  const bextChunk = writeBext ? buildBextChunk(payload, prevBext, fmtParsed) : null;
+  const ixmlChunk = writeIxml ? buildIxmlChunk(payload, sr) : null;
+  const infoChunk = writeInfo ? buildInfoChunk({
+    title: payload.fxName || payload.title || '',
+    artist: payload.designer || payload.originator || '',
+    genre: [payload.ucs?.category || payload.category, payload.ucs?.subCategory || payload.subCategory].filter(Boolean).join('/'),
+    comment: payload.description || payload.notes || '',
+    keywords: payload.keywords || '',
+    software: 'SoundBin 3.7',
+    source: payload.library || ''
+  }) : null;
+
+  const tmp = `${filePath}.sb-bwf-${process.pid}-${Date.now()}`;
+  const out = await fsp.open(tmp, 'w').catch(() => null);
+  if (!out) return { ok: false, reason: 'tmp-failed' };
+  let writeOk = false;
+  try {
+    const header = Buffer.alloc(12);
+    header.write('RIFF', 0, 'latin1');
+    header.writeUInt32LE(0, 4);
+    header.write('WAVE', 8, 'latin1');
+    await out.write(header, 0, 12, 0);
+    let written = 12;
+
+    if (bextChunk) {
+      await out.write(bextChunk, 0, bextChunk.length, written);
+      written += bextChunk.length;
+    }
+
+    const src = await fsp.open(filePath, 'r');
+    const cache = Buffer.allocUnsafe(4 << 20);
+    try {
+      for (const c of chunks) {
+        if (writeBext && c.id === 'bext') continue;
+        if (writeIxml && (c.id === 'iXML' || c.id === 'ixml')) continue;
+        if (writeInfo && c.id === 'LIST' && c.size >= 4) {
+          const listTag = Buffer.alloc(4);
+          const gotTag = await src.read(listTag, 0, 4, c.dataPos);
+          if (gotTag.bytesRead === 4 && listTag.toString('latin1') === 'INFO') continue;
+        }
+        const chHead = Buffer.alloc(8);
+        chHead.write(c.id, 0, 'latin1');
+        chHead.writeUInt32LE(c.size, 4);
+        await out.write(chHead, 0, 8, written);
+        written += 8;
+        let left = c.size;
+        let at = c.dataPos;
+        while (left > 0) {
+          const want = Math.min(cache.length, left);
+          const got = await src.read(cache, 0, want, at);
+          if (!got.bytesRead) throw new Error('unexpected-eof');
+          await out.write(cache, 0, got.bytesRead, written);
+          written += got.bytesRead;
+          at += got.bytesRead;
+          left -= got.bytesRead;
+        }
+        if (c.size % 2) {
+          await out.write(Buffer.alloc(1), 0, 1, written);
+          written += 1;
+        }
+        if (c.id === 'fmt ') {
+          if (infoChunk) {
+            await out.write(infoChunk, 0, infoChunk.length, written);
+            written += infoChunk.length;
+          }
+          if (ixmlChunk) {
+            await out.write(ixmlChunk, 0, ixmlChunk.length, written);
+            written += ixmlChunk.length;
+          }
+        }
+      }
+    } finally {
+      await src.close().catch(() => {});
+    }
+    if (written - 8 > 0xffffffff) throw new Error('wav-exceeds-4gb-riff-limit');
+    const fix = Buffer.alloc(4);
+    fix.writeUInt32LE(written - 8, 0);
+    await out.write(fix, 0, 4, 4);
+    await out.sync().catch(() => {});
+    writeOk = true;
+  } catch (err) {
+    await out.close().catch(() => {});
+    await fsp.unlink(tmp).catch(() => {});
+    return { ok: false, reason: String((err && err.message) || 'write-failed') };
+  }
+  await out.close().catch(() => {});
+  if (!writeOk) {
+    await fsp.unlink(tmp).catch(() => {});
+    return { ok: false, reason: 'write-failed' };
+  }
+
+  let verified = false;
+  const vfh = await fsp.open(tmp, 'r').catch(() => null);
+  if (vfh) {
+    try {
+      const vst = await vfh.stat();
+      const vinfo = await parseWavFromFile(vfh, vst.size);
+      verified = !!(vinfo && vinfo.kind === 'pcm' && vinfo.frames >= 0 && vinfo.isBWF === !!bextChunk);
+    } finally {
+      await vfh.close().catch(() => {});
+    }
+  }
+  if (!verified) {
+    await fsp.unlink(tmp).catch(() => {});
+    return { ok: false, reason: 'verify-failed' };
+  }
+
+  const keepBackup = opts.keepBackup !== false;
+  const bak = filePath + '.bak';
+  const swapBak = `${filePath}.sb-swap-${process.pid}-${Date.now()}`;
+  try {
+    if (keepBackup) {
+      if (!fs.existsSync(bak)) {
+        await fsp.rename(filePath, bak);
+        await fsp.rename(tmp, filePath);
+      } else {
+        await fsp.rename(filePath, swapBak);
+        await fsp.rename(tmp, filePath);
+        await fsp.unlink(swapBak).catch(() => {});
+      }
+    } else {
+      await fsp.rename(filePath, swapBak);
+      await fsp.rename(tmp, filePath);
+      await fsp.unlink(swapBak).catch(() => {});
+    }
+  } catch {
+    if (fs.existsSync(swapBak) && !fs.existsSync(filePath)) {
+      await fsp.rename(swapBak, filePath).catch(() => {});
+    } else if (fs.existsSync(bak) && !fs.existsSync(filePath)) {
+      await fsp.rename(bak, filePath).catch(() => {});
+    }
+    await fsp.unlink(tmp).catch(() => {});
+    return { ok: false, reason: 'replace-failed' };
+  }
+  const st = await fsp.stat(filePath).catch(() => null);
+  return {
+    ok: true,
+    bytes: st ? st.size : 0,
+    bextBytes: bextChunk ? bextChunk.length : 0,
+    ixmlBytes: ixmlChunk ? ixmlChunk.length : 0,
+    backupPath: keepBackup ? bak : ''
+  };
 }
 
 module.exports = {
@@ -2519,12 +4132,20 @@ module.exports = {
   PEAK_BINS_PER_SECOND,
   isAudioExt,
   isDecodableExt,
+  isGhostAudioFile,
+  decodeMetaBytes,
   readFloat80,
   inspect,
   computePeaks,
   computeAudioSig,
   readWindow,
   readTags,
+  readWavCues,
+  parseWavCueChunk,
+  parseAdtlList,
+  combineWavCues,
+  detectSubclipsFromPeaks,
+  computeSpectrogram,
   extractCover,
   aiffToWav,
   writeWavRegion,
@@ -2533,5 +4154,6 @@ module.exports = {
   analyzeDeep,
   computeSpectralFeatures,
   writeWavInfo,
+  writeWavBwfIxml,
   cacheKey
 };

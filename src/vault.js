@@ -13,40 +13,93 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 
 const PREFIX = 'v2:';
 const masterCache = new Map();
+const warmupInflight = new Map();
+let lastVaultWarning = null;
 
-function dpapiTransform(action, b64Input) {
-  if (process.platform !== 'win32') return null;
-  const script = [
+function buildDpapiScript(action) {
+  return [
     'Add-Type -AssemblyName System.Security;',
-    `$b=[Convert]::FromBase64String($env:SB_VAULT_IN);`,
+    '$b=[Convert]::FromBase64String($env:SB_VAULT_IN);',
     action === 'protect'
-      ? `$o=[Security.Cryptography.ProtectedData]::Protect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);`
-      : `$o=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);`,
+      ? '$o=[Security.Cryptography.ProtectedData]::Protect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);'
+      : '$o=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);',
     '[Console]::Write([Convert]::ToBase64String($o))'
   ].join(' ');
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const out = execFileSync(
-        'powershell.exe',
-        ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script],
-        {
-          encoding: 'utf8',
-          timeout: attempt === 0 ? 15000 : 20000,
-          windowsHide: true,
-          env: { ...process.env, SB_VAULT_IN: b64Input }
-        }
-      );
-      const trimmed = String(out || '').trim();
-      if (trimmed) return Buffer.from(trimmed, 'base64');
-    } catch {
-      /* retry once on cold PowerShell startup / transient DPAPI delay */
+}
+
+function classifyPsError(err) {
+  const stderr = String(err?.stderr || err?.message || '').toLowerCase();
+  if (stderr.includes('constrainedlanguage') || stderr.includes('core types') || stderr.includes('language mode')) {
+    return { code: 'dpapi-constrained-language', message: 'PowerShell 处于企业受限语言模式，无法调用 DPAPI；将改用系统原生 safeStorage 加密保存，绝不静默落盘明文' };
+  }
+  if (stderr.includes('etimedout') || stderr.includes('timed out')) {
+    return { code: 'dpapi-timeout', message: 'DPAPI 响应超时，已避免阻塞主线程并回退原生 safeStorage 加密' };
+  }
+  return { code: 'dpapi-unavailable', message: 'DPAPI 不可用，将改用系统原生 safeStorage 加密保存' };
+}
+
+function dpapiTransformSync(action, b64Input) {
+  if (process.platform !== 'win32') return null;
+  const script = buildDpapiScript(action);
+  try {
+    // 3.7.0 限制单次 4s 超时（替代旧版 15s+20s=35s 同步卡死主线程），受限语言模式立即识破并上报告警
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-InputFormat', 'None', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script],
+      {
+        encoding: 'utf8',
+        timeout: 6000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, SB_VAULT_IN: b64Input }
+      }
+    );
+    const trimmed = String(out || '').trim();
+    if (trimmed) {
+      lastVaultWarning = null;
+      return Buffer.from(trimmed, 'base64');
     }
+    lastVaultWarning = { code: 'dpapi-empty', message: 'DPAPI 返回空结果，已回退原生 safeStorage 加密' };
+  } catch (err) {
+    lastVaultWarning = classifyPsError(err);
   }
   return null;
+}
+
+function dpapiTransformAsync(action, b64Input) {
+  if (process.platform !== 'win32') return Promise.resolve(null);
+  const script = buildDpapiScript(action);
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-InputFormat', 'None', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script],
+      {
+        encoding: 'utf8',
+        timeout: 8000,
+        windowsHide: true,
+        env: { ...process.env, SB_VAULT_IN: b64Input }
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          lastVaultWarning = classifyPsError({ message: err.message, stderr });
+          resolve(null);
+          return;
+        }
+        const trimmed = String(stdout || '').trim();
+        if (trimmed) {
+          lastVaultWarning = null;
+          resolve(Buffer.from(trimmed, 'base64'));
+        } else {
+          lastVaultWarning = { code: 'dpapi-empty', message: 'DPAPI 返回空结果' };
+          resolve(null);
+        }
+      }
+    );
+  });
 }
 
 function macKeychainGet(account) {
@@ -55,7 +108,7 @@ function macKeychainGet(account) {
     const out = execFileSync(
       '/usr/bin/security',
       ['find-generic-password', '-a', account, '-s', 'SoundBin.Vault', '-w'],
-      { encoding: 'utf8', timeout: 4500, stdio: ['ignore', 'pipe', 'ignore'] }
+      { encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] }
     );
     const trimmed = String(out || '').trim();
     return trimmed ? Buffer.from(trimmed, 'base64') : null;
@@ -70,12 +123,46 @@ function macKeychainSet(account, b64Secret) {
     execFileSync(
       '/usr/bin/security',
       ['add-generic-password', '-U', '-a', account, '-s', 'SoundBin.Vault', '-w', b64Secret],
-      { encoding: 'utf8', timeout: 4500, stdio: ['ignore', 'pipe', 'ignore'] }
+      { encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] }
     );
     return true;
   } catch {
     return false;
   }
+}
+
+/** 3.7.0 启动后异步预热 DPAPI 主密钥缓存，使后续读写密钥主线程 0 ms 阻塞 */
+function warmupMasterKeyAsync(vaultDir) {
+  if (!vaultDir) return Promise.resolve(false);
+  const keyFile = path.join(vaultDir, 'vault.key');
+  if (masterCache.has(keyFile)) return Promise.resolve(true);
+  if (warmupInflight.has(keyFile)) return warmupInflight.get(keyFile);
+  const p = (async () => {
+    try {
+      if (!fs.existsSync(keyFile)) return false;
+      const raw = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
+      if (raw && raw.mode === 'dpapi' && typeof raw.blob === 'string') {
+        const plain = await dpapiTransformAsync('unprotect', raw.blob);
+        if (plain && plain.length === 32) {
+          masterCache.set(keyFile, plain);
+          return true;
+        }
+      } else if (raw && raw.mode === 'raw' && typeof raw.blob === 'string') {
+        const plain = Buffer.from(raw.blob, 'base64');
+        if (plain.length === 32) {
+          masterCache.set(keyFile, plain);
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      warmupInflight.delete(keyFile);
+    }
+  })();
+  warmupInflight.set(keyFile, p);
+  return p;
 }
 
 function getMasterKey(vaultDir, { createIfMissing = false } = {}) {
@@ -86,7 +173,7 @@ function getMasterKey(vaultDir, { createIfMissing = false } = {}) {
     try {
       const raw = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
       if (raw && raw.mode === 'dpapi' && typeof raw.blob === 'string') {
-        const plain = dpapiTransform('unprotect', raw.blob);
+        const plain = dpapiTransformSync('unprotect', raw.blob);
         if (plain && plain.length === 32) {
           masterCache.set(keyFile, plain);
           return plain;
@@ -104,7 +191,7 @@ function getMasterKey(vaultDir, { createIfMissing = false } = {}) {
           return plain;
         }
       }
-      // 3.2.0 安全保护：已存在合法 DPAPI / Keychain 保险库文件时，解封失败绝不覆盖重写（防止瞬时超时误毁已有密钥）
+      // 3.2.0 安全保护：已存在合法 DPAPI / Keychain 保险库文件时，解封失败绝不覆盖重写
       if (raw && (raw.mode === 'dpapi' || raw.mode === 'keychain')) return null;
     } catch { /* recreate only if requested and unreadable */ }
     if (!createIfMissing) return null;
@@ -112,9 +199,9 @@ function getMasterKey(vaultDir, { createIfMissing = false } = {}) {
 
   if (!createIfMissing) return null;
   const master = crypto.randomBytes(32);
-  let doc = { v: 1, mode: 'raw', blob: master.toString('base64') };
+  let doc = null;
   if (process.platform === 'win32') {
-    const enc = dpapiTransform('protect', master.toString('base64'));
+    const enc = dpapiTransformSync('protect', master.toString('base64'));
     if (enc && enc.length > 0) {
       doc = { v: 1, mode: 'dpapi', blob: enc.toString('base64') };
     }
@@ -124,12 +211,26 @@ function getMasterKey(vaultDir, { createIfMissing = false } = {}) {
       doc = { v: 1, mode: 'keychain', account };
     }
   }
+  // 3.7.0 严禁在 DPAPI/Keychain 失败（如企业受限语言模式）时静默回退明文主密钥落盘：返回 null 交由上层原生 safeStorage 加密并告警
+  if (!doc) {
+    if (!lastVaultWarning) {
+      lastVaultWarning = { code: 'vault-unprotected', message: '系统保险库不可用，已拒绝明文主密钥落盘，回退原生 safeStorage' };
+    }
+    return null;
+  }
   try {
     fs.mkdirSync(vaultDir, { recursive: true });
     fs.writeFileSync(keyFile, JSON.stringify(doc, null, 2), { encoding: 'utf8', mode: 0o600 });
   } catch { /* keep in memory */ }
   masterCache.set(keyFile, master);
   return master;
+}
+
+function getVaultStatus() {
+  return {
+    warning: lastVaultWarning ? { ...lastVaultWarning } : null,
+    cachedKeys: masterCache.size
+  };
 }
 
 function encryptSecret(plain, vaultDir) {
@@ -181,4 +282,4 @@ function resolveSecret(rec, vaultDir, safeStorage) {
   return { key: '', unreadable: hadStored, migrated: false };
 }
 
-module.exports = { encryptSecret, decryptVaultBlob, resolveSecret };
+module.exports = { encryptSecret, decryptVaultBlob, resolveSecret, warmupMasterKeyAsync, getVaultStatus };

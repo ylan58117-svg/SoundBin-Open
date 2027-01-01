@@ -378,7 +378,31 @@ export function initAbCompare({ player, state, wavePanel, audioUrl, ensurePeaks,
     emitTransport();
     for (const id of ab.activeIds) {
       const d = getDeck(id), u = ensureStripRow(id);
-      u.name.textContent = d.item ? d.item.name : tr('点击列表素材载入此轨');
+      if (d.item) {
+        // 3.7.0 Phase 2 (2.3): 多轨对比 (A-F) 防 UCS 撞名——首尾保留、中间省略并高亮后缀差异
+        const fullName = String(d.item.name || '');
+        const stem = fullName.replace(/\.[^.]+$/, '');
+        if (stem.length > 16) {
+          const tailLen = Math.min(10, Math.max(6, Math.floor(stem.length * 0.34)));
+          const headPart = stem.slice(0, stem.length - tailLen);
+          const tailPart = stem.slice(stem.length - tailLen);
+          u.name.setAttribute('data-i18n-skip', '1');
+          u.name.textContent = '';
+          const spHead = document.createElement('span');
+          spHead.className = 'ab-name-head';
+          spHead.textContent = headPart;
+          const spTail = document.createElement('span');
+          spTail.className = 'ab-name-tail';
+          spTail.textContent = tailPart;
+          u.name.append(spHead, spTail);
+        } else {
+          u.name.setAttribute('data-i18n-skip', '1');
+          u.name.textContent = fullName;
+        }
+      } else {
+        u.name.removeAttribute('data-i18n-skip');
+        u.name.textContent = tr('点击列表素材载入此轨');
+      }
       u.name.title = d.item ? d.item.path : '';
       u.solo.classList.toggle('on', d.solo);
       u.mute.classList.toggle('on', d.mute);

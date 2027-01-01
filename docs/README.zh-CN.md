@@ -12,7 +12,7 @@
 > 把散落在多块硬盘里的 TB 级海量音效收入同一座高速工作台——支持**本机 Agent CLI 免密钥直连**、云端 API、多模型分工协作、纯本地离线语义与 36 维 FFT 听感匹配；支持 **12 节点 Pro-Q 3 动态 EQ** 与**原厂 VST3/AU 边听边改**；支持**移动硬盘便携档案跨机免重扫**；选中即可直接拖进 DAW 时间线。
 > **导入绝不复制文件，编辑绝不改写原文件**——SoundBin 始终保护你的原始素材库。
 
-[![Version](https://img.shields.io/badge/version-3.6.3-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
+[![Version](https://img.shields.io/badge/version-3.7.0-25c2a0)](https://github.com/ylan58117-svg/SoundBin-Open/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64%2Fx64-0078d4)](#安装与快速上手)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](../LICENSE)
 [![Standard](https://img.shields.io/badge/UCS-v8.2.1%205--Lang-f59e0b)](#5-ucs-v821-五语种智能整理与安全导出)
@@ -30,9 +30,9 @@
 | 维度 | SoundBin 开箱即得的硬核能力 |
 | --- | --- |
 | **三引擎 AI 检索** | **本机 Agent CLI 免密钥直连**（CodeBuddy / WorkBuddy、Claude Code、Codex、Gemini CLI、Ollama）+ **云端 OpenAI 兼容 API** + **100% 纯本地离线多语语义** + **多模型分工协作**（识图 / 扩词路由 / 精排分别指派模型） |
-| **实时音频塑形与插件宿主** | **Pro-Q 3 风格 12 节点 7 形态动态 EQ**、**11 模块内置效果链**、**原厂 VST3/AU 真·实时边听边改宿主**（Windows 便携版内置嵌入式 Python 3.12 + `pedalboard 0.9.26`，零配置）、**1–4 面板同步 XY Control 联控**、**波形爆音标注 + 护耳防爆监听** |
-| **多 TB 机械盘极速体验** | **6–8 TB / 百万级 SQLite WAL + FTS5** 虚拟分页、主进程内存峰值 LRU + AI 结果后台静默预热、`<5 ms` SQLite 封面缩略图秒开、**纯音频内容指纹跨名查重**、**移动硬盘便携档案（`.soundbin\catalog.sbcat`）跨设备插盘即用** |
-| **DAW 实战工作流** | **6 轨 A–F 实时叠听对比**、**四边磁吸拉帘小窗**、**侧边自动隐藏贴边栏**、**音频输出设备热切换**、指针 `F`/`G` 弯折淡入淡出、Quad/5.1/7.1 无损独听拆轨、50 步全局撤回，以及 **~2.7 MB 应用内一键热更新** |
+| **实时音频塑形与频谱洞察** | **Pro-Q 3 风格 12 节点 7 形态动态 EQ**、**11 模块内置效果链**、**原厂 VST3/AU 边听边改宿主**（内置嵌入式 Python 3.12 + `pedalboard 0.9.26`）、**1–4 面板同步 XY 联控**、**20Hz–奈奎斯特彩色频谱热力图（含 96k/192k 超声）**、**一键倒放**、**波形削波标注 + 护耳限幅** |
+| **多 TB 大库与长录音拆条** | **6–8 TB / 百万级 SQLite WAL + FTS5（中文 Bigram 毫秒秒搜）**、**长录音虚拟拆条 Subclips & WAV Cue/Regions**（零改原文件、独立打星与批量编号导出）、`<5 ms` 封面缩略图、**纯音频内容跨名查重**、**移动硬盘便携档案（`.soundbin\catalog.sbcat`）防毁档合并** |
+| **三端直连与工业元数据** | **⚡ Wwise WAAPI / REAPER 真贴轨 / Pro Tools 25.6 PTSL 三端异步一键投递**、**自定义 Sync Point 撞击同步点（`P`）**、**分级安全 BWF `bext` + `iXML <UCS>` 写回（必留 `.bak`）**、**6 轨 A–F 对比**、5.1/7.1 多声道原样无损烘焙与拆轨、**Ed25519 验签 ~2.7 MB 热更新** |
 | **架构与隐私** | **零第三方 npm 运行依赖**（Electron 44 + Node 24 原生 `node:sqlite`），100% 非破坏性编辑，系统 DPAPI / Keychain 加密密钥保险库，GNU GPL-3.0 开源 |
 
 ---
@@ -118,8 +118,16 @@
   <img src="screenshots/05-multi-xy-rack.png" alt="SoundBin 4 面板同屏对称 XY Control 实时联控" width="100%" />
 </p>
 
-### 波形试听、护耳防爆与多声道无损拆轨
-- **波形削波标注 + 护耳防爆监听（`防爆`）**：
+### 波形试听、虚拟拆条、彩色频谱热力图与多声道处理
+
+<p align="center">
+  <img src="screenshots/07-subclips-spectrogram.png" alt="SoundBin v3.7 — 长录音虚拟拆条 Subclips、WAV Cue 标记、Sync Point 与 96kHz 彩色频谱热力图" width="100%" />
+</p>
+
+- **全奈奎斯特彩色频谱热力图（20 Hz – 96k/192k 超声）**：在波形顶栏一键切换 `关 / 波形叠加 / 纯热力图`，60fps 离屏渲染，混合对数-超声刻度同时清晰呈现 `50 Hz` 交流电嗡声与 `20k–80k Hz` 超高频能量，鼠标悬停实时读取 `Hz + dBFS` 探针。
+- **长录音虚拟拆条（Subclips）与内嵌 WAV Cue / Regions**：原生解析 WAV `cue ` 与 `LIST adtl`（`labl` / `ltxt`）并在波形上绘制可点击跳转的 Marker 旗标与区间高亮；毫秒级瞬态/静音阈值自动拆条（默认 `-42 dBFS / 180 ms / 80 ms / 8 ms 前置 / 60 ms 尾部`）**零修改原文件、零磁盘膨胀**。主列表行首显示 `▸ N 段` 一键展开虚拟子行，支持独立试听、独立打星、`↑/↓` 逐段跳听、单段直拖入 DAW / 送至 Wwise 与批量编号导出 `_01.wav ~ _NN.wav`。
+- **一键倒放、所听即所得统一离线烘焙 & 180ms 预烘焙状态灯**：严格对齐实时试听顺序（`Trim → 干声 Fade → 倒放 → Varispeed → 多声道直通 DSP → 活体 VST3 快照`），完整保留 `5.0 / 5.1 / 7.1 / Ambisonics` 原多声道，支持 MP3/FLAC/OGG 进 VST3，可选交付采样率/位深与干净命名模板。
+- **波形削波标注 + 护耳限幅监听（`护耳限幅`）**：
   - 波形峰值达到 `≥ -0.1 dBFS` 自动绘制红色削波警示线并亮起 `CLIP` 徽标。
   - 底部播控条内置三挡护耳开关（**关闭 / 防爆限幅 -1 dBFS / 护耳均响**）：遇到极响素材时自动做纯线性预衰减保护耳朵，不误伤本就需要失真质感的音效。
 - **音频输出设备热切换**：基于原生 `setSinkId()` 直接在外接声卡、监听音箱、耳机与虚拟声卡间一键切换（主播放器 / 多轨对比 / 采样器同步生效），USB 拔插自动安全回退。
@@ -159,10 +167,18 @@
 </p>
 
 - **6 轨实时叠加对比器（A–F）**：支持多选 2–6 条进入或动态增删至 6 轨，提供分轨/六色叠画波形、独立 `Solo` / `Mute` / 增益 / `-2s~+2s` 瞬态偏移、**`Tab` 轮切独听**、全部叠听、一键峰值响度拉平与六色实时 FFT 频谱叠加。
-- **三态窗口工作流**：
+- **双态窗口工作流**：
   - **普通窗口**：完整三栏工作室布局，AI / 效果器 / 采样器 / UCS 整理全部采用清爽居中大模态窗，底部波形台始终保持 **100% 全亮可交互**。
-  - **四边磁吸拉帘小窗（`Ctrl+Alt+C`）**：常驻 DAW 上方，收起后浮条可自由拖动并自动吸附到屏幕**上 / 下 / 左 / 右**最近边。
-  - **侧边自动隐藏贴边栏（`Ctrl+Alt+S`）**：鼠标靠边滑出、移开收起，窄宽下零溢出紧凑排版。
+  - **四边磁吸拉帘小窗（`Ctrl+Alt+C`）**：常驻 DAW 上方，收起后浮条可自由拖动并自动吸附到屏幕**上 / 下 / 左 / 右**最近边，并内置 `⚡` 一键直贴 DAW 按钮。
+- **⚡ Wwise / REAPER / Pro Tools 三端异步一键投递（全局 `F9` / `Ctrl+Alt+Enter` / `Ctrl+Shift+D` / `Ctrl+Shift+C`）**：彻底摆脱 Windows 200 ms 拖拽超时限制，支持多选队列、虚拟子片段 Subclips、长音频与活体 VST3 快照异步烘焙及采样率/位深统一，并自带 0ms 不抢焦悬浮状态条：
+
+<p align="center">
+  <img src="screenshots/08-daw-wwise-deliver.png" alt="SoundBin v3.7 — Wwise WAAPI / REAPER 真贴轨 / Pro Tools 25.6 PTSL 三端一键异步投递" width="100%" />
+</p>
+  - **Wwise WAAPI 零依赖直连**：利用 Node 24 原生 `WebSocket` 直连 `ws://127.0.0.1:8080/waapi`（`wamp.2.json`），实时显示当前工程与选中容器（`ak.wwise.ui.getSelectedObjects`），自动烘焙落盘至 `Originals\SFX\SoundBin\` 并调用 `ak.wwise.core.audio.import` 创建 Sound SFX。
+  - **REAPER 真贴轨直连**：支持 REAPER Web Remote HTTP API 与 `-nonewinst` 单实例 ReaScript Lua 桥接（`AddMediaItemToTrack` + `D_SNAPOFFSET`），默认支持**多选同起点纵向并行铺轨**（亦可切同轨顺次连贴）、单步原子撤回及自定义 Sync Point 精准对齐。
+  - **Pro Tools 25.6+ PTSL gRPC 直连**：精准对齐 Pro Tools 25.6 `PTSL.dll` 协议规范（`ImportAudioToClipList` + `SpotClipsByID` + `CreateNewTracks` + `Undo`），支持中文/Unicode 路径无损硬链中转、**原生轨道声道宽度规范**、**立体声/多声道自动拆入相邻单声道轨（1 步原子 `Ctrl+Z` / 弹窗一键撤回）**、默认**多选同起点纵向并行铺轨**，以及编辑光标 / 原始 BWF Timecode / 自定义 Sync Point（`P`）对齐。
+- **工业级 BWF `bext` + `iXML（<UCS> & <SYNC_POINT_LIST>）` 分级安全写回**：默认仅保存至 SQLite 与 `.soundbin.meta.json` 伴生文件（原音频 0 字节改动）；仅经用户显式二次确认后才原子写回标准 `bext` + `LIST-INFO` + `iXML` 块，完整保留原有 `cue `/`adtl` 与 100% 比特一致 PCM 数据，并强制留存 `.wav.bak` 原文件备份。
 - **主列表多选一键拖入 DAW & 声音收集篮（`B`）**：
   - 支持 `Shift` / `Ctrl` / `Ctrl+A` / `Shift+↑↓` 多选，按住高亮行（或底部 `⠿ 拖入 DAW` 胶囊）按顺序一次性拖入 Pro Tools / Reaper / Cubase / Nuendo / Ableton Live / 资源管理器。
   - 未改动素材零耗时直传原路径；带修剪、淡入淡出、变调、效果器或单声道独听的素材自动按哈希隔离烘焙为独立 24-bit WAV。
@@ -189,7 +205,7 @@
 ## 安装与快速上手
 
 ### Windows 64 位便携版（推荐）
-1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.6.3-Windows-x64.zip`。
+1. 前往 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.7.0-Windows-x64.zip`。
 2. **解压到纯英文（ASCII）路径**，如 `D:\SoundBin`（路径含中文可能导致 Electron 启动报错 `0xc0000005`）。
 3. 双击 `SoundBin.exe` 即可运行——已内嵌 Electron 44.9.1 与嵌入式 Python 3.12 + `pedalboard 0.9.26`，无需安装任何系统依赖。
 4. 已在 v3.3.0+ 旧版用户可直接在 `设置 → 关于与开源` 一键热更新（仅 ~2.7 MB）。
@@ -202,7 +218,7 @@
   brew install --cask ./packaging/homebrew/soundbin.rb
   ```
 - **方式二：下载 DMG / ZIP 手动安装**：
-  1. 从 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.6.3-macOS-arm64.dmg`（M1/M2/M3/M4）或 `SoundBin-3.6.3-macOS-x64.dmg`（Intel）。
+  1. 从 [GitHub Releases](https://github.com/ylan58117-svg/SoundBin-Open/releases) 下载 `SoundBin-3.7.0-macOS-arm64.dmg`（M1/M2/M3/M4）或 `SoundBin-3.7.0-macOS-x64.dmg`（Intel）。
   2. 将 `SoundBin.app` 拖入「应用程序（`/Applications`）」。
   3. 首次启动前在终端执行一次解除隔离标记命令：
      ```bash
@@ -241,8 +257,10 @@
 | `F` / `G` | 淡入到播放指针 / 从指针淡出 | `Shift+F` / `Shift+G` | 清除淡入 / 清除淡出 |
 | `L` / `M` / `S` | 循环 / 静音 / 单声道 | `Tab` | 多轨对比轮切 Solo |
 | `B` | 加入声音收集篮 | `Delete` / `Backspace` | 移除所选（可 `Ctrl+Z` 撤回） |
-| `Ctrl+Alt+C` | 四边吸附拉帘窗开关 | `Ctrl+Alt+S` | 侧边自动隐藏贴边栏开关 |
-| `Esc` | 逐层关闭弹窗 / 模态窗 / 多选 → 停止 | `Home` / `End` | 跳到第一条 / 最后一条 |
+| `F9`（全局） | 跨窗口一键直贴当前前台 DAW（Pro Tools / REAPER / Wwise；备用 `Alt+Shift+V`） | `Ctrl+Shift+D` / `C` | 窗口内一键异步直导 / 烘焙至剪贴板 |
+| `Ctrl+Alt+Enter` | 三端一键异步投递面板（含 Pro Tools 一键撤回与并行/顺次切换） | `P` / `Shift+P` | 设置 / 清除 Sync Point 撞击同步点 |
+| `1–5` / `0` | 快速打星 / 清除评分（含虚拟子片段） | `Ctrl+J` | 悬浮 AI 副驾驶助手开关 |
+| `Ctrl+Alt+C` | 四边吸附拉帘窗开关 | `Esc` | 逐层关闭弹窗 / 模态窗 / 多选 → 停止 |
 
 > macOS 上 `Ctrl` 自动对应 `Cmd`。
 
@@ -257,13 +275,13 @@
 | MP3 / FLAC / OGG / Opus / M4A / AAC | 浏览器 Web Audio 解码 | 试听、频谱相似、非 PCM 裁剪、淡入淡出/变调/效果链烘焙 |
 | Quad / 5.1 / 7.1 多声道 WAV | 按 `dwChannelMask` 分泳道绘制 | 单声道居中独听 + 无损单轨拖拽/批量导出 |
 
-完整只读解析 BWF `bext`、iXML、LIST-INFO、ID3、Vorbis/FLAC、MP4 标签与内嵌/同目录封面。
+默认严格只读解析 WAV `cue ` / `LIST adtl`、BWF `bext`、iXML（`<UCS>` / `<SYNC_POINT_LIST>`）、LIST-INFO、ID3、Vorbis/FLAC、MP4 标签与内嵌/同目录封面；支持经用户显式确认后的工业级 BWF `bext` + `iXML` 无损写回（强制保留 `.wav.bak` 备份）。
 
 ---
 
 ## 数据存储、跨版本继承与隐私
 
-- **便携数据目录（`data\`）**：包含 `soundbin.db`（SQLite WAL + FTS5 + 36 维频谱特征 + `art_index` 封面索引）、`library.json`、加密 `agent.json` / `gen-profiles.json`、`perf-prefs.json`、`import-session.json`、`generated\` 与可随时清理的 `cache\`。
+- **便携数据目录（`data\`）**：包含 `library.db`（SQLite WAL + FTS5 + 36 维频谱特征 + `art_index` 封面索引）、`library.json`、加密 `agent.json` / `gen-profiles.json`、`perf-prefs.json`、`import-session.json`、`generated\` 与可随时清理的 `cache\`。
 - **移动硬盘便携记录（`.soundbin\catalog.sbcat`）**：可选在各盘符根目录自动保存相对路径分类与元数据，换电脑插盘一键恢复。
 - **跨版本自动继承 & 加密密钥保险库（`src/vault.js`）**：升级新版自动从 `%APPDATA%\SoundBin\shared\`（macOS：`~/Library/Application Support/SoundBin/shared/`）继承主题、语言与经 **Windows DPAPI / macOS Keychain + AES-256-GCM** 加密保护的 AI 配置。
 - **隐私可控**：离线语义、36 维 FFT 相似、本地 Ollama / SoundBox 与音频内容查重零数据上传。
@@ -288,7 +306,8 @@ SoundBin/
   src/
     main.js                     主进程、IPC、RAM 峰值 LRU、AI 预热、VST3 实时宿主、内容查重与硬盘便携记录
     preload.js                  contextBridge 安全白名单
-    db.js                       SQLite WAL + FTS5 + 36 维频谱表 + 封面索引 + 便携档案导入导出
+    db.js                       SQLite WAL + FTS5（中文 Bigram）+ 虚拟拆条 subclips + 36 维频谱 + 封面索引
+    daw-bridge.js               零依赖 Wwise WAAPI WebSocket、REAPER 真贴轨与 Pro Tools 25.6 PTSL gRPC 桥接
     codebuddy.js                本机 CodeBuddy / WorkBuddy CLI HTTP 桥接（模型列表与积分遥测）
     local-agents.js             本机 Agent CLI 统一自动发现与免密钥适配层（CodeBuddy/Claude/Codex/Gemini/Ollama）
     updater.js                  应用内增量热更新引擎（GitHub Releases + SHA-256 强制校验）
@@ -309,6 +328,7 @@ SoundBin/
       ai.js / offline-search.js       流式 AI 检索、多模型协作、看图接力与纯本地离线语义
       brand-icons.js                  主流 AI 模型与 CLI 引擎官方品牌 SVG 图标
       v36-tools.js                    纯音频内容查重弹窗与移动硬盘便携记录管理
+      phase3-studio.js                虚拟拆条 Subclips、彩色频谱热力图、Sync Point、三端一键投递与 BWF/iXML 写回 UI
       audio-output.js                 外接声卡 / 虚拟声卡音频输出热切换（setSinkId）
       sampler.js / synth.js           13 键采样器与离线底噪合成
       i18n.js                         零依赖五语种实时翻译引擎

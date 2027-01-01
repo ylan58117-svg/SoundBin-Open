@@ -604,9 +604,10 @@ export function initFxStudioUi({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (panel.dataset.fxTab !== 'eq') return;
       e.preventDefault();
+      e.stopImmediatePropagation();
       deleteBandById(inspectedBandId);
     }
-  });
+  }, true);
 
   function syncBandPills() {
     if (!eqBandPills) return;
@@ -987,8 +988,16 @@ export function initFxStudioUi({
       renderBandBar(true);
       drawEqCanvas();
     });
-    ops.append(delBtn, closeBtn);
+    const sep = document.createElement('span');
+    sep.className = 'fx-proq-ops-sep';
+    sep.setAttribute('aria-hidden', 'true');
+    ops.append(delBtn, sep, closeBtn);
     eqBandBar.appendChild(ops);
+  }
+
+  function isLightThemeActive() {
+    const t = document.documentElement && document.documentElement.dataset ? document.documentElement.dataset.theme : '';
+    return t === 'light-studio' || t === 'apple-light';
   }
 
   function drawEqCanvas() {
@@ -1003,20 +1012,26 @@ export function initFxStudioUi({
     const ctx = eqCanvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+    const light = isLightThemeActive();
     const m = eqMetrics(W, H);
     const { plotW, plotH, padT, padB } = m;
     const midY = padT + plotH / 2;
 
-    // 1) Pro-Q 3 深炭底板 + 频率网格 + 右侧 dB 标尺区
+    // 1) Pro-Q 3 主题自适应底板 + 频率网格 + 右侧 dB 标尺区（明暗主题无缝融合）
     const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
-    bgGrad.addColorStop(0, '#0d1118');
-    bgGrad.addColorStop(1, '#080b11');
+    if (light) {
+      bgGrad.addColorStop(0, '#f5f8fc');
+      bgGrad.addColorStop(1, '#eaf0f8');
+    } else {
+      bgGrad.addColorStop(0, '#0d1118');
+      bgGrad.addColorStop(1, '#080b11');
+    }
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, W, H);
 
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.02)';
+    ctx.fillStyle = light ? 'rgba(15, 23, 42, 0.035)' : 'rgba(255, 255, 255, 0.02)';
     ctx.fillRect(plotW, 0, EQ_PAD_R, H);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.strokeStyle = light ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.08)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(Math.round(plotW) + 0.5, 0);
@@ -1024,17 +1039,17 @@ export function initFxStudioUi({
     ctx.stroke();
 
     const freqMarks = [30, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 16000];
-    ctx.font = '9.5px "Cascadia Mono", Consolas, monospace';
+    ctx.font = '10.5px "Cascadia Mono", Consolas, monospace';
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
     for (const hz of freqMarks) {
       const x = Math.round(normXOfHz(hz) * plotW) + 0.5;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+      ctx.strokeStyle = light ? 'rgba(15, 23, 42, 0.09)' : 'rgba(255, 255, 255, 0.06)';
       ctx.beginPath();
       ctx.moveTo(x, padT);
       ctx.lineTo(x, H - padB);
       ctx.stroke();
-      ctx.fillStyle = 'rgba(180, 198, 224, 0.52)';
+      ctx.fillStyle = light ? 'rgba(30, 41, 59, 0.72)' : 'rgba(180, 198, 224, 0.68)';
       const lbl = hz >= 1000 ? `${hz / 1000}k` : String(hz);
       const tw = ctx.measureText(lbl).width;
       ctx.fillText(lbl, Math.max(3, Math.min(plotW - tw - 3, x - tw / 2)), H - padB / 2);
@@ -1043,17 +1058,22 @@ export function initFxStudioUi({
     ctx.textAlign = 'right';
     for (const db of [18, 12, 6, 0, -6, -12, -18]) {
       const y = Math.round(yOfDb(db, m)) + 0.5;
-      ctx.strokeStyle = db === 0 ? 'rgba(255, 255, 255, 0.20)' : 'rgba(255, 255, 255, 0.055)';
+      ctx.strokeStyle = db === 0
+        ? (light ? 'rgba(15, 23, 42, 0.28)' : 'rgba(255, 255, 255, 0.22)')
+        : (light ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.055)');
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(plotW, y);
       ctx.stroke();
-      ctx.fillStyle = db === 0 ? 'rgba(226, 232, 240, 0.78)' : 'rgba(148, 163, 184, 0.58)';
+      ctx.fillStyle = db === 0
+        ? (light ? 'rgba(15, 23, 42, 0.88)' : 'rgba(226, 232, 240, 0.86)')
+        : (light ? 'rgba(51, 65, 85, 0.72)' : 'rgba(148, 163, 184, 0.68)');
       const txt = db > 0 ? `+${db}` : String(db);
-      ctx.fillText(txt, W - 5, y);
+      const labelY = db === -18 ? y - 4 : (db === 18 ? y + 2 : y);
+      ctx.fillText(txt, W - 5, labelY);
     }
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
-    ctx.fillText('dB', W - 5, H - padB / 2);
+    ctx.fillStyle = light ? 'rgba(51, 65, 85, 0.68)' : 'rgba(148, 163, 184, 0.56)';
+    ctx.fillText('dB', W - 5, H - padB / 2 + 2);
     ctx.textAlign = 'left';
 
     // 2) 实时 FFT 频谱背景填充
@@ -1133,13 +1153,17 @@ export function initFxStudioUi({
     ctx.lineTo(plotW, midY);
     ctx.closePath();
     const fillGrad = ctx.createLinearGradient(0, padT, 0, H - padB);
-    fillGrad.addColorStop(0, fx.enabled ? 'rgba(251, 191, 36, 0.16)' : 'rgba(148, 163, 184, 0.08)');
+    fillGrad.addColorStop(0, fx.enabled
+      ? (light ? 'rgba(217, 119, 6, 0.20)' : 'rgba(251, 191, 36, 0.16)')
+      : 'rgba(148, 163, 184, 0.10)');
     fillGrad.addColorStop(0.5, 'rgba(251, 191, 36, 0.02)');
-    fillGrad.addColorStop(1, fx.enabled ? 'rgba(56, 189, 248, 0.14)' : 'rgba(148, 163, 184, 0.08)');
+    fillGrad.addColorStop(1, fx.enabled
+      ? (light ? 'rgba(2, 132, 199, 0.18)' : 'rgba(56, 189, 248, 0.14)')
+      : 'rgba(148, 163, 184, 0.10)');
     ctx.fillStyle = fillGrad;
     ctx.fill();
 
-    // 总合成黄金主线
+    // 总合成主线（浅色主题下采用高对比琥珀金）
     ctx.beginPath();
     for (let i = 0; i < CURVE_PTS; i++) {
       const x = (i / (CURVE_PTS - 1)) * plotW;
@@ -1147,7 +1171,9 @@ export function initFxStudioUi({
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = fx.enabled ? '#fbbf24' : 'rgba(148, 163, 184, 0.55)';
+    ctx.strokeStyle = fx.enabled
+      ? (light ? '#b45309' : '#fbbf24')
+      : (light ? 'rgba(71, 85, 105, 0.65)' : 'rgba(148, 163, 184, 0.55)');
     ctx.lineWidth = 2.2;
     ctx.stroke();
 
@@ -1213,14 +1239,15 @@ export function initFxStudioUi({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const fx = getFx();
+    const light = isLightThemeActive();
     const pad = 8;
     const pw = W - pad * 2;
     const ph = H - pad * 2;
 
-    ctx.fillStyle = '#0b0f16';
+    ctx.fillStyle = light ? '#f5f8fc' : '#0b0f16';
     ctx.fillRect(0, 0, W, H);
 
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.strokeStyle = light ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.08)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(pad, H - pad);
@@ -1249,7 +1276,9 @@ export function initFxStudioUi({
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
-    ctx.strokeStyle = fx.compOn && fx.enabled ? '#38bdf8' : 'rgba(148, 163, 184, 0.45)';
+    ctx.strokeStyle = fx.compOn && fx.enabled
+      ? (light ? '#0284c7' : '#38bdf8')
+      : (light ? 'rgba(71, 85, 105, 0.6)' : 'rgba(148, 163, 184, 0.45)');
     ctx.lineWidth = 2;
     ctx.stroke();
 
@@ -1257,7 +1286,7 @@ export function initFxStudioUi({
     const ty = H - pad - ((thresh + 60) / 60) * ph;
     ctx.beginPath();
     ctx.arc(tx, ty, 3.5, 0, Math.PI * 2);
-    ctx.fillStyle = fx.compOn ? '#fbbf24' : '#64748b';
+    ctx.fillStyle = fx.compOn ? (light ? '#d97706' : '#fbbf24') : (light ? '#64748b' : '#64748b');
     ctx.fill();
 
     const red = (fx.compOn && fx.enabled && isPlaying() && typeof getCompReduction === 'function')
@@ -1506,6 +1535,11 @@ export function initFxStudioUi({
     drawEqCanvas();
     drawCompCanvas();
     if (isPlaying() && !rafId) rafId = requestAnimationFrame(tick);
+  }
+
+  if (typeof MutationObserver === 'function' && document.documentElement) {
+    const themeMo = new MutationObserver(() => drawEqCanvas());
+    themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
   }
 
   return {
